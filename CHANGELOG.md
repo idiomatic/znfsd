@@ -2,13 +2,6 @@
 
 All notable changes to znfsd are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## Planned
-
-* NFS v4.0, v4.1, and v4.2
-* Retro clients: macOS 10.15.7+
-* Admin users and passwords, stored hashed
-* Pluggable file-system backends in libnfsd
-
 ## Unreleased
 
 ### Fixed

@@ -96,7 +96,35 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 ## To do
 
 * Host-name matching: forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients
-* Handle resolution: `open_by_handle_at` (Linux) and `fsgetpath` (macOS) before the last-known path, so handles outlive changes made on the server itself; volume UUIDs, where available, as file-system IDs in place of device numbers
+* Opening by handle: see [below](#opening-by-handle)
+
+## Opening by handle
+
+Planned, so handles outlive restarts (Humboldt's guests keep no path cache across one) and changes made on the server itself. When it ships, these replace [AGENTS.md](AGENTS.md)'s File handles and Handle resolution lines.
+
+* File handles: ≤64 bytes: format version (1), flags (1), export ID (4), filesystem ID (8), inode (8), incarnation (4), and, where available, the kernel's handle: type (1), length (1), bytes (≤34); format version 1 dropped
+* Filesystem ID: the first available of: Linux `f_fsid` where derived from the file system's UUID (ext4, XFS, Btrfs, ZFS); the GPT partition GUID; the HFS+ volume UUID; macOS the volume UUID, hashed; the device number
+* Filesystem ID collisions: the first mounted keeps the ID; later ones use their device numbers
+* Incarnation: the generation where readable, else a hash of the birth time, else 0
+* Kernel handle: `name_to_handle_at` with flags 0, wherever a handle is made
+* File systems: each export's root and every mount beneath it, by filesystem ID: Linux a descriptor through the mount beneath the export; macOS its `fsid_t`; found at start and on export changes, and rescanned on a miss
+* Handle resolution, confined to the handle's export: the last-known path, cached or stored, if inode and incarnation match; else `open_by_handle_at` (Linux, as root) or `fsgetpath` (macOS), then the file's current path, which, unless deleted, becomes the last-known path; else `NFS3ERR_STALE`
+* Locks, the path cache, and fileid folding: by filesystem ID and inode
+* Handles survive replugging only at the same export path, and, without kernel handles (Linux HFS+), restarts only through stored paths
+
+### Deferred
+
+* `--run-as` on Linux: keep `CAP_DAC_READ_SEARCH` to open by handle
+
+### Testing
+
+* Linux, as root, with nested mounts (ZFS or loop-mounted ext4) in an export: after a restart every handle resolves; a deleted and recreated file's old handle is stale
+* Removable GPT media with ext4 and HFS+ partitions, on Linux and macOS: after replugging under another device name, handles resolve
+
+### Unresolved
+
+* Linux `hfsplus`: does `f_fsid` follow the device number; does it support `name_to_handle_at`; does it report birth time?
+* The GPT partition GUID without udev: sysfs `PARTUUID`?
 
 ## File-system backends
 
