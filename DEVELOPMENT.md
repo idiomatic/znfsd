@@ -11,6 +11,15 @@ So far, `serve` runs the portmapper logic, MOUNT, all of NFS v3, and locking (NL
 
 SQLite is vendored as its C amalgamation in [vendor/sqlite](vendor/sqlite/README.md) and built by `zig build`; there are no other external dependencies.
 
+## Routine
+
+Each covers only what changed since the commit it last looked at.
+
+| Task | Scope | Last done | Commit |
+| --- | --- | --- | --- |
+| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
+| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, the control socket, and the web monitor | Never | |
+
 ## Layout
 
 | Path | Contents |
@@ -64,15 +73,6 @@ Windows needs the Client for NFS feature (`Enable-WindowsOptionalFeature -Online
 If a VM gets only a `169.254.x` address, the host's DHCP isn't answering; give it a static address on `192.168.64.0/24` with gateway `192.168.64.1` and DNS `1.1.1.1`.
 
 Test against each supported client: macOS 15.8+, Linux 6.12+, and Windows 10+. Boot install media from `~/Developer/Images` read-only, run VMs without audio, and save prepared clients as new layers rather than changing shared ones.
-
-## Routine
-
-Each covers only what changed since the commit it last looked at.
-
-| Task | Scope | Last done | Commit |
-| --- | --- | --- | --- |
-| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
-| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, the control socket, and the web monitor | Never | |
 
 ## Review findings
 
