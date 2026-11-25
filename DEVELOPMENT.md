@@ -96,10 +96,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 
 From the security review of `10ea5df`, each shown by an attack (a scratch test unless marked read); each leaves this list when fixed or accepted as a limit.
 
-### Medium
-
-* **Identity belongs to the OS thread** (latent; read): an embedder's `Io` that moves tasks between threads could run part of a request as root or as another caller ([sys.zig:434](src/libnfsd/sys.zig:434), waits at [files.zig:58](src/libnfsd/files.zig:58)). Document that `Nfs` needs one thread per task, or hold no `Io` wait while acting.
-
 ### Low
 
 * **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
@@ -113,7 +109,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 * **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
-* **Threads started while acting inherit the caller's credentials** (latent): none is started today. Assert `acting == null` around spawns.
 * **Many addresses still fill the caps:** per-address caps ([server.zig](src/libnfsd/server.zig)'s `Pool`) bound one host, but 8 addresses (or /64s, which one IPv6 /48 has 65536 of) fill the 1024 connections, each sending one call and then idling 6 minutes, and data actually sent still holds the budget while a record's bytes trickle in under 30 s apart. Consider admitting by export before the idle timeout applies, or a shorter idle for hosts no export admits.
 * **UDP source spoofing defeats owner addresses** (SM_NOTIFY, UNLOCK after TEST, quotas): inherent to AUTH_SYS over UDP; accept as a limit, noted beside [AGENTS.md](AGENTS.md)'s lock-owner line.
 

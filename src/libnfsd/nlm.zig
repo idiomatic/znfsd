@@ -19,6 +19,7 @@ const Nfs = @import("nfs.zig").Nfs;
 const nsm_ = @import("nsm.zig");
 const callback = @import("callback.zig");
 const quota = @import("quota.zig");
+const sys = @import("sys.zig");
 
 const log = std.log.scoped(.libnfsd);
 
@@ -653,6 +654,7 @@ pub const Nlm = struct {
         try n.grants.append(n.gpa, .{ .waiter = w, .cookie = cookie, .args = owned, .sent = 1, .due = .fromNow(io, n.grant_interval) });
         if (n.resending) return;
         // Without a task, the grant waits for the next one.
+        std.debug.assert(sys.actingAsServer());
         n.callbacks.concurrent(io, resend, .{ n, io }) catch return;
         n.resending = true;
     }
@@ -715,6 +717,7 @@ pub const Nlm = struct {
             return;
         };
         // The task owns the copy from here.
+        std.debug.assert(sys.actingAsServer());
         n.callbacks.concurrent(io, send, .{ n, io, host, proc, owned }) catch |err| {
             n.gpa.free(owned);
             _ = n.in_flight.fetchSub(1, .monotonic);
@@ -747,7 +750,6 @@ pub const Nlm = struct {
 const testing = std.testing;
 const exports = @import("exports.zig");
 const Files = @import("files.zig").Files;
-const sys = @import("sys.zig");
 
 /// A server exporting a directory that holds the file `hal`, for NLM's tests.
 const Fixture = struct {

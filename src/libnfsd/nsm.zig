@@ -9,6 +9,7 @@ const xdr = @import("xdr.zig");
 const server = @import("server.zig");
 const callback = @import("callback.zig");
 const quota = @import("quota.zig");
+const sys = @import("sys.zig");
 
 pub const prog: u32 = 100024;
 pub const vers: u32 = 1;
@@ -316,6 +317,7 @@ pub fn notify(io: Io, caller: *callback.Caller, hosts: []const Host, state: u32,
     defer group.cancel(io);
     // This task is one of the senders; without concurrency to spare, it
     // tells the hosts left.
+    std.debug.assert(sys.actingAsServer());
     for (0..@min(hosts.len, max_notices) -| 1) |_| {
         group.concurrent(io, Round.work, .{ &round, io }) catch break;
     }

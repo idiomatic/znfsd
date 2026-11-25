@@ -7,6 +7,7 @@ const net = Io.net;
 const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
 const quota = @import("quota.zig");
+const sys = @import("sys.zig");
 
 const log = std.log.scoped(.libnfsd);
 
@@ -67,39 +68,45 @@ pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, ou
     const call, const reply: rpc.Reply = switch (rpc.decodeCall(message)) {
         .ignore => return null,
         .reject => |r| return encodeStatus(out, r.xid, r.reply),
-        .call => |call| .{ call, status: {
-            const program = for (programs) |*p| {
-                if (p.prog == call.prog) break p;
-            } else break :status .prog_unavail;
-            if (call.vers < program.low or call.vers > program.high) {
-                break :status .{ .prog_mismatch = .{ .low = program.low, .high = program.high } };
-            }
-            var results: Io.Writer = .fixed(out[success_header..]);
-            log.debug("{f} {t}: prog {d} vers {d} proc {d}: arrived", .{ ctx.from, ctx.protocol, call.prog, call.vers, call.proc });
-            const started = if (ctx.observer != null) Io.Clock.awake.now(ctx.io) else undefined;
-            const reply = program.handle(program.ptr, ctx, call, &results);
-            if (ctx.observer) |o| o.observe(o.ptr, ctx.io, .{
-                .from = ctx.from,
-                .protocol = ctx.protocol,
-                .prog = call.prog,
-                .vers = call.vers,
-                .proc = call.proc,
-                .reply = reply,
-                .bytes = results.end,
-                .nanoseconds = @intCast(@max(0, started.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)),
-            });
-            log.debug("{f} {t}: prog {d} vers {d} proc {d}: {t}, {d} bytes", .{
-                ctx.from, ctx.protocol, call.prog, call.vers, call.proc, reply, results.end,
-            });
-            if (reply == .none) return null;
-            if (reply == .success) {
-                var header: Io.Writer = .fixed(out[0..success_header]);
-                rpc.Reply.encode(.success, .init(&header), call.xid) catch unreachable;
-                std.debug.assert(header.end == success_header);
-                return out[0 .. success_header + results.end];
-            }
-            break :status reply;
-        } },
+        .call => |call| .{
+            call,
+            status: {
+                const program = for (programs) |*p| {
+                    if (p.prog == call.prog) break p;
+                } else break :status .prog_unavail;
+                if (call.vers < program.low or call.vers > program.high) {
+                    break :status .{ .prog_mismatch = .{ .low = program.low, .high = program.high } };
+                }
+                var results: Io.Writer = .fixed(out[success_header..]);
+                log.debug("{f} {t}: prog {d} vers {d} proc {d}: arrived", .{ ctx.from, ctx.protocol, call.prog, call.vers, call.proc });
+                const started = if (ctx.observer != null) Io.Clock.awake.now(ctx.io) else undefined;
+                const reply = program.handle(program.ptr, ctx, call, &results);
+                // Handlers return as the server, so nothing after, nor the
+                // thread's next task, runs as a caller.
+                std.debug.assert(sys.actingAsServer());
+                if (ctx.observer) |o| o.observe(o.ptr, ctx.io, .{
+                    .from = ctx.from,
+                    .protocol = ctx.protocol,
+                    .prog = call.prog,
+                    .vers = call.vers,
+                    .proc = call.proc,
+                    .reply = reply,
+                    .bytes = results.end,
+                    .nanoseconds = @intCast(@max(0, started.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)),
+                });
+                log.debug("{f} {t}: prog {d} vers {d} proc {d}: {t}, {d} bytes", .{
+                    ctx.from, ctx.protocol, call.prog, call.vers, call.proc, reply, results.end,
+                });
+                if (reply == .none) return null;
+                if (reply == .success) {
+                    var header: Io.Writer = .fixed(out[0..success_header]);
+                    rpc.Reply.encode(.success, .init(&header), call.xid) catch unreachable;
+                    std.debug.assert(header.end == success_header);
+                    return out[0 .. success_header + results.end];
+                }
+                break :status reply;
+            },
+        },
     };
     return encodeStatus(out, call.xid, reply);
 }
@@ -335,6 +342,7 @@ pub fn serveTcp(
             }
             continue;
         };
+        std.debug.assert(sys.actingAsServer());
         connections.concurrent(io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
             pool.leave(io, peer);
             log.warn("tcp connection: {t}", .{err});
@@ -741,6 +749,7 @@ fn serveAdmitted(
         };
         // Without a task to spare, answer before reading on.
         _ = c.in_flight.fetchAdd(1, .monotonic);
+        std.debug.assert(sys.actingAsServer());
         calls.concurrent(io, Connection.answer, .{ &c, slot }) catch try c.answer(slot);
     }
     // The peer is gone or misbehaved; let calls already read finish, unless
@@ -1330,7 +1339,6 @@ test "a connection the embedder accepted carries MOUNT and NFS" {
     const files_mod = @import("files.zig");
     const mount_mod = @import("mount.zig");
     const nfs_mod = @import("nfs.zig");
-    const sys = @import("sys.zig");
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

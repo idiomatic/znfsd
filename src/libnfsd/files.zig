@@ -47,6 +47,22 @@ pub const Files = struct {
         f.paths.deinit(f.gpa);
     }
 
+    /// Locks `mutex`. A request acting as its caller waits for it as the
+    /// server, so an `Io` that runs another task on this thread meanwhile,
+    /// or moves this one to another, runs nothing as the wrong identity.
+    fn lock(f: *Files, io: Io) (Io.Cancelable || sys.ResumeError)!void {
+        if (f.mutex.tryLock()) return;
+        const caller = sys.pause();
+        f.mutex.lock(io) catch |err| {
+            sys.@"resume"(caller) catch {};
+            return err;
+        };
+        sys.@"resume"(caller) catch |err| {
+            f.mutex.unlock(io);
+            return err;
+        };
+    }
+
     fn key(h: fh.Handle) Key {
         return .{ .fsid = h.fsid, .inode = h.inode };
     }
@@ -55,7 +71,7 @@ pub const Files = struct {
     pub fn remember(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
         {
             // The store can be slow, so the lock isn't held across it.
-            try f.mutex.lock(io);
+            try f.lock(io);
             defer f.mutex.unlock(io);
             const gop = try f.paths.getOrPut(f.gpa, key(h));
             if (gop.found_existing) {
@@ -81,7 +97,7 @@ pub const Files = struct {
         var changed: std.ArrayList(Entry) = .empty;
         defer changed.deinit(f.gpa);
         {
-            try f.mutex.lock(io);
+            try f.lock(io);
             defer f.mutex.unlock(io);
             for (entries) |e| {
                 const gop = try f.paths.getOrPut(f.gpa, .{ .fsid = e.fsid, .inode = e.inode });
@@ -105,8 +121,8 @@ pub const Files = struct {
         try sys.@"resume"(caller);
     }
 
-    pub fn forget(f: *Files, io: Io, h: fh.Handle) Io.Cancelable!void {
-        try f.mutex.lock(io);
+    pub fn forget(f: *Files, io: Io, h: fh.Handle) (Io.Cancelable || sys.ResumeError)!void {
+        try f.lock(io);
         defer f.mutex.unlock(io);
         if (f.paths.fetchRemove(key(h))) |kv| f.gpa.free(kv.value);
     }
@@ -114,7 +130,7 @@ pub const Files = struct {
     /// After a directory moves from `old` to `new`, moves the cached paths
     /// of everything beneath it too, forgetting those grown too long to use.
     pub fn renamePrefix(f: *Files, io: Io, old: []const u8, new: []const u8) Error!void {
-        try f.mutex.lock(io);
+        try f.lock(io);
         defer f.mutex.unlock(io);
         var too_long: std.ArrayList(Key) = .empty;
         defer too_long.deinit(f.gpa);
@@ -140,7 +156,7 @@ pub const Files = struct {
 
     /// The last-known path of a file, copied into `arena`.
     pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: [16]u8, inode: u64) !?[]const u8 {
-        try f.mutex.lock(io);
+        try f.lock(io);
         defer f.mutex.unlock(io);
         const p = f.paths.get(.{ .fsid = fsid, .inode = inode }) orelse return null;
         return try arena.dupe(u8, p);
@@ -152,7 +168,7 @@ pub const Files = struct {
     /// following links; the file there must still be `h`'s.
     pub fn resolve(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
         const cached = cached: {
-            try f.mutex.lock(io);
+            try f.lock(io);
             defer f.mutex.unlock(io);
             const p = f.paths.get(key(h)) orelse break :cached false;
             if (p.len > sys.max_path) return error.Stale;

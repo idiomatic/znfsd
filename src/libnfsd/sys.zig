@@ -430,8 +430,29 @@ pub const Identity = struct {
 
 const max_groups = 32;
 
-/// The identity this thread is acting as, if any; per thread.
-threadlocal var acting: ?struct { uid: u32, gid: u32, gids: [max_groups]u32, n: u8 } = null;
+/// An identity acted as, its groups held by value.
+pub const Acting = struct {
+    uid: u32,
+    gid: u32,
+    gids: [max_groups]u32,
+    n: u8,
+
+    fn identity(a: *const Acting) Identity {
+        return .{ .uid = a.uid, .gid = a.gid, .gids = a.gids[0..a.n] };
+    }
+};
+
+/// The identity this thread is acting as, if any; per thread. Identity
+/// belongs to the OS thread, not the task, so an `Io` must run a task
+/// acting as a caller on one thread, and nothing else on it meanwhile:
+/// libnfsd waits on nothing while acting but as the server (see `pause`).
+threadlocal var acting: ?Acting = null;
+
+/// Whether this thread acts as the server itself; tasks are started only
+/// then, so none inherits a caller's identity (threads would, on Linux).
+pub fn actingAsServer() bool {
+    return acting == null;
+}
 
 /// Linux's NGROUPS_MAX, the most supplementary groups a thread can have.
 const ngroups_max = 65536;
@@ -489,7 +510,7 @@ pub fn become(id: Identity) E {
         if (acting != null) _ = pthread_setugid_np(kauth_none, kauth_none);
         if (pthread_setugid_np(id.uid, id.gid) != 0) return errno();
     } else return .NOSYS;
-    var saved: @TypeOf(acting.?) = .{ .uid = id.uid, .gid = id.gid, .gids = undefined, .n = @intCast(@min(id.gids.len, max_groups)) };
+    var saved: Acting = .{ .uid = id.uid, .gid = id.gid, .gids = undefined, .n = @intCast(@min(id.gids.len, max_groups)) };
     @memcpy(saved.gids[0..saved.n], id.gids[0..saved.n]);
     acting = saved;
     return .SUCCESS;
@@ -561,23 +582,21 @@ pub fn revert() void {
     acting = null;
 }
 
-/// Suspends acting as a caller, for the server's own files (its database),
-/// returning what to `resume`.
-pub fn pause() ?Identity {
+/// Suspends acting as a caller, for the server's own files (its database)
+/// or for waiting, returning what to `resume`, by value, as the task may
+/// resume on another thread.
+pub fn pause() ?Acting {
     const a = acting orelse return null;
     revert();
-    paused_gids = a.gids;
-    return .{ .uid = a.uid, .gid = a.gid, .gids = paused_gids[0..a.n] };
+    return a;
 }
-
-threadlocal var paused_gids: [max_groups]u32 = undefined;
 
 pub const ResumeError = error{ResumeFailed};
 
 /// Acts as the paused caller again. On failure the thread is left as the
 /// server, so the request must go no further: callers return the error.
-pub fn @"resume"(id: ?Identity) ResumeError!void {
-    if (id) |i| if (become(i) != .SUCCESS) return error.ResumeFailed;
+pub fn @"resume"(paused: ?Acting) ResumeError!void {
+    if (paused) |*a| if (become(a.identity()) != .SUCCESS) return error.ResumeFailed;
 }
 
 pub fn isRoot() bool {
@@ -951,7 +970,7 @@ test "acting as a caller drops root's capabilities, and reverting restores them"
 
 test "a failed resume is an error" {
     if (isRoot()) return error.SkipZigTest; // root can become anyone
-    try testing.expectError(error.ResumeFailed, @"resume"(.{ .uid = 4242, .gid = 4242 }));
+    try testing.expectError(error.ResumeFailed, @"resume"(.{ .uid = 4242, .gid = 4242, .gids = undefined, .n = 0 }));
     try @"resume"(null);
 }
 
