@@ -42,6 +42,12 @@ const Path = struct {
         return p.buf[0..p.len :0];
     }
 
+    /// The last component, relative to the directory holding it.
+    fn name(p: *const Path) [:0]const u8 {
+        const z_ = p.z();
+        return z_[if (std.mem.lastIndexOfScalar(u8, z_, '/')) |slash| slash + 1 else 0.. :0];
+    }
+
     fn address(p: *const Path) net.UnixAddress {
         return .{ .path = p.buf[0..p.len] };
     }
@@ -168,6 +174,48 @@ pub const Handler = struct {
 
 pub const ListenError = error{ InUse, PathTooLong, NotSocket } || net.UnixAddress.ListenError;
 
+/// A listening control socket, with what it takes to remove only its own
+/// file when done.
+pub const Listener = struct {
+    server: net.Server,
+    path: Path,
+    /// The socket file's directory, held open so a later change to the
+    /// path's directories can't aim the removal elsewhere; null if it
+    /// couldn't be opened, and then nothing is removed.
+    dir: ?sys.Fd,
+    /// The socket file's device and inode, as bound.
+    dev: u64,
+    ino: u64,
+
+    /// Takes `dir`, recording the file just bound in it; another's file,
+    /// swapped in already, could only be swapped by someone who could
+    /// remove it anyway.
+    fn bound(server: net.Server, path: Path, dir: ?sys.Fd) Listener {
+        var l: Listener = .{ .server = server, .path = path, .dir = dir, .dev = 0, .ino = 0 };
+        var attr: sys.Attr = undefined;
+        if (dir) |d| if (sys.statAt(d, path.name(), &attr) == .SUCCESS) {
+            l.dev = attr.dev;
+            l.ino = attr.ino;
+        } else {
+            sys.closeFd(d);
+            l.dir = null;
+        };
+        return l;
+    }
+
+    /// Stops listening and removes the socket file, only if it's still the
+    /// one bound: one swapped in meanwhile is left alone.
+    pub fn close(l: *Listener, io: Io) void {
+        l.server.deinit(io);
+        const dir = l.dir orelse return;
+        defer sys.closeFd(dir);
+        const name = l.path.name();
+        var attr: sys.Attr = undefined;
+        if (sys.statAt(dir, name, &attr) == .SUCCESS and attr.dev == l.dev and attr.ino == l.ino)
+            _ = sys.unlinkIn(dir, name);
+    }
+};
+
 /// Listens at `path`, replacing a stale socket but not a live daemon's,
 /// nor anything else there, with mode 0600.
 ///
@@ -176,18 +224,17 @@ pub const ListenError = error{ InUse, PathTooLong, NotSocket } || net.UnixAddres
 /// once, so a path whose directories change between can't aim the removal
 /// elsewhere; within that directory, only someone who may write it can
 /// swap the entry, and they could remove what they swap in themselves.
-pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
+pub fn listen(io: Io, path: []const u8) ListenError!Listener {
     const p: Path = try .init(path);
     const address = p.address();
     // Only the owner may connect, from the moment the socket exists.
     const old = std.c.umask(0o177);
     defer _ = std.c.umask(old);
-    if (address.listen(io, .{})) |server| return server else |err| if (err != error.AddressInUse) return err;
+    if (address.listen(io, .{})) |server| return .bound(server, p, openDir(path)) else |err| if (err != error.AddressInUse) return err;
 
     const dir = openDir(path) orelse return error.AccessDenied;
-    defer sys.closeFd(dir);
-    const z = p.z();
-    const name = z[if (std.mem.lastIndexOfScalar(u8, z, '/')) |slash| slash + 1 else 0.. :0];
+    errdefer sys.closeFd(dir);
+    const name = p.name();
     var attr: sys.Attr = undefined;
     switch (sys.statAt(dir, name, &attr)) {
         .SUCCESS => {
@@ -204,13 +251,8 @@ pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
         else => return error.AccessDenied,
     }
     // Taken again meanwhile: another daemon starting.
-    return address.listen(io, .{}) catch |err| if (err == error.AddressInUse) error.InUse else err;
-}
-
-/// Removes the socket file when the daemon stops.
-pub fn remove(path: []const u8) void {
-    const p = Path.init(path) catch return;
-    _ = std.c.unlink(p.z());
+    const server = address.listen(io, .{}) catch |err| return if (err == error.AddressInUse) error.InUse else err;
+    return .bound(server, p, dir);
 }
 
 /// Answers requests on `server`, one at a time, until canceled.
@@ -299,12 +341,12 @@ test "send a command to a listening daemon" {
         }
     };
     var dummy: u8 = 0;
-    var server = try listen(io, path);
-    defer server.deinit(io);
+    var listener = try listen(io, path);
+    defer listener.close(io);
     try testing.expectError(error.InUse, listen(io, path));
     var group: Io.Group = .init;
     defer group.cancel(io);
-    try group.concurrent(io, serve, .{ io, testing.allocator, &server, Handler{ .ptr = &dummy, .handle = Echo.handle } });
+    try group.concurrent(io, serve, .{ io, testing.allocator, &listener.server, Handler{ .ptr = &dummy, .handle = Echo.handle } });
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -368,12 +410,12 @@ test "each end of the control socket knows the other's user" {
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     var path_buf: [300]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
-    var server = try listen(io, path);
-    defer server.deinit(io);
+    var listener = try listen(io, path);
+    defer listener.close(io);
     const p: Path = try .init(path);
     const client = try p.address().connect(io);
     defer client.close(io);
-    const accepted = try server.accept(io);
+    const accepted = try listener.server.accept(io);
     defer accepted.close(io);
     try testing.expectEqual(std.c.geteuid(), peerUid(client));
     try testing.expectEqual(std.c.geteuid(), peerUid(accepted));
@@ -399,14 +441,36 @@ test "listen replaces only a socket" {
     try tmp.dir.symLink(io, "s.sock", "c.sock", .{});
     var stale_buf: [300]u8 = undefined;
     var target = try listen(io, try std.fmt.bufPrint(&stale_buf, "{s}/s.sock", .{dir}));
-    target.deinit(io);
+    abandon(&target, io);
     try testing.expectError(error.NotSocket, listen(io, path));
     _ = try tmp.dir.statFile(io, "s.sock", .{ .follow_symlinks = false });
     try tmp.dir.deleteFile(io, "c.sock");
 
     // A stale socket, nobody answering on it, is replaced.
     var stale = try listen(io, path);
-    stale.deinit(io);
+    abandon(&stale, io);
     var server = try listen(io, path);
-    server.deinit(io);
+    server.close(io);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "c.sock", .{ .follow_symlinks = false }));
+}
+
+test "closing removes only the socket file bound" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
+    var listener = try listen(io, path);
+    try tmp.dir.rename("c.sock", tmp.dir, "old.sock", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.sock", .data = "hal" });
+    listener.close(io);
+    _ = try tmp.dir.statFile(io, "c.sock", .{});
+}
+
+/// Stops listening and leaves the socket file, as a daemon that crashed.
+fn abandon(l: *Listener, io: Io) void {
+    l.server.deinit(io);
+    if (l.dir) |d| sys.closeFd(d);
 }

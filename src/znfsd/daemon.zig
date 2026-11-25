@@ -142,10 +142,7 @@ pub fn serve(
         }
         return 1;
     };
-    defer {
-        socket.deinit(io);
-        control.remove(socket_path);
-    }
+    defer socket.close(io);
 
     var mount: libnfsd.mount.Mount = .init(gpa, table);
     defer mount.deinit();
@@ -223,7 +220,7 @@ pub fn serve(
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
-    var controller = try io.concurrent(control.serve, .{ io, gpa, &socket, d.handler() });
+    var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler() });
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, started.recovering, if (locking) previous else &.{}, state, &started.registered });
     var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
@@ -669,7 +666,7 @@ test "a second serve leaves the running daemon's state alone" {
 
     // The running daemon's control socket.
     var running = try control.listen(io, socket_path);
-    defer running.deinit(io);
+    defer running.close(io);
 
     var err_buf: [256]u8 = undefined;
     var err: Io.Writer = .fixed(&err_buf);
