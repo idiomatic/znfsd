@@ -33,7 +33,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Database: WAL mode with a busy timeout
 * `lock` commands: need the daemon; without it, `list` is empty and `del` fails
 * `mount` commands: work with or without the daemon
-* CLIENT keys: stored canonical, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or member
+* CLIENT keys: stored canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or member, as do `10.0.0.1/8` and `10.0.0.0/8`
 * Nested exports: a path's export is the longest exported path holding it; export roots are known by device and inode, read fresh, so another spelling (case-insensitive file systems) reaches one only under its own rules
 * Export roots: RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * Rule matching: the most specific CLIENT wins, whole, without merging: host, longest CIDR, longest `*.domain`, `@GROUP`, `*`

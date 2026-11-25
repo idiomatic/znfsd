@@ -114,14 +114,25 @@ pub const Cidr = struct {
         return .of(address, prefix);
     }
 
-    /// The range of `prefix` bits from `address`; an IPv4-mapped one
-    /// becomes IPv4, its prefix counting only the IPv4 bits.
+    /// The range of `prefix` bits from `address`, its host bits cleared,
+    /// so one range has one form; an IPv4-mapped one becomes IPv4, its
+    /// prefix counting only the IPv4 bits.
     fn of(address: net.IpAddress, prefix: u8) Client.ParseError!Cidr {
         const plain = normalize(address);
         const mapped = address == .ip6 and plain == .ip4;
         if (mapped and prefix < 96) return error.BadClient;
-        const c: Cidr = .{ .address = plain, .prefix = if (mapped) prefix - 96 else prefix };
+        var c: Cidr = .{ .address = plain, .prefix = if (mapped) prefix - 96 else prefix };
         if (c.prefix > c.bits()) return error.BadClient;
+        const bytes: []u8 = switch (c.address) {
+            .ip4 => |*a| &a.bytes,
+            .ip6 => |*a| &a.bytes,
+        };
+        const whole = c.prefix / 8;
+        if (whole < bytes.len) {
+            const rest: u3 = @intCast(c.prefix % 8);
+            bytes[whole] &= ~(@as(u8, 0xff) >> rest);
+            @memset(bytes[whole + 1 ..], 0);
+        }
         return c;
     }
 
@@ -442,6 +453,12 @@ test "parse clients" {
     try testing.expectError(error.BadClient, Client.parse("10.0.0.0/33"));
     try testing.expectEqual(32, (try Client.parse("::ffff:10.1.2.3")).cidr.prefix);
     try testing.expectEqual(8, (try Client.parse("::ffff:10.0.0.0/104")).cidr.prefix);
+    // Host bits are cleared, so a range has one form.
+    try testing.expectEqualDeep(try Client.parse("10.0.0.0/8"), try Client.parse("10.1.2.3/8"));
+    try testing.expectEqualDeep(try Client.parse("192.168.64.0/20"), try Client.parse("192.168.79.255/20"));
+    try testing.expectEqualDeep(try Client.parse("fd00::/8"), try Client.parse("fd12:3456::1/8"));
+    try testing.expectEqualDeep(try Client.parse("10.0.0.0/8"), try Client.parse("::ffff:10.9.9.9/104"));
+    try testing.expectEqualDeep(try Client.parse("0.0.0.0/0"), try Client.parse("10.9.9.9/0"));
     try testing.expectError(error.BadClient, Client.parse("::ffff:10.0.0.0/80"));
     try testing.expectError(error.BadClient, Client.parse("::ffff:10.0.0.0/129"));
     try testing.expectError(error.BadClient, Client.parse("@"));

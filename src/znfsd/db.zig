@@ -36,8 +36,9 @@ pub const Error = error{ Sqlite, OutOfMemory };
 
 /// The schema's version, in `PRAGMA user_version`. Version 5 keys rules
 /// and group members by `clientKey`; version 6 keys monitors by name and
-/// address; version 7 keys file handles' paths by export too.
-const schema_version = 7;
+/// address; version 7 keys file handles' paths by export too; version 8
+/// keys CIDRs with their host bits cleared, as `clientKey` now does.
+const schema_version = 8;
 const schema =
     \\CREATE TABLE IF NOT EXISTS export_rules (
     \\  path TEXT NOT NULL,
@@ -122,7 +123,7 @@ pub const Db = struct {
         const old_handles = version < 7 and try db.hasTable("file_handles");
         if (old_handles) try db.exec("ALTER TABLE file_handles RENAME TO file_handles_v6");
         try db.exec(schema);
-        if (version < 5) {
+        if (version < 8) {
             try db.canonicalizeClients("export_rules", "path");
             try db.canonicalizeClients("group_members", "name");
         }
@@ -772,6 +773,7 @@ test "clients are keyed canonically, and older rows rekeyed" {
     try testing.expectEqualStrings("10.0.0.1", try clientKey(arena, "::ffff:10.0.0.1"));
     try testing.expectEqualStrings("10.0.0.1", try clientKey(arena, "10.0.0.1/32"));
     try testing.expectEqualStrings("fd00::/8", try clientKey(arena, "fd00:0::/8"));
+    try testing.expectEqualStrings("10.0.0.0/8", try clientKey(arena, "10.0.0.1/8"));
 
     // A version 4 database, keyed as typed.
     var db: Db = try .open(path);
@@ -793,6 +795,20 @@ test "clients are keyed canonically, and older rows rekeyed" {
     const lab = try db.members(arena, "lab");
     try testing.expectEqual(1, lab.len);
     try testing.expectEqualStrings("10.1.0.0/16", lab[0].client);
+
+    // A version 7 database, its CIDRs keyed with host bits set.
+    try db.exec("DELETE FROM export_rules");
+    try db.putRule("/srv", "10.0.0.0/8", "rw,squash=root");
+    try db.putRule("/srv", "10.0.0.1/8", "ro,squash=root");
+    try db.putRule("/srv", "192.168.64.7/24", "ro,squash=all");
+    try db.exec("PRAGMA user_version = 7");
+    db.close();
+    db = try .open(path);
+    const masked = try db.rules(arena, null);
+    try testing.expectEqual(2, masked.len);
+    try testing.expectEqualStrings("10.0.0.0/8", masked[0].client);
+    try testing.expectEqualStrings("rw,squash=root", masked[0].options);
+    try testing.expectEqualStrings("192.168.64.0/24", masked[1].client);
 }
 
 test "monitors keyed by name alone are rekeyed by name and address" {

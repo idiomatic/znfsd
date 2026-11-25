@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* CIDRs are parsed with their host bits cleared, so `10.0.0.1/8` and `10.0.0.0/8` name one rule or group member rather than two; the database (schema version 8) rekeys stored ones, keeping the rule already canonical where two meet
 * `export add` and `export set` refuse `map=` naming a map that isn't stored, even one the running daemon's `--map` provides, so the next start without that `--map` no longer fails on the stored rule
 * Lock limits count the locks a request leaves, once the owner's are split and joined, so a host at its limit can still take a lock that joins or replaces its own, and an UNLOCK that would split one past the limit answers `denied_nolocks`, so unlocking the middles of a lock can no longer grow a host's locks without end; libnfsd's `Locks.release` can fail with `TooManyLocks`, and `Locks.revoke` releases whatever the limits
 * A TCP call's reply buffer is as large as its program bounds the call's results (`server.Program.reply_bound`; NFS's are 1 KiB, plus what READ, READDIR, and READDIRPLUS ask for and READLINK's path), rather than a whole record's, so each NFS call in flight holds about what its reply needs from the buffer budget, not a megabyte
