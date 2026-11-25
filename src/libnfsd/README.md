@@ -160,9 +160,9 @@ Register `nlm.program()` as `.lock` and `status.program()` as `.stat`. Locking n
 Locks live only in memory. After a restart, clients reclaim them:
 
 1. Advance the NSM state number with `nsm.nextState(previous)`, keep it, and pass it to `Nsm.init`.
-2. Read the hosts that were monitored before (see `nsm.Store`), and forget them.
+2. Read the hosts that were monitored before (see `nsm.Store`).
 3. If there were any, call `nlm.startGrace(io)`: for about 90 seconds only reclaims are granted.
-4. Once serving, call `nsm.notify(io, hosts, state)` (it returns how many answered), so their clients reclaim.
+4. Once serving, call `nsm.notify(io, hosts, state)` (it returns how many answered), so their clients reclaim; then forget each told with `Nsm.dropRecorded`, which drops it from the store unless it's locked again meanwhile.
 
 `nlm.releaseHost` releases a host's locks, and `nlm.releaseHostFile` its locks on one file, as for an administrator; `locks.snapshot` lists them. `Nfs.locate` turns a file handle into the lock table's key.
 

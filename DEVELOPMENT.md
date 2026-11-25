@@ -115,7 +115,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 * **NLM locks ignore ro exports and permissions** ([nlm.zig:392](src/libnfsd/nlm.zig:392); read): a squashed or ro client takes exclusive locks on anything. Require write access for exclusive locks, read for shared.
 * **ro exports get modes changed briefly:** READ's owner override and COMMIT (no `read_only` check) chmod caller-owned files ([nfs.zig:537](src/libnfsd/nfs.zig:537), [nfs.zig:965](src/libnfsd/nfs.zig:965); read). Skip both on ro rules.
 * **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
-* **`notifyRestart` deletes monitors by name** after telling them ([daemon.zig:600](src/znfsd/daemon.zig:600)), removing one a host just re-created. Delete the exact row.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
 * **Threads started while acting inherit the caller's credentials** (latent): none is started today. Assert `acting == null` around spawns.

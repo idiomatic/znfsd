@@ -219,7 +219,7 @@ pub fn serve(
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
     var controller = try io.concurrent(control.serve, .{ io, gpa, &socket, d.handler() });
-    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, db, if (locking) previous else &.{}, state, &started.registered });
+    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, if (locking) previous else &.{}, state, &started.registered });
     var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
     else
@@ -584,8 +584,8 @@ fn fileOf(path: []const u8) ?libnfsd.locks.File {
 /// After a restart, tells the hosts that held locks, once our services are
 /// `registered`, retrying those that don't answer.
 /// A host stays in the database until told, or until retries run out, so
-/// a crash meanwhile doesn't lose it.
-fn notifyRestart(io: Io, gpa: std.mem.Allocator, db: *dbm.Db, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
+/// a crash meanwhile doesn't lose it; one that locked again meanwhile stays.
+fn notifyRestart(io: Io, gpa: std.mem.Allocator, status: *libnfsd.nsm.Nsm, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
     const pending = gpa.alloc(bool, hosts.len) catch return;
     defer gpa.free(pending);
     @memset(pending, true);
@@ -597,12 +597,12 @@ fn notifyRestart(io: Io, gpa: std.mem.Allocator, db: *dbm.Db, hosts: []const lib
             if (!p.*) continue;
             if (libnfsd.nsm.notify(io, &.{h}, state) == 1) {
                 p.* = false;
-                db.deleteMonitor(h) catch {};
+                status.dropRecorded(io, h) catch {};
             } else left += 1;
         }
         if (left == 0) return;
     }
-    for (hosts, pending) |h, p| if (p) db.deleteMonitor(h) catch {};
+    for (hosts, pending) |h, p| if (p) status.dropRecorded(io, h) catch {};
 }
 
 fn sameClient(a: exports.Client, b: exports.Client) bool {

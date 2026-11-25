@@ -50,7 +50,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Ephemeral export: `PATH[:OPTIONS[:CLIENTS]]`; escape `:` in PATH as `\:`; OPTIONS and CLIENTS comma-separated; CLIENTS defaults to `*`
 * State: SQLite at `--db` (exports, groups, maps, file handles, mount records, statd monitor list, NSM state number); locks aren't stored
 * Lock limits: locks 4096 per client address and 32768 in all; blocked requests, granted ones awaiting confirmation included, 64 per address and 1024 in all; monitored hosts 16 names per address and 16384 in all; past any, `denied_nolocks`
-* Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts and grant only lock reclaims during a ~90 s grace period
+* Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, dropping each told one unless monitored again since, and grant only lock reclaims during a ~90 s grace period
 * Monitored hosts: keyed by name and address together, each pair notified and released on its own
 * SM_NOTIFY and FREE_ALL: release only what the names they give hold from their address; SM_NOTIFY's name matches ignoring case, and by first label unless an address literal, and an address with one monitored name releases it whatever's given; a neighbor at the address can still give another's name, which AUTH_SYS can't tell apart
 * `mount del` and `lock del`: also drop the host, by name or address, from the statd monitor list

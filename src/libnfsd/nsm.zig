@@ -172,6 +172,15 @@ pub const Nsm = struct {
         if (n.store) |s| s.unmonitor(s.ptr, host);
     }
 
+    /// Drops `host`, recorded in the store before this start and since told
+    /// of it, unless it's been monitored again meanwhile.
+    pub fn dropRecorded(n: *Nsm, io: Io, host: Host) !void {
+        try n.mutex.lock(io);
+        defer n.mutex.unlock(io);
+        if (n.hosts.contains(host)) return;
+        if (n.store) |s| s.unmonitor(s.ptr, host);
+    }
+
     /// Stops monitoring hosts named `key`, or at address `key`, as when an
     /// administrator forgets a client.
     pub fn forget(n: *Nsm, io: Io, key: []const u8) !void {
@@ -411,6 +420,29 @@ test "names of one host" {
     try testing.expect(!sameHost("", ".example.com"));
     try testing.expect(!sameHost("10.0.0.1", "10.0.0.2"));
     try testing.expect(sameHost("fd00::1", "FD00::1"));
+}
+
+test "a host recorded before a start stays if monitored again" {
+    const io = testing.io;
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    const Dropped = struct {
+        count: usize = 0,
+        fn monitor(_: *anyopaque, _: Host) void {}
+        fn unmonitor(ptr: *anyopaque, _: Host) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.count += 1;
+        }
+        fn forget(_: *anyopaque, _: []const u8) void {}
+    };
+    var dropped: Dropped = .{};
+    n.store = .{ .ptr = &dropped, .monitor = Dropped.monitor, .unmonitor = Dropped.unmonitor, .forget = Dropped.forget };
+    try n.monitor(io, "art", try .parse("192.168.213.11", 0));
+    try n.dropRecorded(io, .{ .name = "art", .address = "192.168.213.11" });
+    try testing.expectEqual(0, dropped.count);
+    try n.dropRecorded(io, .{ .name = "art", .address = "192.168.213.66" });
+    try n.dropRecorded(io, .{ .name = "hal", .address = "192.168.213.11" });
+    try testing.expectEqual(2, dropped.count);
 }
 
 test "monitor only so many hosts" {
