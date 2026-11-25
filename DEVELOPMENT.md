@@ -106,6 +106,7 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 ### Low
 
+* **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
 * **MNT tells whether a server path exists:** through a symbolic link in a writable export, ACCES means it exists and IO means it doesn't ([mount.zig:218](src/libnfsd/mount.zig:218)). Answer ACCES both ways.
 * **Strangers' MNT and handles cost work before refusal:** `realpath` runs as root on any path, possibly blocking on a dead network mount and stalling MOUNT over UDP ([mount.zig:218](src/libnfsd/mount.zig:218)); `find` resolves handles, telling STALE from ACCES, before matching ([nfs.zig:385](src/libnfsd/nfs.zig:385)). Check `admits` first.
 * **MOUNT EXPORT and DUMP answer any host** ([mount.zig:164](src/libnfsd/mount.zig:164), [mount.zig:186](src/libnfsd/mount.zig:186)): every export, rule, and mounted client. Answer only admitted hosts.
