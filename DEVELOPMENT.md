@@ -80,7 +80,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 
 ### Low
 
-* **Reply buffers:** every call reserves a full `max_record` reply buffer, even GETATTR; size them per procedure.
 * **Lock limits:** a host at its limit can't take a lock that would merge with its own; splitting a lock can exceed it by one.
 * **Maps:** a stored rule can name a map only the daemon's `--map` provides, so starting without it fails.
 * **CIDR keys** don't mask host bits, so `10.0.0.1/8` and `10.0.0.0/8` are separate rules.

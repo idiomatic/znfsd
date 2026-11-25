@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* A TCP call's reply buffer is as large as its program bounds the call's results (`server.Program.reply_bound`; NFS's are 1 KiB, plus what READ, READDIR, and READDIRPLUS ask for and READLINK's path), rather than a whole record's, so each NFS call in flight holds about what its reply needs from the buffer budget, not a megabyte
 * Names past 1024 bytes in LOOKUP, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK answer NAMETOOLONG, as shorter ones past 255 bytes do, rather than GARBAGE_ARGS; libnfsd's `nfs.max_path` is gone
 * `mount del HOST PATH` forgets the host's statd monitor only once it has no mount records left and holds no locks, so a host still using other mounts or locks still hears of a restart
 * At exit, the daemon removes its control socket through the directory it was bound in, and only if it's still the file bound, by device and inode, so a file swapped in at the path meanwhile is left alone

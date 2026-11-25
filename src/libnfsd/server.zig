@@ -50,6 +50,10 @@ pub const Program = struct {
     /// Writes the results of a successful call to `results` and returns
     /// `.success`, or returns another status and writes nothing.
     handle: *const fn (ptr: *anyopaque, ctx: Context, call: rpc.Call, results: *Io.Writer) rpc.Reply,
+    /// The most bytes of results `handle` writes for `call`, so a TCP
+    /// call's reply buffer holds no more; `handle` may take what it's given
+    /// as all the room there is. Without it, replies get a record's room.
+    reply_bound: ?*const fn (ptr: *anyopaque, call: rpc.Call) usize = null,
 };
 
 /// Size of a success header: xid, REPLY, MSG_ACCEPTED, AUTH_NONE verifier,
@@ -111,6 +115,21 @@ pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, ou
     return encodeStatus(out, call.xid, reply);
 }
 
+/// The room `dispatch` needs to answer `message`: what its program bounds
+/// its results to, else `max_record`, and never more.
+pub fn replyRoom(programs: []const Program, message: []const u8, max_record: usize) usize {
+    const call = switch (rpc.decodeCall(message)) {
+        .call => |call| call,
+        .ignore, .reject => return max_status_reply,
+    };
+    const program = for (programs) |*p| {
+        if (p.prog == call.prog) break p;
+    } else return max_status_reply;
+    if (call.vers < program.low or call.vers > program.high) return max_status_reply;
+    const bound = program.reply_bound orelse return @max(max_status_reply, max_record);
+    return @max(max_status_reply, @min(max_record, success_header +| bound(program.ptr, call)));
+}
+
 fn encodeStatus(out: []u8, xid: u32, reply: rpc.Reply) []const u8 {
     var w: Io.Writer = .fixed(out);
     reply.encode(.init(&w), xid) catch unreachable; // fits in `max_status_reply`
@@ -146,7 +165,7 @@ pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socke
 
 /// How TCP connections, accepted or adopted, are served.
 pub const ConnectionOptions = struct {
-    /// Largest record accepted, and the room each reply gets.
+    /// Largest record accepted, and the most room a reply gets.
     max_record: usize = 1024 * 1024 + 4096,
     /// Calls answered at once on one connection; their replies may go out
     /// in any order, matched by XID. Each holds up to two records' worth of
@@ -494,15 +513,16 @@ const Connection = struct {
             slot.busy.store(false, .release);
             c.free.post(c.io);
         }
-        c.reserve(c.options.max_record, slot.held) catch |err| switch (err) {
+        const room = replyRoom(c.programs, slot.message.items, c.options.max_record);
+        c.reserve(room, slot.held) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => |e| {
                 log.info("tcp: {f}: {t}", .{ c.ctx.from, e });
                 return c.broken();
             },
         };
-        slot.held += c.options.max_record;
-        slot.allocateReply(c.io, c.gpa, c.options.max_record) catch {
+        slot.held += room;
+        slot.allocateReply(c.io, c.gpa, room) catch {
             log.warn("tcp: out of memory", .{});
             return c.broken();
         };
@@ -806,6 +826,29 @@ fn encodeCall(buf: []u8, prog: u32, vers: u32, proc: u32, args: []const u8) []co
 
 fn acceptStat(reply: []const u8) u32 {
     return std.mem.readInt(u32, reply[20..24], .big);
+}
+
+test "replies get the room their program bounds them to" {
+    var echo: Echo = .{};
+    var bounded = echo.program();
+    bounded.prog = 400001;
+    bounded.reply_bound = struct {
+        fn bound(ptr: *anyopaque, call: rpc.Call) usize {
+            _ = ptr;
+            return call.args.len;
+        }
+    }.bound;
+    const programs = [_]Program{ echo.program(), bounded };
+    var call_buf: [64]u8 = undefined;
+    // Unbounded programs get a record's room; bounded ones what they say,
+    // up to that; status replies their own.
+    try testing.expectEqual(4096, replyRoom(&programs, encodeCall(&call_buf, 400000, 1, 1, "hal\x00"), 4096));
+    try testing.expectEqual(24 + 16, replyRoom(&programs, encodeCall(&call_buf, 400001, 1, 1, "perihelion\x00\x00hal\x00"), 4096));
+    try testing.expectEqual(36, replyRoom(&programs, encodeCall(&call_buf, 400001, 1, 1, "perihelion\x00\x00hal\x00"), 36));
+    try testing.expectEqual(max_status_reply, replyRoom(&programs, encodeCall(&call_buf, 400001, 1, 1, "hal\x00"), 4096));
+    try testing.expectEqual(max_status_reply, replyRoom(&programs, encodeCall(&call_buf, 400002, 1, 1, ""), 4096));
+    try testing.expectEqual(max_status_reply, replyRoom(&programs, encodeCall(&call_buf, 400000, 3, 1, ""), 4096));
+    try testing.expectEqual(max_status_reply, replyRoom(&programs, "skynet", 4096));
 }
 
 test "dispatch to programs, versions, and procedures" {

@@ -180,7 +180,38 @@ pub const Nfs = struct {
     }
 
     pub fn program(n: *Nfs) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .reply_bound = replyBound };
+    }
+
+    /// Room for any reply's status, handle, and attributes: every reply but
+    /// READ's, READDIR's, READDIRPLUS's, and READLINK's, which add their
+    /// data, takes under 400 bytes.
+    const small_reply = 1024;
+
+    /// The most bytes of results a call's reply takes: READ's and READDIR's
+    /// and READDIRPLUS's as their counts allow, READLINK's a path's.
+    fn replyBound(ptr: *anyopaque, call: rpc.Call) usize {
+        _ = ptr;
+        var d: xdr.Decoder = .init(call.args);
+        const proc = std.enums.fromInt(Proc, call.proc) orelse return small_reply;
+        // Arguments that don't decode are garbage, a status reply.
+        const count: u32 = switch (proc) {
+            .read => count: {
+                _ = d.opaque_(max_handle) catch return small_reply;
+                _ = d.u64_() catch return small_reply;
+                break :count @min(d.u32_() catch return small_reply, max_transfer);
+            },
+            .readdir, .readdirplus => {
+                _ = d.opaque_(max_handle) catch return small_reply;
+                _ = d.fixedOpaque(8 + 8) catch return small_reply; // cookie and verifier
+                if (proc == .readdirplus) _ = d.u32_() catch return small_reply; // dircount
+                // Whole replies, the RPC header too, limit listings.
+                return @max(small_reply, d.u32_() catch return small_reply);
+            },
+            .readlink => sys.max_path,
+            else => 0,
+        };
+        return small_reply + count;
     }
 
     pub const Located = struct {
@@ -1685,7 +1716,9 @@ const Fixture = struct {
         try c.encode(.init(&w));
         const programs = [_]server.Program{p};
         const ctx: server.Context = .{ .io = testing.io, .from = f.from, .protocol = .tcp };
-        const reply = server.dispatch(&programs, ctx, w.buffered(), &f.out).?;
+        // Only the room a TCP call would get, so replies are checked to fit.
+        const room = server.replyRoom(&programs, w.buffered(), f.out.len);
+        const reply = server.dispatch(&programs, ctx, w.buffered(), f.out[0..room]).?;
         try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
         return reply[24..];
     }
