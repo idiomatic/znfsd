@@ -137,6 +137,7 @@ pub fn serve(
         switch (err) {
             error.InUse => try stderr.print("znfsd: another znfsd is running, with control socket {s}\n", .{socket_path}),
             error.NotSocket => try stderr.print("znfsd: {s} isn't a socket; remove it or use --socket PATH\n", .{socket_path}),
+            error.PathTooLong => try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH\n", .{ socket_path, control.max_path }),
             else => try stderr.print("znfsd: control socket {s}: {t}\n", .{ socket_path, err }),
         }
         return 1;

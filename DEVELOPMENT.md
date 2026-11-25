@@ -97,7 +97,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 ### Low
 
-* **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
 

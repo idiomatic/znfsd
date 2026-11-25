@@ -53,6 +53,10 @@ fn run(
         try stderr.print("znfsd: no control socket path: {t}; use --socket PATH\n", .{err});
         return 2;
     };
+    if (socket.len > control.max_path) {
+        try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH\n", .{ socket, control.max_path });
+        return 2;
+    }
 
     if (c.noun == .serve) {
         var db = try openDb(io, arena, invocation.globals, environ, stderr) orelse return 1;
@@ -140,6 +144,18 @@ test "without the daemon, lock list is empty and lock del fails" {
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "lock", "del", "art" }, &out.writer, &err.writer));
+}
+
+test "a socket path too long is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    const socket = try std.fmt.allocPrint(arena, "/{s}", .{@as([control.max_path]u8, @splat('a'))});
+    try std.testing.expectEqual(2, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "stop" }, &out.writer, &err.writer));
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "longer than") != null);
 }
 
 test {

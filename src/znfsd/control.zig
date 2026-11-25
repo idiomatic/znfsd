@@ -20,6 +20,33 @@ const max_part = 16 * 1024 * 1024;
 /// so a silent one can't hold up every other command.
 const deadline: Io.Duration = .fromSeconds(5);
 
+/// The longest socket path: `sockaddr_un`'s, less its terminating NUL
+/// (103 bytes on macOS, 107 on Linux). std's conversion asserts a path
+/// fits rather than refusing it, so every path is checked first.
+pub const max_path = @typeInfo(@FieldType(std.c.sockaddr.un, "path")).array.len - 1;
+
+/// A socket path checked to fit, with its NUL.
+const Path = struct {
+    buf: [max_path + 1]u8,
+    len: usize,
+
+    fn init(path: []const u8) error{PathTooLong}!Path {
+        if (path.len > max_path) return error.PathTooLong;
+        var p: Path = .{ .buf = undefined, .len = path.len };
+        @memcpy(p.buf[0..path.len], path);
+        p.buf[path.len] = 0;
+        return p;
+    }
+
+    fn z(p: *const Path) [:0]const u8 {
+        return p.buf[0..p.len :0];
+    }
+
+    fn address(p: *const Path) net.UnixAddress {
+        return .{ .path = p.buf[0..p.len] };
+    }
+};
+
 /// The default socket path: per the user unless root, per the OS.
 pub fn defaultPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map, root: bool) error{ OutOfMemory, NoRuntimeDir }![]const u8 {
     if (root) return "/var/run/znfsd.sock";
@@ -35,13 +62,11 @@ pub const Reply = struct {
 };
 
 /// Sends `words` to the daemon at `path`; null when no daemon answers.
+/// Refuses a path past `max_path` with `error.PathTooLong`.
 pub fn send(io: Io, arena: std.mem.Allocator, path: []const u8, words: []const []const u8) !?Reply {
-    const address = net.UnixAddress.init(path) catch return null;
-    var z: [net.UnixAddress.max_len + 1]u8 = undefined;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    if (kindAt(z[0..path.len :0]) != .socket) return null;
-    const stream = address.connect(io) catch return null;
+    const p: Path = try .init(path);
+    if (kindAt(p.z()) != .socket) return null;
+    const stream = p.address().connect(io) catch return null;
     defer stream.close(io);
 
     var write_buf: [4096]u8 = undefined;
@@ -83,16 +108,14 @@ pub const Handler = struct {
     handle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) u8,
 };
 
-pub const ListenError = error{ InUse, SocketPath, NotSocket } || net.UnixAddress.ListenError;
+pub const ListenError = error{ InUse, PathTooLong, NotSocket } || net.UnixAddress.ListenError;
 
 /// Listens at `path`, replacing a stale socket but not a live daemon's,
 /// nor anything else there, with mode 0600.
 pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
-    const address = net.UnixAddress.init(path) catch return error.SocketPath;
-    var z: [net.UnixAddress.max_len + 1]u8 = undefined;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    switch (kindAt(z[0..path.len :0])) {
+    const p: Path = try .init(path);
+    const address = p.address();
+    switch (kindAt(p.z())) {
         .absent => {},
         .other => return error.NotSocket,
         .socket => {
@@ -100,7 +123,7 @@ pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
                 stream.close(io);
                 return error.InUse;
             } else |_| {}
-            _ = std.c.unlink(z[0..path.len :0]);
+            _ = std.c.unlink(p.z());
         },
     }
     // Only the owner may connect, from the moment the socket exists.
@@ -111,11 +134,8 @@ pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
 
 /// Removes the socket file when the daemon stops.
 pub fn remove(path: []const u8) void {
-    var z: [net.UnixAddress.max_len + 1]u8 = undefined;
-    if (path.len > net.UnixAddress.max_len) return;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    _ = std.c.unlink(z[0..path.len :0]);
+    const p = Path.init(path) catch return;
+    _ = std.c.unlink(p.z());
 }
 
 /// Answers requests on `server`, one at a time, until canceled.
@@ -219,6 +239,19 @@ test "send a command to a listening daemon" {
     defer silent.close(io);
     const again = (try send(io, arena_state.allocator(), path, &.{"stop"})).?;
     try testing.expectEqualStrings("stop;", again.out);
+}
+
+test "paths too long for a socket address are refused" {
+    const io = testing.io;
+    var buf: [net.UnixAddress.max_len + 2]u8 = @splat('a');
+    buf[0] = '/';
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    // Each length past ours, up to one past std's own limit.
+    for (max_path + 1..buf.len + 1) |len| {
+        try testing.expectError(error.PathTooLong, listen(io, buf[0..len]));
+        try testing.expectError(error.PathTooLong, send(io, arena_state.allocator(), buf[0..len], &.{"stop"}));
+    }
 }
 
 test "listen replaces only a socket" {
