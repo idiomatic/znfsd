@@ -132,7 +132,7 @@ Writes reach storage before the reply, except those a client sends as unstable, 
 
 ## Activity monitor
 
-While serving, znfsd shows live activity at <http://127.0.0.1:8049>: clients, calls by procedure with their timing, exports, mounts, locks, and the latest calls, refreshed each second. `--web [ADDR:]PORT` moves it, and `znfsd activity` prints the same snapshot as JSON, for scripts. There's no login, so it answers only on loopback by default, and there only to requests naming a loopback host.
+While serving, znfsd shows live activity at <http://127.0.0.1:8049>: clients, calls by procedure with their timing, exports, mounts, locks, and the latest calls, refreshed each second. `--web [ADDR:]PORT` moves it, and `znfsd activity` prints the same snapshot as JSON, for scripts. There's no login, so it listens only on loopback by default, where any local user can read it, though the control socket is yours alone. Whatever it's bound to, it answers only requests whose `Host` names its address and port (any IP address, when bound to all, as `--web 0.0.0.0:8049`), or `localhost` and the port where loopback reaches it, so a web page elsewhere can't reach it by DNS rebinding; browse to it by address, not by a host name. Bound beyond loopback, it shows anyone who can reach it your clients, exports, mounts, and locks, and `serve` warns of this at startup.
 
 ## How it was made
 

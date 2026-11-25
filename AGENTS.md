@@ -66,7 +66,8 @@ NFS v3 server daemon with few options and sensible defaults.
 * Paths from clients or handles: opened, stated, read as links, and queried for capacity through descriptors that follow no symbolic link in any component, so none reaches outside its export
 * Handle resolution: the stored last-known path, kept per export (a file reached through two keeps each one's rules), if its device and inode match and it lies in the handle's export; else `NFS3ERR_STALE`; NFS renames update stored paths
 * Control: Unix socket at `--socket`, mode 0600, its path at most `sockaddr_un`'s less its NUL (103 bytes on macOS, 107 on Linux), longer ones refused; `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else; a peer has 5 s to send its request, and 5 s to take the reply
-* Admin web server: `--web`, default `127.0.0.1:8049`; live activity monitor only, no auth; at most 64 connections at once, each closed after 10 s
+* Admin web server: `--web`, default `127.0.0.1:8049`; live activity monitor only, no auth; answers only a Host naming its bound address and port as an IP literal (any, bound to all), or `localhost` and the port where loopback reaches it, against DNS rebinding; warns at startup when bound beyond loopback; at most 64 connections at once, each closed after 10 s
+* Limit: on loopback, any local user can read the monitor, though the control socket is the owner's alone; and 64 connections renewed every 10 s keep it unavailable; it only shows activity, which `activity` also gets through the control socket, and a login is deferred (admin users)
 * `activity`: the monitor's snapshot as JSON, from the running daemon
 * Monitor tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
 

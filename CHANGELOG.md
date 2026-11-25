@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* The web monitor answers only requests whose `Host` names its bound address and port, or `localhost` and the port where loopback reaches it, wherever it's bound, so off loopback a web page can no longer read the snapshot by DNS rebinding; on loopback, `localhost` with another port is refused too; bound beyond loopback, `serve` warns that it has no login
 * A `--socket` path too long for a Unix socket address (over 103 bytes on macOS, 107 on Linux) is refused with an error, by `serve` and every command, rather than panicking in std's address conversion
 * FREE_ALL frees what its name holds from its address whether monitored or not, so it frees NM_LOCK's locks (Windows' client's), which are never monitored
 * Portmapper queries and callbacks use random XIDs, and the portmapper client takes replies only from the address it called, as callbacks already did, so another host can no longer forge a client's GETPORT reply and aim its callbacks elsewhere for 30 seconds

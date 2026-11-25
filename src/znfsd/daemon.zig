@@ -216,6 +216,10 @@ pub fn serve(
         break :blk null;
     };
     defer if (web_server) |*w| w.deinit(io);
+    if (web_server != null and !web.isLoopback(web_address)) {
+        try stderr.print("znfsd: activity monitor at {f} has no login: anyone who reaches it can read clients, exports, mounts, and locks\n", .{web_address});
+        try stderr.flush();
+    }
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });

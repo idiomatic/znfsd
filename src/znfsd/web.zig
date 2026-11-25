@@ -1,8 +1,8 @@
 //! The activity monitor's web server: a page, and a JSON snapshot it polls.
 //!
-//! HTTP/1.1, GET only, one request per connection. Bound to loopback, as by
-//! default, it answers only requests naming a loopback host, so a web page
-//! elsewhere can't reach it by DNS rebinding.
+//! HTTP/1.1, GET only, one request per connection. It answers only requests
+//! whose Host names the address it's bound to, or `localhost` where loopback
+//! reaches it, so a web page elsewhere can't reach it by DNS rebinding.
 
 const std = @import("std");
 const Io = std.Io;
@@ -39,10 +39,17 @@ pub fn parseAddress(text: []const u8) error{BadAddress}!net.IpAddress {
     return net.IpAddress.parse(host, port) catch error.BadAddress;
 }
 
-fn isLoopback(address: net.IpAddress) bool {
+pub fn isLoopback(address: net.IpAddress) bool {
     return switch (address) {
         .ip4 => |a| a.bytes[0] == 127,
         .ip6 => |a| a.isLoopBack(),
+    };
+}
+
+fn isUnspecified(address: net.IpAddress) bool {
+    return switch (address) {
+        .ip4 => |a| std.mem.allEqual(u8, &a.bytes, 0),
+        .ip6 => |a| std.mem.allEqual(u8, &a.bytes, 0),
     };
 }
 
@@ -50,7 +57,7 @@ fn isLoopback(address: net.IpAddress) bool {
 pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, provider: Provider) Io.Cancelable!void {
     var connections: Io.Group = .init;
     defer connections.cancel(io);
-    const loopback_only = isLoopback(server.socket.address);
+    const bound = server.socket.address;
     var open: std.atomic.Value(usize) = .init(0);
     while (true) {
         const stream = server.accept(io) catch |err| switch (err) {
@@ -65,7 +72,7 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, provider: Prov
             stream.close(io);
             continue;
         }
-        connections.concurrent(io, answer, .{ io, gpa, stream, provider, loopback_only, &open }) catch {
+        connections.concurrent(io, answer, .{ io, gpa, stream, provider, bound, &open }) catch {
             _ = open.fetchSub(1, .monotonic);
             stream.close(io);
         };
@@ -79,7 +86,7 @@ fn watchdog(io: Io, stream: net.Stream) Io.Cancelable!void {
     stream.shutdown(io, .both) catch {};
 }
 
-fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, provider: Provider, loopback_only: bool, open: *std.atomic.Value(usize)) void {
+fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, provider: Provider, bound: net.IpAddress, open: *std.atomic.Value(usize)) void {
     defer _ = open.fetchSub(1, .monotonic);
     defer stream.close(io);
     var timer = io.concurrent(watchdog, .{ io, stream }) catch return;
@@ -113,7 +120,7 @@ fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, provider: Provider
     const method = parts.next() orelse return;
     const target = parts.next() orelse return;
     if (!std.mem.eql(u8, method, "GET")) return respond(w, "405 Method Not Allowed", "text/plain", "GET only\n");
-    if (loopback_only and !loopbackHost(host)) return respond(w, "403 Forbidden", "text/plain", "not a loopback host\n");
+    if (!admits(bound, host)) return respond(w, "403 Forbidden", "text/plain", "not this server's host\n");
 
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (std.mem.eql(u8, path, "/")) return respond(w, "200 OK", "text/html; charset=utf-8", page);
@@ -130,15 +137,36 @@ fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, provider: Provider
     respond(w, "404 Not Found", "text/plain", "not found\n");
 }
 
-/// Whether a Host header names loopback: 127.x, localhost, or [::1].
-fn loopbackHost(host: []const u8) bool {
-    const name = if (std.mem.startsWith(u8, host, "["))
-        host[0 .. (std.mem.indexOfScalar(u8, host, ']') orelse return false) + 1]
+/// Whether a request whose Host header is `host` may be answered by the
+/// server bound at `bound`: one naming the bound address and port, as an
+/// IP literal (any, when bound to all addresses), or `localhost` and the
+/// port when loopback reaches the server. No other name is admitted, so a
+/// page elsewhere can't reach the server by DNS rebinding.
+fn admits(bound: net.IpAddress, host: []const u8) bool {
+    var name = host;
+    var bracketed = false;
+    var port: u16 = 80; // HTTP's, when Host names none
+    if (std.mem.startsWith(u8, host, "[")) {
+        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        name = host[1..end];
+        bracketed = true;
+        const rest = host[end + 1 ..];
+        if (rest.len > 0) {
+            if (rest[0] != ':') return false;
+            port = std.fmt.parseInt(u16, rest[1..], 10) catch return false;
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| {
+        name = host[0..colon];
+        port = std.fmt.parseInt(u16, host[colon + 1 ..], 10) catch return false;
+    }
+    if (port != bound.getPort()) return false;
+    if (!bracketed and std.mem.endsWith(u8, name, ".")) name = name[0 .. name.len - 1];
+    if (!bracketed and std.ascii.eqlIgnoreCase(name, "localhost")) return isLoopback(bound) or isUnspecified(bound);
+    const named: net.IpAddress = if (bracketed)
+        .{ .ip6 = net.Ip6Address.parse(name, port) catch return false }
     else
-        host[0 .. std.mem.lastIndexOfScalar(u8, host, ':') orelse host.len];
-    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "[::1]")) return true;
-    const a = net.Ip4Address.parse(name, 0) catch return false;
-    return a.bytes[0] == 127;
+        .{ .ip4 = net.Ip4Address.parse(name, port) catch return false };
+    return isUnspecified(bound) or named.eql(&bound);
 }
 
 fn respond(w: *Io.Writer, status: []const u8, content_type: []const u8, body: []const u8) void {
@@ -162,14 +190,47 @@ test "addresses" {
     try testing.expectError(error.BadAddress, parseAddress("skynet"));
 }
 
-test "loopback hosts" {
-    try testing.expect(loopbackHost("127.0.0.1:8049"));
-    try testing.expect(loopbackHost("localhost:8049"));
-    try testing.expect(loopbackHost("LOCALHOST"));
-    try testing.expect(loopbackHost("[::1]:8049"));
-    try testing.expect(!loopbackHost("skynet.example.com:8049"));
-    try testing.expect(!loopbackHost("[fd00::1]:8049"));
-    try testing.expect(!loopbackHost(""));
+test "hosts admitted" {
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(8049) };
+    try testing.expect(admits(loopback, "127.0.0.1:8049"));
+    try testing.expect(admits(loopback, "localhost:8049"));
+    try testing.expect(admits(loopback, "LocalHost:8049"));
+    try testing.expect(admits(loopback, "localhost.:8049"));
+    try testing.expect(!admits(loopback, "localhost"));
+    try testing.expect(!admits(loopback, "127.0.0.1:9000"));
+    try testing.expect(!admits(loopback, "127.0.0.2:8049"));
+    try testing.expect(!admits(loopback, "[::1]:8049"));
+    try testing.expect(!admits(loopback, "skynet.example.com:8049"));
+    try testing.expect(!admits(loopback, "localhost:8049x"));
+    try testing.expect(!admits(loopback, ""));
+
+    const loopback6: net.IpAddress = .{ .ip6 = .loopback(8049) };
+    try testing.expect(admits(loopback6, "[::1]:8049"));
+    try testing.expect(admits(loopback6, "[0:0::1]:8049"));
+    try testing.expect(admits(loopback6, "localhost:8049"));
+    try testing.expect(!admits(loopback6, "[::1]"));
+    try testing.expect(!admits(loopback6, "[::1]8049"));
+    try testing.expect(!admits(loopback6, "::1:8049"));
+    try testing.expect(!admits(loopback6, "[localhost]:8049"));
+
+    const all = try parseAddress("0.0.0.0:8049");
+    try testing.expect(admits(all, "192.168.213.11:8049"));
+    try testing.expect(admits(all, "[fd00::1]:8049"));
+    try testing.expect(admits(all, "localhost:8049"));
+    try testing.expect(!admits(all, "perihelion.local:8049"));
+    try testing.expect(!admits(all, "192.168.213.11:80"));
+
+    const lan = try parseAddress("192.168.213.11:8049");
+    try testing.expect(admits(lan, "192.168.213.11:8049"));
+    try testing.expect(admits(lan, "192.168.213.11.:8049"));
+    try testing.expect(!admits(lan, "localhost:8049"));
+    try testing.expect(!admits(lan, "10.0.0.1:8049"));
+    try testing.expect(!admits(lan, "skynet.example.com:8049"));
+
+    const http: net.IpAddress = .{ .ip4 = .loopback(80) };
+    try testing.expect(admits(http, "localhost"));
+    try testing.expect(admits(http, "127.0.0.1"));
+    try testing.expect(admits(http, "localhost:80"));
 }
 
 test "serve the page and snapshot, and refuse other hosts" {
@@ -202,16 +263,20 @@ test "serve the page and snapshot, and refuse other hosts" {
     };
     var out: [8192]u8 = undefined;
     const addr = server.socket.address;
-    var r = try Get.run(addr, "GET /activity.json HTTP/1.1\r\nHost: 127.0.0.1:8049\r\n\r\n", &out);
+    var req_buf: [256]u8 = undefined;
+    const port = addr.getPort();
+    var r = try Get.run(addr, try std.fmt.bufPrint(&req_buf, "GET /activity.json HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port}), &out);
     try testing.expectStringStartsWith(r, "HTTP/1.1 200 OK");
     try testing.expect(std.mem.endsWith(u8, r, "{\"hal\":9000}"));
-    r = try Get.run(addr, "GET / HTTP/1.1\r\nHost: localhost:8049\r\n\r\n", &out);
+    r = try Get.run(addr, try std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: localhost:{d}\r\n\r\n", .{port}), &out);
     try testing.expect(std.mem.indexOf(u8, r, "text/html") != null);
-    r = try Get.run(addr, "GET / HTTP/1.1\r\nHost: skynet.example.com\r\n\r\n", &out);
+    r = try Get.run(addr, try std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: skynet.example.com:{d}\r\n\r\n", .{port}), &out);
     try testing.expectStringStartsWith(r, "HTTP/1.1 403");
-    r = try Get.run(addr, "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n", &out);
+    r = try Get.run(addr, "GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n", &out);
+    try testing.expectStringStartsWith(r, "HTTP/1.1 403");
+    r = try Get.run(addr, try std.fmt.bufPrint(&req_buf, "POST / HTTP/1.1\r\nHost: localhost:{d}\r\n\r\n", .{port}), &out);
     try testing.expectStringStartsWith(r, "HTTP/1.1 405");
-    r = try Get.run(addr, "GET /etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n", &out);
+    r = try Get.run(addr, try std.fmt.bufPrint(&req_buf, "GET /etc/passwd HTTP/1.1\r\nHost: localhost:{d}\r\n\r\n", .{port}), &out);
     try testing.expectStringStartsWith(r, "HTTP/1.1 404");
 }
 
