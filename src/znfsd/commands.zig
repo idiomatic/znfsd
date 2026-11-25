@@ -77,7 +77,7 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             if (args.len > 1) return usage(c, "export list [PATH]");
             const path = if (args.len == 1) try exportPath(c, args[0], false) else null;
             var rows: std.ArrayList([3][]const u8) = .empty;
-            for (try c.db.rules(c.arena, path)) |r| try rows.append(c.arena, .{ r.path, r.client, r.options });
+            for (if (path) |p| try c.db.pathRules(c.arena, p) else try c.db.rules(c.arena)) |r| try rows.append(c.arena, .{ r.path, r.client, r.options });
             try table(c.out, 3, rows.items);
         },
         .add, .set => {
@@ -108,8 +108,8 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .del => {
             if (args.len < 1 or args.len > 2) return usage(c, "export del PATH [CLIENT]");
             const path = try exportPath(c, args[0], false) orelse return 1;
-            const who = if (args.len == 2) try dbm.clientKey(c.arena, args[1]) else null;
-            if (try c.db.deleteRules(path, who) == 0) {
+            const deleted = if (args.len == 2) try c.db.deleteRule(path, try dbm.clientKey(c.arena, args[1])) else try c.db.deletePathRules(path);
+            if (deleted == 0) {
                 try c.err.print("znfsd: no such rule\n", .{});
                 return 1;
             }
@@ -123,7 +123,7 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .list => {
             if (args.len > 1) return usage(c, "group list [GROUP]");
             var rows: std.ArrayList([2][]const u8) = .empty;
-            for (try c.db.members(c.arena, if (args.len == 1) args[0] else null)) |m| try rows.append(c.arena, .{ m.name, m.client });
+            for (if (args.len == 1) try c.db.groupMembers(c.arena, args[0]) else try c.db.members(c.arena)) |m| try rows.append(c.arena, .{ m.name, m.client });
             try table(c.out, 2, rows.items);
         },
         .add => {
@@ -143,9 +143,9 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             if (args.len < 1) return usage(c, "group del GROUP [CLIENT ...]");
             var removed: usize = 0;
             if (args.len == 1) {
-                removed = try c.db.deleteMembers(args[0], null);
+                removed = try c.db.deleteGroup(args[0]);
             } else for (args[1..]) |who| {
-                removed += try c.db.deleteMembers(args[0], try dbm.clientKey(c.arena, who));
+                removed += try c.db.deleteMember(args[0], try dbm.clientKey(c.arena, who));
             }
             if (removed == 0) {
                 try c.err.print("znfsd: no such group or member\n", .{});
@@ -162,7 +162,7 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .list => {
             if (args.len > 1) return usage(c, "map list [MAP]");
             var rows: std.ArrayList([3][]const u8) = .empty;
-            for (try c.db.mapEntries(c.arena, if (args.len == 1) args[0] else null)) |m| {
+            for (if (args.len == 1) try c.db.entriesOfMap(c.arena, args[0]) else try c.db.mapEntries(c.arena)) |m| {
                 try rows.append(c.arena, .{ m.name, m.local, if (m.remote.len == 0) "anon" else m.remote });
             }
             try table(c.out, 3, rows.items);
@@ -206,7 +206,7 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 try remotes.append(c.arena, rw.written());
             }
             // A map with no entries left is gone, so rules mustn't name it.
-            const left = for (try c.db.mapEntries(c.arena, args[0])) |e| {
+            const left = for (try c.db.entriesOfMap(c.arena, args[0])) |e| {
                 if (args.len > 1 and !contains(remotes.items, e.remote)) break true;
             } else false;
             if (!left) if (try mapUser(c, args[0])) |path| {
@@ -215,9 +215,9 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             };
             var removed: usize = 0;
             if (args.len == 1) {
-                removed = try c.db.deleteMapEntries(args[0], null);
+                removed = try c.db.deleteMap(args[0]);
             } else for (remotes.items) |r| {
-                removed += try c.db.deleteMapEntries(args[0], r);
+                removed += try c.db.deleteMapEntry(args[0], r);
             }
             if (removed == 0) {
                 try c.err.print("znfsd: no such map or entry\n", .{});
@@ -239,13 +239,13 @@ fn contains(list: []const []const u8, item: []const u8) bool {
 /// from serving, and treating it as unmapped would pass IDs through that
 /// the rule meant to translate.
 fn mapStored(c: Context, name: []const u8) !bool {
-    return (try c.db.mapEntries(c.arena, name)).len > 0;
+    return (try c.db.entriesOfMap(c.arena, name)).len > 0;
 }
 
 /// The path of a rule that needs stored map `name`: any stored rule naming
 /// it, or a running daemon's ephemeral one unless its own map shadows it.
 fn mapUser(c: Context, name: []const u8) !?[]const u8 {
-    for (try c.db.rules(c.arena, null)) |r| {
+    for (try c.db.rules(c.arena)) |r| {
         const options = dbm.parseOptions(r.options) catch continue;
         if (options.map) |m| if (std.mem.eql(u8, m, name)) return r.path;
     }
@@ -287,7 +287,7 @@ fn mountCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .list => {
             if (args.len > 1) return usage(c, "mount list [PATH]");
             var rows: std.ArrayList([2][]const u8) = .empty;
-            for (try c.db.mounts(c.arena, if (args.len == 1) args[0] else null)) |m| try rows.append(c.arena, .{ m.host, m.path });
+            for (if (args.len == 1) try c.db.pathMounts(c.arena, args[0]) else try c.db.mounts(c.arena)) |m| try rows.append(c.arena, .{ m.host, m.path });
             try table(c.out, 2, rows.items);
         },
         .del => {
@@ -384,7 +384,7 @@ test "rules name only maps that exist, and maps in use stay" {
     const rule: exports.Rule = .{ .path = "/srv", .client = .any, .options = .{ .map = "hal" } };
     live.ephemera = .{ .maps = &.{"perihelion"}, .rules = &.{rule} };
     try testing.expectEqual(1, try run(live, .@"export", .add, &.{ s.dir, "*", "map=perihelion" }));
-    try testing.expectEqual(0, (try s.db.rules(c.arena, null)).len);
+    try testing.expectEqual(0, (try s.db.rules(c.arena)).len);
     try testing.expectEqual(0, try run(live, .map, .add, &.{ "hal", "501" }));
     try testing.expectEqual(1, try run(live, .map, .del, &.{"hal"}));
 }
@@ -439,9 +439,9 @@ test "clients are one key however they're written" {
     const c = s.context();
     try testing.expectEqual(0, try run(c, .@"export", .add, &.{ s.dir, "10.0.0.1/32", "ro" }));
     try testing.expectEqual(0, try run(c, .@"export", .set, &.{ s.dir, "::ffff:10.0.0.1", "rw" }));
-    try testing.expectEqual(1, (try s.db.rules(c.arena, null)).len);
+    try testing.expectEqual(1, (try s.db.rules(c.arena)).len);
     try testing.expectEqual(0, try run(c, .@"export", .del, &.{ s.dir, "10.0.0.1" }));
     try testing.expectEqual(0, try run(c, .group, .add, &.{ "lab", "10.1.0.0/16", "::ffff:10.1.0.0/112" }));
-    try testing.expectEqual(1, (try s.db.members(c.arena, "lab")).len);
+    try testing.expectEqual(1, (try s.db.groupMembers(c.arena, "lab")).len);
     try testing.expectEqual(0, try run(c, .group, .del, &.{ "lab", "::ffff:10.1.0.0/112" }));
 }

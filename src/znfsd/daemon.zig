@@ -146,7 +146,7 @@ pub fn serve(
 
     var mount: libnfsd.mount.Mount = .init(gpa, table);
     defer mount.deinit();
-    for (try db.mounts(arena, null)) |m| try mount.restore(io, m.host, m.path);
+    for (try db.mounts(arena)) |m| try mount.restore(io, m.host, m.path);
     mount.store = db.mountStore();
     var files: libnfsd.files.Files = .init(gpa);
     defer files.deinit();

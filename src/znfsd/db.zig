@@ -238,11 +238,17 @@ pub const Db = struct {
 
     pub const StoredRule = struct { path: []const u8, client: []const u8, options: []const u8 };
 
-    pub fn rules(db: *Db, arena: std.mem.Allocator, path: ?[]const u8) Error![]StoredRule {
-        var stmt = if (path) |p|
-            try db.prepare("SELECT path, client, options FROM export_rules WHERE path = ?1 ORDER BY path, client", &.{p})
-        else
-            try db.prepare("SELECT path, client, options FROM export_rules ORDER BY path, client", &.{});
+    pub fn rules(db: *Db, arena: std.mem.Allocator) Error![]StoredRule {
+        return collectRules(arena, try db.prepare("SELECT path, client, options FROM export_rules ORDER BY path, client", &.{}));
+    }
+
+    /// The rules for `path`.
+    pub fn pathRules(db: *Db, arena: std.mem.Allocator, path: []const u8) Error![]StoredRule {
+        return collectRules(arena, try db.prepare("SELECT path, client, options FROM export_rules WHERE path = ?1 ORDER BY client", &.{path}));
+    }
+
+    fn collectRules(arena: std.mem.Allocator, statement: Stmt) Error![]StoredRule {
+        var stmt = statement;
         defer stmt.finish();
         var out: std.ArrayList(StoredRule) = .empty;
         while (try stmt.next()) {
@@ -268,8 +274,12 @@ pub const Db = struct {
             "ON CONFLICT (path, client) DO UPDATE SET options = excluded.options", &.{ path, client, options });
     }
 
-    pub fn deleteRules(db: *Db, path: []const u8, client: ?[]const u8) Error!usize {
-        if (client) |c| return db.run("DELETE FROM export_rules WHERE path = ?1 AND client = ?2", &.{ path, c });
+    pub fn deleteRule(db: *Db, path: []const u8, client: []const u8) Error!usize {
+        return db.run("DELETE FROM export_rules WHERE path = ?1 AND client = ?2", &.{ path, client });
+    }
+
+    /// Deletes every rule for `path`.
+    pub fn deletePathRules(db: *Db, path: []const u8) Error!usize {
         return db.run("DELETE FROM export_rules WHERE path = ?1", &.{path});
     }
 
@@ -277,11 +287,17 @@ pub const Db = struct {
 
     pub const Member = struct { name: []const u8, client: []const u8 };
 
-    pub fn members(db: *Db, arena: std.mem.Allocator, name: ?[]const u8) Error![]Member {
-        var stmt = if (name) |n|
-            try db.prepare("SELECT name, client FROM group_members WHERE name = ?1 ORDER BY name, client", &.{n})
-        else
-            try db.prepare("SELECT name, client FROM group_members ORDER BY name, client", &.{});
+    pub fn members(db: *Db, arena: std.mem.Allocator) Error![]Member {
+        return collectMembers(arena, try db.prepare("SELECT name, client FROM group_members ORDER BY name, client", &.{}));
+    }
+
+    /// The members of group `name`.
+    pub fn groupMembers(db: *Db, arena: std.mem.Allocator, name: []const u8) Error![]Member {
+        return collectMembers(arena, try db.prepare("SELECT name, client FROM group_members WHERE name = ?1 ORDER BY client", &.{name}));
+    }
+
+    fn collectMembers(arena: std.mem.Allocator, statement: Stmt) Error![]Member {
+        var stmt = statement;
         defer stmt.finish();
         var out: std.ArrayList(Member) = .empty;
         while (try stmt.next()) {
@@ -294,8 +310,12 @@ pub const Db = struct {
         _ = try db.run("INSERT OR IGNORE INTO group_members (name, client) VALUES (?1, ?2)", &.{ name, client });
     }
 
-    pub fn deleteMembers(db: *Db, name: []const u8, client: ?[]const u8) Error!usize {
-        if (client) |c| return db.run("DELETE FROM group_members WHERE name = ?1 AND client = ?2", &.{ name, c });
+    pub fn deleteMember(db: *Db, name: []const u8, client: []const u8) Error!usize {
+        return db.run("DELETE FROM group_members WHERE name = ?1 AND client = ?2", &.{ name, client });
+    }
+
+    /// Deletes group `name`: all its members.
+    pub fn deleteGroup(db: *Db, name: []const u8) Error!usize {
         return db.run("DELETE FROM group_members WHERE name = ?1", &.{name});
     }
 
@@ -303,11 +323,17 @@ pub const Db = struct {
 
     pub const StoredMapEntry = struct { name: []const u8, local: []const u8, remote: []const u8 };
 
-    pub fn mapEntries(db: *Db, arena: std.mem.Allocator, name: ?[]const u8) Error![]StoredMapEntry {
-        var stmt = if (name) |n|
-            try db.prepare("SELECT name, local, remote FROM map_entries WHERE name = ?1 ORDER BY name, remote", &.{n})
-        else
-            try db.prepare("SELECT name, local, remote FROM map_entries ORDER BY name, remote", &.{});
+    pub fn mapEntries(db: *Db, arena: std.mem.Allocator) Error![]StoredMapEntry {
+        return collectMapEntries(arena, try db.prepare("SELECT name, local, remote FROM map_entries ORDER BY name, remote", &.{}));
+    }
+
+    /// The entries of map `name`.
+    pub fn entriesOfMap(db: *Db, arena: std.mem.Allocator, name: []const u8) Error![]StoredMapEntry {
+        return collectMapEntries(arena, try db.prepare("SELECT name, local, remote FROM map_entries WHERE name = ?1 ORDER BY remote", &.{name}));
+    }
+
+    fn collectMapEntries(arena: std.mem.Allocator, statement: Stmt) Error![]StoredMapEntry {
+        var stmt = statement;
         defer stmt.finish();
         var out: std.ArrayList(StoredMapEntry) = .empty;
         while (try stmt.next()) {
@@ -326,8 +352,13 @@ pub const Db = struct {
             "ON CONFLICT (name, remote) DO UPDATE SET local = excluded.local", &.{ name, local, remote });
     }
 
-    pub fn deleteMapEntries(db: *Db, name: []const u8, remote: ?[]const u8) Error!usize {
-        if (remote) |r| return db.run("DELETE FROM map_entries WHERE name = ?1 AND remote = ?2", &.{ name, r });
+    /// Deletes the entry for `remote` ("" for the anon).
+    pub fn deleteMapEntry(db: *Db, name: []const u8, remote: []const u8) Error!usize {
+        return db.run("DELETE FROM map_entries WHERE name = ?1 AND remote = ?2", &.{ name, remote });
+    }
+
+    /// Deletes map `name`: all its entries.
+    pub fn deleteMap(db: *Db, name: []const u8) Error!usize {
         return db.run("DELETE FROM map_entries WHERE name = ?1", &.{name});
     }
 
@@ -335,11 +366,17 @@ pub const Db = struct {
 
     pub const Mount = struct { host: []const u8, path: []const u8 };
 
-    pub fn mounts(db: *Db, arena: std.mem.Allocator, path: ?[]const u8) Error![]Mount {
-        var stmt = if (path) |p|
-            try db.prepare("SELECT host, path FROM mounts WHERE path = ?1 ORDER BY path, host", &.{p})
-        else
-            try db.prepare("SELECT host, path FROM mounts ORDER BY path, host", &.{});
+    pub fn mounts(db: *Db, arena: std.mem.Allocator) Error![]Mount {
+        return collectMounts(arena, try db.prepare("SELECT host, path FROM mounts ORDER BY path, host", &.{}));
+    }
+
+    /// The mounts of `path`.
+    pub fn pathMounts(db: *Db, arena: std.mem.Allocator, path: []const u8) Error![]Mount {
+        return collectMounts(arena, try db.prepare("SELECT host, path FROM mounts WHERE path = ?1 ORDER BY host", &.{path}));
+    }
+
+    fn collectMounts(arena: std.mem.Allocator, statement: Stmt) Error![]Mount {
+        var stmt = statement;
         defer stmt.finish();
         var out: std.ArrayList(Mount) = .empty;
         while (try stmt.next()) {
@@ -527,12 +564,12 @@ pub const Db = struct {
     /// Builds an export table from the stored rules, groups, and maps.
     pub fn table(db: *Db, arena: std.mem.Allocator) (Error || exports.Client.ParseError || exports.Options.ParseError || error{BadMap})!Loaded {
         var loaded: Loaded = .{};
-        for (try db.members(arena, null)) |m| {
+        for (try db.members(arena)) |m| {
             const gop = try loaded.groups.getOrPut(arena, m.name);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(arena, try .parse(m.client));
         }
-        for (try db.mapEntries(arena, null)) |m| {
+        for (try db.mapEntries(arena)) |m| {
             const gop = try loaded.maps.getOrPut(arena, m.name);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(arena, .{
@@ -540,7 +577,7 @@ pub const Db = struct {
                 .remote = if (m.remote.len == 0) null else exports.Ids.parse(m.remote) catch return error.BadMap,
             });
         }
-        for (try db.rules(arena, null)) |r| {
+        for (try db.rules(arena)) |r| {
             try loaded.rules.append(arena, .{
                 .path = r.path,
                 .client = try .parse(r.client),
@@ -642,9 +679,9 @@ test "store, merge, list, and delete rules and groups" {
     try db.putRule("/srv", "@lab", "rw,squash=all");
     try db.addMember("lab", "10.1.0.0/16");
     try db.addMember("lab", "10.1.0.0/16");
-    try testing.expectEqual(2, (try db.rules(arena, "/srv")).len);
+    try testing.expectEqual(2, (try db.pathRules(arena, "/srv")).len);
     try testing.expectEqualStrings("rw,squash=all", (try db.ruleOptions(arena, "/srv", "@lab")).?);
-    try testing.expectEqual(1, (try db.members(arena, "lab")).len);
+    try testing.expectEqual(1, (try db.groupMembers(arena, "lab")).len);
 
     const loaded = try db.table(arena);
     try testing.expectEqual(2, loaded.rules.items.len);
@@ -653,9 +690,9 @@ test "store, merge, list, and delete rules and groups" {
     // Reopening finds the same state.
     db.close();
     db = try .open(path);
-    try testing.expectEqual(1, try db.deleteRules("/srv", "*"));
-    try testing.expectEqual(1, (try db.rules(arena, null)).len);
-    try testing.expectEqual(1, try db.deleteMembers("lab", null));
+    try testing.expectEqual(1, try db.deleteRule("/srv", "*"));
+    try testing.expectEqual(1, (try db.rules(arena)).len);
+    try testing.expectEqual(1, try db.deleteGroup("lab"));
 }
 
 test "NSM state numbers advance and stay odd" {
@@ -787,12 +824,12 @@ test "clients are keyed canonically, and older rows rekeyed" {
 
     db = try .open(path);
     defer db.close();
-    const rules_ = try db.rules(arena, null);
+    const rules_ = try db.rules(arena);
     try testing.expectEqual(2, rules_.len);
     try testing.expectEqualStrings("10.0.0.1", rules_[0].client);
     try testing.expectEqualStrings("rw,squash=root", rules_[0].options);
     try testing.expectEqualStrings("10.0.0.2", rules_[1].client);
-    const lab = try db.members(arena, "lab");
+    const lab = try db.groupMembers(arena, "lab");
     try testing.expectEqual(1, lab.len);
     try testing.expectEqualStrings("10.1.0.0/16", lab[0].client);
 
@@ -804,7 +841,7 @@ test "clients are keyed canonically, and older rows rekeyed" {
     try db.exec("PRAGMA user_version = 7");
     db.close();
     db = try .open(path);
-    const masked = try db.rules(arena, null);
+    const masked = try db.rules(arena);
     try testing.expectEqual(2, masked.len);
     try testing.expectEqualStrings("10.0.0.0/8", masked[0].client);
     try testing.expectEqualStrings("rw,squash=root", masked[0].options);
