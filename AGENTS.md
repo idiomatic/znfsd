@@ -61,6 +61,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Control: Unix socket at `--socket`, mode 0600; `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else; a peer has 5 s to send its request, and 5 s to take the reply
 * Admin web server: `--web`, default `127.0.0.1:8049`; live activity monitor only, no auth; at most 64 connections at once, each closed after 10 s
 * `activity`: the monitor's snapshot as JSON, from the running daemon
+* Monitor tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
 
 ## Code
 

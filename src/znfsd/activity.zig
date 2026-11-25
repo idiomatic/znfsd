@@ -8,7 +8,24 @@ const server = libnfsd.server;
 
 pub const recent_max = 200;
 
-const Key = struct { prog: u32, proc: u32 };
+/// Clients kept at once; past it, the one heard from longest ago makes
+/// way, so callers spraying addresses can't grow the table.
+pub const clients_max = 1024;
+
+/// A program and procedure, as calls are counted by: programs not served,
+/// and procedures past a program's, are each one row (`other`), so callers
+/// can't grow the table either.
+const Key = struct {
+    prog: u32,
+    proc: u32,
+
+    const other = std.math.maxInt(u32);
+
+    fn of(prog: u32, proc: u32) Key {
+        const names = procedureNames(prog) orelse return .{ .prog = other, .proc = other };
+        return .{ .prog = prog, .proc = if (proc < names.len) proc else other };
+    }
+};
 
 const ProcStat = struct {
     calls: u64 = 0,
@@ -71,7 +88,7 @@ pub const Activity = struct {
         a.mutex.lockUncancelable(io);
         defer a.mutex.unlock(io);
         a.total += 1;
-        if (a.procs.getOrPut(a.gpa, .{ .prog = call.prog, .proc = call.proc })) |gop| {
+        if (a.procs.getOrPut(a.gpa, .of(call.prog, call.proc))) |gop| {
             if (!gop.found_existing) gop.value_ptr.* = .{};
             gop.value_ptr.calls += 1;
             if (call.reply != .success and call.reply != .none) gop.value_ptr.errors += 1;
@@ -82,9 +99,12 @@ pub const Activity = struct {
             c.calls += 1;
             c.bytes += call.bytes;
             c.last_ms = now;
-        } else if (a.gpa.dupe(u8, client)) |key| {
-            a.clients.put(a.gpa, key, .{ .calls = 1, .bytes = call.bytes, .last_ms = now }) catch a.gpa.free(key);
-        } else |_| {}
+        } else {
+            if (a.clients.count() >= clients_max) a.evictOldestClient();
+            if (a.gpa.dupe(u8, client)) |key| {
+                a.clients.put(a.gpa, key, .{ .calls = 1, .bytes = call.bytes, .last_ms = now }) catch a.gpa.free(key);
+            } else |_| {}
+        }
         var r: Recent = .{
             .time_ms = now,
             .client = undefined,
@@ -99,6 +119,18 @@ pub const Activity = struct {
         a.recent[a.recent_next] = r;
         a.recent_next = (a.recent_next + 1) % recent_max;
         a.recent_len = @min(a.recent_len + 1, recent_max);
+    }
+
+    /// Forgets the client heard from longest ago.
+    fn evictOldestClient(a: *Activity) void {
+        var it = a.clients.iterator();
+        var oldest = it.next() orelse return;
+        while (it.next()) |e| {
+            if (e.value_ptr.last_ms < oldest.value_ptr.last_ms) oldest = e;
+        }
+        const key = oldest.key_ptr.*;
+        a.clients.removeByPtr(oldest.key_ptr);
+        a.gpa.free(key);
     }
 
     pub const ProcRow = struct {
@@ -139,6 +171,23 @@ pub const Activity = struct {
 
     /// A copy of the activity so far, in `arena`.
     pub fn snapshot(a: *Activity, io: Io, arena: std.mem.Allocator) !Snapshot {
+        const s = try a.copy(io, arena);
+        // Sorted once copied, so calls being observed needn't wait.
+        std.mem.sort(ProcRow, s.procedures, {}, struct {
+            fn more(_: void, x: ProcRow, y: ProcRow) bool {
+                return x.calls > y.calls;
+            }
+        }.more);
+        std.mem.sort(ClientRow, s.clients, {}, struct {
+            fn later(_: void, x: ClientRow, y: ClientRow) bool {
+                return x.last_ms > y.last_ms;
+            }
+        }.later);
+        return s;
+    }
+
+    /// The activity so far, unsorted, in `arena`.
+    fn copy(a: *Activity, io: Io, arena: std.mem.Allocator) !Snapshot {
         try a.mutex.lock(io);
         defer a.mutex.unlock(io);
         var procs: std.ArrayList(ProcRow) = .empty;
@@ -151,11 +200,6 @@ pub const Activity = struct {
             .average_us = e.value_ptr.nanoseconds / @max(1, e.value_ptr.calls) / 1000,
             .bytes = e.value_ptr.bytes,
         });
-        std.mem.sort(ProcRow, procs.items, {}, struct {
-            fn more(_: void, x: ProcRow, y: ProcRow) bool {
-                return x.calls > y.calls;
-            }
-        }.more);
         var clients: std.ArrayList(ClientRow) = .empty;
         var cit = a.clients.iterator();
         while (cit.next()) |e| try clients.append(arena, .{
@@ -164,11 +208,6 @@ pub const Activity = struct {
             .bytes = e.value_ptr.bytes,
             .last_ms = e.value_ptr.last_ms,
         });
-        std.mem.sort(ClientRow, clients.items, {}, struct {
-            fn later(_: void, x: ClientRow, y: ClientRow) bool {
-                return x.last_ms > y.last_ms;
-            }
-        }.later);
         const recent = try arena.alloc(RecentRow, a.recent_len);
         for (recent, 0..) |*row, i| {
             const r = &a.recent[(a.recent_next + recent_max - 1 - i) % recent_max];
@@ -209,7 +248,13 @@ pub fn programName(prog: u32) []const u8 {
 }
 
 pub fn procedureName(prog: u32, proc: u32) []const u8 {
-    const names: []const []const u8 = switch (prog) {
+    const names = procedureNames(prog) orelse return "other";
+    return if (proc < names.len) names[proc] else "other";
+}
+
+/// The names of a served program's procedures, by number.
+fn procedureNames(prog: u32) ?[]const []const u8 {
+    return switch (prog) {
         libnfsd.portmap.prog => &.{ "NULL", "SET", "UNSET", "GETPORT", "DUMP", "CALLIT" },
         libnfsd.nfs.prog => &.{
             "NULL",  "GETATTR", "SETATTR", "LOOKUP", "ACCESS", "READLINK", "READ",        "WRITE",  "CREATE", "MKDIR",    "SYMLINK",
@@ -222,9 +267,8 @@ pub fn procedureName(prog: u32, proc: u32) []const u8 {
             "16",         "17",         "18",          "19",       "SHARE",    "UNSHARE",    "NM_LOCK",    "FREE_ALL",
         },
         libnfsd.nsm.prog => &.{ "NULL", "STAT", "MON", "UNMON", "UNMON_ALL", "SIMU_CRASH", "NOTIFY" },
-        else => &.{},
+        else => null,
     };
-    return if (proc < names.len) names[proc] else "?";
 }
 
 const testing = std.testing;
@@ -253,4 +297,27 @@ test "record calls, by procedure and client, newest first" {
     var json: std.Io.Writer.Allocating = .init(arena_state.allocator());
     try std.json.Stringify.value(s, .{}, &json.writer);
     try testing.expect(std.mem.indexOf(u8, json.written(), "\"procedure\":\"READ\"") != null);
+}
+
+test "unknown procedures share a row, and clients are bounded" {
+    const io = testing.io;
+    var a: Activity = .init(testing.allocator, io);
+    defer a.deinit();
+    const o = a.observer();
+    var address: std.Io.net.IpAddress = try .parse("2001:db8::", 900);
+    for (0..clients_max + 10) |i| {
+        address.ip6.bytes[14] = @truncate(i >> 8);
+        address.ip6.bytes[15] = @truncate(i);
+        const prog: u32 = if (i % 2 == 0) 100003 else @intCast(0x40000000 + i);
+        o.observe(o.ptr, io, .{ .from = address, .protocol = .udp, .prog = prog, .vers = 3, .proc = @intCast(1000 + i), .reply = .proc_unavail, .bytes = 0, .nanoseconds = 0 });
+    }
+    // An NFS row and a row for everything else.
+    try testing.expectEqual(2, a.procs.count());
+    try testing.expectEqual(clients_max, a.clients.count());
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const s = try a.snapshot(io, arena_state.allocator());
+    for (s.procedures) |p| try testing.expectEqualStrings("other", p.procedure);
+    try testing.expectEqualStrings("other", s.recent[0].program);
 }
