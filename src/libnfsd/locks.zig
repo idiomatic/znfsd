@@ -228,15 +228,61 @@ pub const Locks = struct {
         return c;
     }
 
+    /// Whether the owner may hold `more` locks than it does, within
+    /// `limits`; none more always.
+    fn admitsMore(l: *const Locks, owner: Owner, more: isize) bool {
+        const held = if (quota.peerOfText(owner.address)) |p| l.by_peer.get(p) orelse 0 else null;
+        var i: usize = 0;
+        while (i < more) : (i += 1) {
+            if (!l.limits.admits(l.count + i, if (held) |h| h + i else null)) return false;
+        }
+        return true;
+    }
+
+    /// How many more locks the owner holds on a file, among `list`, once
+    /// it takes `range` (fewer, below zero, when the range replaces some
+    /// or joins their neighbors), as `acquire` leaves them.
+    fn acquiredChange(list: []const Lock, owner: Owner, exclusive: bool, range: Range) isize {
+        var change: isize = 1;
+        for (list) |h| {
+            if (!h.owner.eql(owner)) continue;
+            const before = h.range.start < range.start;
+            const after = h.range.end > range.end;
+            if (h.range.overlaps(range)) {
+                if (!before and !after) {
+                    change -= 1; // replaced
+                    continue;
+                }
+                const parts: isize = if (before and after) 2 else 1;
+                change += parts - 1;
+                // What's left touches the range; the same kind joins it.
+                if (h.exclusive == exclusive) change -= parts;
+            } else if (h.exclusive == exclusive and (h.range.end == range.start or h.range.start == range.end)) {
+                change -= 1;
+            }
+        }
+        return change;
+    }
+
+    /// Whether releasing `range` splits one of the owner's locks among
+    /// `list` in two, adding one.
+    fn splits(list: []const Lock, owner: Owner, range: Range) bool {
+        for (list) |h| {
+            if (h.owner.eql(owner) and h.range.start < range.start and h.range.end > range.end) return true;
+        }
+        return false;
+    }
+
     /// Takes the lock unless another owner's conflicts; returns whether it
     /// was taken. The owner's own locks over the range are replaced. Fails
-    /// with `TooManyLocks` past `limits`.
+    /// with `TooManyLocks` if the owner would hold more past `limits`, as
+    /// counted once its locks are split and joined.
     pub fn acquire(l: *Locks, io: Io, file: File, owner: Owner, exclusive: bool, range: Range) Error!bool {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         if (l.conflictLocked(file, owner, exclusive, range) != null) return false;
-        const held = if (quota.peerOfText(owner.address)) |p| l.by_peer.get(p) orelse 0 else null;
-        if (!l.limits.admits(l.count, held)) return error.TooManyLocks;
+        const existing: []const Lock = if (l.files.get(file)) |list| list.items else &.{};
+        if (!l.admitsMore(owner, acquiredChange(existing, owner, exclusive, range))) return error.TooManyLocks;
 
         // Everything that can fail comes first: the new lock, and a spare
         // for splitting one the range falls inside.
@@ -282,11 +328,28 @@ pub const Locks = struct {
     }
 
     /// Releases the owner's locks over `range`, splitting any that extend
-    /// beyond it.
-    pub fn release(l: *Locks, io: Io, file: File, owner: Owner, range: Range) !void {
+    /// beyond it. Fails with `TooManyLocks` if a split would take the owner
+    /// past `limits`, so unlocking the middles of locks can't grow them
+    /// without end.
+    pub fn release(l: *Locks, io: Io, file: File, owner: Owner, range: Range) Error!void {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         const list = l.files.getPtr(file) orelse return;
+        if (splits(list.items, owner, range) and !l.admitsMore(owner, 1)) return error.TooManyLocks;
+        try l.releaseLocked(file, list, owner, range);
+    }
+
+    /// Releases as `release` does, whatever the limits, for the server
+    /// undoing a lock it took for a client, which took the range as one:
+    /// a split leaves at most the locks there were before.
+    pub fn revoke(l: *Locks, io: Io, file: File, owner: Owner, range: Range) (std.mem.Allocator.Error || Io.Cancelable)!void {
+        try l.mutex.lock(io);
+        defer l.mutex.unlock(io);
+        const list = l.files.getPtr(file) orelse return;
+        try l.releaseLocked(file, list, owner, range);
+    }
+
+    fn releaseLocked(l: *Locks, file: File, list: *std.ArrayList(Lock), owner: Owner, range: Range) std.mem.Allocator.Error!void {
         try list.ensureUnusedCapacity(l.gpa, 1);
         var spare: ?Owner = try owner.dupe(l.gpa);
         defer if (spare) |o| l.freeOwner(o);
@@ -532,8 +595,22 @@ test "limits, per address and in all" {
     try testing.expect(try l.acquire(io, file_a, hal, true, .fromLength(0, 10)));
     try testing.expect(try l.acquire(io, file_b, hal, true, .fromLength(0, 10)));
     try testing.expectError(error.TooManyLocks, l.acquire(io, file_a, hal, true, .fromLength(20, 10)));
-    // A host at its limit can still split its locks by releasing.
+    // At its limit, a host can still join, replace, and shrink its locks,
+    // but not split them.
+    try testing.expect(try l.acquire(io, file_a, hal, true, .fromLength(10, 10)));
+    try testing.expect(try l.acquire(io, file_a, hal, false, .fromLength(0, 20)));
+    try testing.expect(try l.acquire(io, file_a, hal, true, .fromLength(0, 20)));
+    try testing.expectError(error.TooManyLocks, l.acquire(io, file_a, hal, false, .fromLength(4, 2)));
+    try l.release(io, file_a, hal, .fromLength(16, 4));
+    try testing.expectError(error.TooManyLocks, l.release(io, file_a, hal, .fromLength(4, 2)));
+    try testing.expectEqual(2, l.count);
+    // Below it, a split may take it to the limit, and no past.
+    try testing.expectEqual(1, try l.releaseHostFile(io, "hal", file_b));
     try l.release(io, file_a, hal, .fromLength(4, 2));
+    try testing.expectEqual(2, l.count);
+    try testing.expectError(error.TooManyLocks, l.release(io, file_a, hal, .fromLength(1, 1)));
+    // The server undoing its own grant may split whatever the limit.
+    try l.revoke(io, file_a, hal, .fromLength(1, 1));
     try testing.expectEqual(3, l.count);
     try testing.expectError(error.TooManyLocks, l.acquire(io, file_a, art, true, .fromLength(20, 10)));
     try testing.expectEqual(3, try l.releaseHost(io, "hal"));
@@ -542,6 +619,34 @@ test "limits, per address and in all" {
     try testing.expectEqual(0, l.by_peer.count());
     try testing.expectEqual(0, l.by_host.count());
     try testing.expect(try l.acquire(io, file_a, art, true, .fromLength(20, 10)));
+}
+
+test "limits count what taking and releasing a range leaves" {
+    const io = testing.io;
+    var l: Locks = .init(testing.allocator);
+    defer l.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const random = prng.random();
+    for (0..2000) |_| {
+        const start = random.uintLessThan(u64, 32);
+        const range: Range = if (random.uintLessThan(u8, 8) == 0)
+            .{ .start = start, .end = Range.eof }
+        else
+            .{ .start = start, .end = start + 1 + random.uintLessThan(u64, 8) };
+        const exclusive = random.boolean();
+        const before: isize = @intCast(l.count);
+        const list: []const Lock = if (l.files.get(file_a)) |x| x.items else &.{};
+        if (random.boolean()) {
+            const change = Locks.acquiredChange(list, hal, exclusive, range);
+            try testing.expect(try l.acquire(io, file_a, hal, exclusive, range));
+            try testing.expectEqual(before + change, @as(isize, @intCast(l.count)));
+        } else {
+            const split = Locks.splits(list, hal, range);
+            try l.release(io, file_a, hal, range);
+            if (split) try testing.expectEqual(before + 1, @as(isize, @intCast(l.count)));
+            if (!split) try testing.expect(@as(isize, @intCast(l.count)) <= before);
+        }
+    }
 }
 
 test "IPv6 counts by /64, and a few addresses leave the reserve to the rest" {

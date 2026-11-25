@@ -479,7 +479,10 @@ pub const Nlm = struct {
                 if (!n.nfs.admits(ctx.from)) return e.enumeration(Stat.denied);
                 const h = fh.Handle.decode(lock.fh) catch return e.enumeration(Stat.stale_fh);
                 const file: locks_.File = .{ .fsid = h.fsid, .inode = h.inode };
-                try n.locks.release(ctx.io, file, lock.owner(from), lock.range());
+                n.locks.release(ctx.io, file, lock.owner(from), lock.range()) catch |err| switch (err) {
+                    error.TooManyLocks => return e.enumeration(Stat.denied_nolocks),
+                    else => |other| return other,
+                };
                 try n.dropGrants(ctx.io, file, lock.owner(from), lock.range());
                 try n.unmonitorIdle(ctx.io, .{ .name = lock.caller_name, .address = from });
                 try e.enumeration(Stat.granted);
@@ -597,7 +600,7 @@ pub const Nlm = struct {
     fn releaseGranted(n: *Nlm, io: Io, g: Grant) !void {
         var buf: [64]u8 = undefined;
         const owner = g.waiter.owner(&buf);
-        try n.locks.release(io, g.waiter.file, owner, g.waiter.lock.range());
+        try n.locks.revoke(io, g.waiter.file, owner, g.waiter.lock.range());
         try n.unmonitorIdle(io, .{ .name = owner.host, .address = owner.address });
         try n.wake(io);
     }
