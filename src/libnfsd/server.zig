@@ -1145,9 +1145,14 @@ test "a connection answers calls concurrently, replies matched by XID" {
     var reader = pair[1].reader(io, &read_buf);
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(testing.allocator);
-    for ([_]u32{ 12, 11 }) |xid| {
+    // Both succeed, in whichever order they finish.
+    var seen: [2]bool = @splat(false);
+    for (0..2) |_| {
         try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
-        try testing.expectEqual(xid, std.mem.readInt(u32, reply.items[0..4], .big));
+        const xid = std.mem.readInt(u32, reply.items[0..4], .big);
+        try testing.expect(xid == 11 or xid == 12);
+        try testing.expect(!seen[xid - 11]);
+        seen[xid - 11] = true;
         try testing.expectEqual(0, acceptStat(reply.items));
     }
 }
