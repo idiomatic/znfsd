@@ -220,7 +220,7 @@ pub fn serve(
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
-    var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler() });
+    var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler(), control.default_deadline });
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, started.recovering, if (locking) previous else &.{}, state, &started.registered });
     var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })

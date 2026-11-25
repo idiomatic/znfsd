@@ -10,7 +10,8 @@ const server = @import("server.zig");
 const exports = @import("exports.zig");
 const fh = @import("fh.zig");
 const sys = @import("sys.zig");
-const Files = @import("files.zig").Files;
+const files_ = @import("files.zig");
+const Files = files_.Files;
 const exportId = @import("mount.zig").exportId;
 
 pub const prog: u32 = 100003;
@@ -1698,6 +1699,13 @@ const Fixture = struct {
     /// Calls a program with AUTH_SYS as the user running the tests, and
     /// returns the results.
     fn call(f: *Fixture, p: server.Program, proc: u32, args: []const u8) ![]const u8 {
+        const reply = try f.callWhole(p, proc, args);
+        try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+        return reply[24..];
+    }
+
+    /// Calls as `call` does, returning the whole reply, whatever its status.
+    fn callWhole(f: *Fixture, p: server.Program, proc: u32, args: []const u8) ![]const u8 {
         var cred_buf: [64]u8 = undefined;
         var cw: Io.Writer = .fixed(&cred_buf);
         const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "perihelion", .uid = f.uid, .gid = f.gid };
@@ -1718,9 +1726,7 @@ const Fixture = struct {
         const ctx: server.Context = .{ .io = testing.io, .from = f.from, .protocol = .tcp };
         // Only the room a TCP call would get, so replies are checked to fit.
         const room = server.replyRoom(&programs, w.buffered(), f.out.len);
-        const reply = server.dispatch(&programs, ctx, w.buffered(), f.out[0..room]).?;
-        try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
-        return reply[24..];
+        return server.dispatch(&programs, ctx, w.buffered(), f.out[0..room]).?;
     }
 
     fn rootHandle(f: *Fixture) ![fh.size]u8 {
@@ -2060,6 +2066,34 @@ fn createdHandle(results: []const u8) ![fh.size]u8 {
     var d = try expectStatus(.ok, results);
     try testing.expect(try d.boolean());
     return (try d.opaque_(64))[0..fh.size].*;
+}
+
+test "a request that can't act as its caller again after the store fails" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const Ignoring = struct {
+        fn remember(_: *anyopaque, _: files_.Key, _: []const u8) void {}
+        fn lookup(_: *anyopaque, _: files_.Key, _: []u8) ?usize {
+            return null;
+        }
+        fn rename(_: *anyopaque, _: []const u8, _: []const u8) void {}
+    };
+    var dummy: u8 = 0;
+    f.files.store = .{ .ptr = &dummy, .remember = Ignoring.remember, .lookup = Ignoring.lookup, .renamePrefix = Ignoring.rename };
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    const e = a.start(root);
+    try e.string("hal");
+    // Remembering hal's path pauses for the store, then resumes.
+    sys.fail_next_resume = true;
+    defer sys.fail_next_resume = false;
+    const reply = try f.callWhole(f.nfs.program(), @backingInt(Proc.lookup), a.bytes());
+    try testing.expectEqual(@backingInt(rpc.AcceptStat.system_err), std.mem.readInt(u32, reply[20..24], .big));
+    try testing.expect(!sys.fail_next_resume);
+    try testing.expect(sys.actingAsServer());
+    // The next succeeds, from the cache.
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.lookup), a.bytes()));
 }
 
 test "names too long for the host are NAMETOOLONG, whatever their length" {

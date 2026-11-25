@@ -74,14 +74,6 @@ If a VM gets only a `169.254.x` address, the host's DHCP isn't answering; give i
 
 Test against each supported client: macOS 15.8+, Linux 6.12+, and Windows 10+. Boot install media from `~/Developer/Images` read-only, run VMs without audio, and save prepared clients as new layers rather than changing shared ones.
 
-## Review findings
-
-From the code review of `ee622cc` and its fixes; each leaves this list when fixed or accepted as a limit.
-
-### Low
-
-* **Tests:** nothing covers a failed `resume` through `Files` and a request (needs fault injection); the control socket's silent-peer test adds 5 s to `zig build test`.
-
 ## To do
 
 * Host-name matching: forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients

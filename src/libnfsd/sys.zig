@@ -593,9 +593,17 @@ pub fn pause() ?Acting {
 
 pub const ResumeError = error{ResumeFailed};
 
+/// In tests, makes this thread's next `resume` fail, as when the OS
+/// refuses the caller's identity, even when nothing was paused.
+pub threadlocal var fail_next_resume = false;
+
 /// Acts as the paused caller again. On failure the thread is left as the
 /// server, so the request must go no further: callers return the error.
 pub fn @"resume"(paused: ?Acting) ResumeError!void {
+    if (builtin.is_test and fail_next_resume) {
+        fail_next_resume = false;
+        return error.ResumeFailed;
+    }
     if (paused) |*a| if (become(a.identity()) != .SUCCESS) return error.ResumeFailed;
 }
 

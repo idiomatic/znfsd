@@ -18,7 +18,7 @@ const max_part = 16 * 1024 * 1024;
 
 /// How long a peer has to send its request, and then to take the reply,
 /// so a silent one can't hold up every other command.
-const deadline: Io.Duration = .fromSeconds(5);
+pub const default_deadline: Io.Duration = .fromSeconds(5);
 
 /// The longest socket path: `sockaddr_un`'s, less its terminating NUL
 /// (103 bytes on macOS, 107 on Linux). std's conversion asserts a path
@@ -255,8 +255,9 @@ pub fn listen(io: Io, path: []const u8) ListenError!Listener {
     return .bound(server, p, dir);
 }
 
-/// Answers requests on `server`, one at a time, until canceled.
-pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handler) Io.Cancelable!void {
+/// Answers requests on `server`, one at a time, until canceled, giving
+/// each peer `deadline` to send its request and then to take the reply.
+pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handler, deadline: Io.Duration) Io.Cancelable!void {
     while (true) {
         const stream = server.accept(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -275,17 +276,17 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handl
         }
         // A connection closed without a request is another daemon's
         // check for this one, not an error.
-        answer(io, gpa, stream, handler) catch |err| if (err != error.EndOfStream) log.warn("control request: {t}", .{err});
+        answer(io, gpa, stream, handler, deadline) catch |err| if (err != error.EndOfStream) log.warn("control request: {t}", .{err});
     }
 }
 
-fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler) !void {
+fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler, deadline: Io.Duration) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const words = words: {
-        var timer = try io.concurrent(watchdog, .{ io, stream });
+        var timer = try io.concurrent(watchdog, .{ io, stream, deadline });
         defer timer.cancel(io) catch {};
         var read_buf: [4096]u8 = undefined;
         var reader = stream.reader(io, &read_buf);
@@ -301,7 +302,7 @@ fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler) 
     var err: Io.Writer.Allocating = .init(arena);
     const status = handler.handle(handler.ptr, arena, words, &out.writer, &err.writer);
 
-    var timer = try io.concurrent(watchdog, .{ io, stream });
+    var timer = try io.concurrent(watchdog, .{ io, stream, deadline });
     defer timer.cancel(io) catch {};
     var write_buf: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
@@ -316,7 +317,7 @@ fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler) 
 
 /// Shuts `stream` down once `deadline` passes, unless canceled first,
 /// ending any read or write waiting on it.
-fn watchdog(io: Io, stream: net.Stream) Io.Cancelable!void {
+fn watchdog(io: Io, stream: net.Stream, deadline: Io.Duration) Io.Cancelable!void {
     try io.sleep(deadline, .awake);
     stream.shutdown(io, .both) catch {};
 }
@@ -346,7 +347,7 @@ test "send a command to a listening daemon" {
     try testing.expectError(error.InUse, listen(io, path));
     var group: Io.Group = .init;
     defer group.cancel(io);
-    try group.concurrent(io, serve, .{ io, testing.allocator, &listener.server, Handler{ .ptr = &dummy, .handle = Echo.handle } });
+    try group.concurrent(io, serve, .{ io, testing.allocator, &listener.server, Handler{ .ptr = &dummy, .handle = Echo.handle }, Io.Duration.fromMilliseconds(500) });
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
