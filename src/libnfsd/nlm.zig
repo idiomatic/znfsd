@@ -1126,6 +1126,22 @@ test "a host giving another's name doesn't keep it from being monitored" {
     try testing.expectEqual(0, f.status.hosts.count());
 }
 
+test "a restart notice from a shared address keeps its neighbors' locks" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.status.rebooted = f.nlm.rebooted();
+    const nat: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(nat, .lock, (Request{ .who = "art", .svid = 1, .len = 10 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.granted, try f.run(nat, .lock, (Request{ .who = "skynet", .svid = 7, .offset = 100, .len = 1 }).lockArgs(&a, &f.handle)));
+    try notifyFrom(&f, nat, "skynet.example.com");
+    try testing.expectEqual(1, f.locks.count);
+    try testing.expect(try f.locks.hostHolds(io, "art"));
+    try testing.expect(f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.1" }));
+}
+
 test "limits refuse with denied_nolocks" {
     const io = testing.io;
     var f: Fixture = undefined;

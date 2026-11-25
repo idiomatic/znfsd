@@ -215,10 +215,12 @@ pub const Nsm = struct {
             },
             .unmon, .unmon_all => try e.u32_(n.state),
             .notify => {
-                _ = try d.string(max_name);
+                const mon_name = try d.string(max_name);
                 _ = try d.u32_();
-                // Only the host's own address can say it restarted, whatever
-                // name it gives; others' locks are theirs to keep.
+                // Only the host's own address can say it restarted, and only
+                // for the names it gives: hosts sharing its address, as
+                // behind a NAT, keep their locks. An address with one name is
+                // taken at its word, whatever name it gives.
                 var buf: [64]u8 = undefined;
                 const from = addressText(ctx.from, &buf);
                 var names: std.ArrayList([]u8) = .empty;
@@ -229,12 +231,16 @@ pub const Nsm = struct {
                 {
                     try n.mutex.lock(ctx.io);
                     defer n.mutex.unlock(ctx.io);
+                    var at_address: usize = 0;
+                    var only: ?Host = null;
                     var it = n.hosts.keyIterator();
                     while (it.next()) |h| {
-                        if (std.mem.eql(u8, h.address, from)) {
-                            try names.append(n.gpa, try n.gpa.dupe(u8, h.name));
-                        }
+                        if (!std.mem.eql(u8, h.address, from)) continue;
+                        at_address += 1;
+                        only = h.*;
+                        if (sameHost(h.name, mon_name)) try names.append(n.gpa, try n.gpa.dupe(u8, h.name));
                     }
+                    if (at_address == 1 and names.items.len == 0) try names.append(n.gpa, try n.gpa.dupe(u8, only.?.name));
                 }
                 for (names.items) |name| {
                     if (n.rebooted) |r| r.call(r.ptr, ctx.io, name, from);
@@ -246,6 +252,25 @@ pub const Nsm = struct {
         return .success;
     }
 };
+
+/// Whether NLM's caller name `monitored` and SM_NOTIFY's `notice` name one
+/// host: equal ignoring case, or, for host names, with equal first labels,
+/// as lockd and statd may give a short name and a qualified one (`art` and
+/// `art.example.com`). Looser matching costs no safety, as a notice can
+/// give any name, only that of hosts sharing an address and a first label.
+/// Address literals must be equal.
+fn sameHost(monitored: []const u8, notice: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(monitored, notice)) return true;
+    if (isAddress(monitored) or isAddress(notice)) return false;
+    const a = monitored[0 .. std.mem.indexOfScalar(u8, monitored, '.') orelse monitored.len];
+    const b = notice[0 .. std.mem.indexOfScalar(u8, notice, '.') orelse notice.len];
+    return a.len > 0 and std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn isAddress(name: []const u8) bool {
+    _ = net.IpAddress.parse(name, 0) catch return false;
+    return true;
+}
 
 /// Tells each host this server restarted, with SM_NOTIFY to its statd, so
 /// it reclaims its locks. Returns how many were told.
@@ -336,6 +361,56 @@ test "monitor, and release a host that reports a restart" {
     try testing.expectEqualStrings("art", seen.last[0..seen.last_len]);
     try testing.expect(!n.hosts.contains(.{ .name = "art", .address = "192.168.213.11" }));
     try testing.expect(n.hosts.contains(.{ .name = "hal", .address = "192.168.213.12" }));
+}
+
+test "a restart notice from a shared address releases only the names it gives" {
+    const io = testing.io;
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    const Seen = struct {
+        names: [4][16]u8 = undefined,
+        lens: [4]usize = undefined,
+        count: usize = 0,
+        fn call(ptr: *anyopaque, _: Io, name: []const u8, _: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            @memcpy(s.names[s.count][0..name.len], name);
+            s.lens[s.count] = name.len;
+            s.count += 1;
+        }
+    };
+    var seen: Seen = .{};
+    n.rebooted = .{ .ptr = &seen, .call = Seen.call };
+    const nat: net.IpAddress = try .parse("192.168.213.1", 0);
+    try n.monitor(io, "art", nat);
+    try n.monitor(io, "hal", nat);
+    try n.monitor(io, "10.0.0.1", nat);
+
+    // skynet, unmonitored, behind the same address.
+    var args: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    const ctx: server.Context = .{ .io = io, .from = try .parse("192.168.213.1", 800), .protocol = .udp };
+    for ([_][]const u8{ "skynet", "10.0.0.2", "ART.example.com" }) |name| {
+        var w: Io.Writer = .fixed(&args);
+        try xdr.Encoder.init(&w).string(name);
+        try xdr.Encoder.init(&w).u32_(5);
+        var results: Io.Writer = .fixed(&out);
+        const c: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.notify), .cred = .none, .verf = .none, .args = w.buffered() };
+        try testing.expectEqual(rpc.Reply.success, n.handleCall(ctx, c, &results));
+    }
+    try testing.expectEqual(1, seen.count);
+    try testing.expectEqualStrings("art", seen.names[0][0..seen.lens[0]]);
+    try testing.expectEqual(2, n.hosts.count());
+}
+
+test "names of one host" {
+    try testing.expect(sameHost("art", "art"));
+    try testing.expect(sameHost("art", "ART.example.com"));
+    try testing.expect(sameHost("art.local", "art"));
+    try testing.expect(!sameHost("art", "hal"));
+    try testing.expect(!sameHost("art", "artemis.example.com"));
+    try testing.expect(!sameHost("", ".example.com"));
+    try testing.expect(!sameHost("10.0.0.1", "10.0.0.2"));
+    try testing.expect(sameHost("fd00::1", "FD00::1"));
 }
 
 test "monitor only so many hosts" {

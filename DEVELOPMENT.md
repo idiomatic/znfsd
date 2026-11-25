@@ -96,10 +96,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 
 From the security review of `10ea5df`, each shown by an attack (a scratch test unless marked read); each leaves this list when fixed or accepted as a limit.
 
-### High
-
-* **SM_NOTIFY from a shared address drops every lock held from it:** the notice's name is ignored ([nsm.zig:210](src/libnfsd/nsm.zig:210)), so one client behind a NAT, rebooting or lying, frees its neighbors' locks while they think they hold them; FREE_ALL likewise for a guessed name. Release only the names the notice gives, unless the address has one.
-
 ### Medium
 
 * **CREATE UNCHECKED truncates unwritable files when not root:** `truncateExisting` checks no permission ([nfs.zig:1103](src/libnfsd/nfs.zig:1103)), and unprivileged or `--run-as` libnfsd is the only gate. Require write permission or ownership, as WRITE does.
