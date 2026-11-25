@@ -211,7 +211,9 @@ pub const Mount = struct {
     /// Checks access to `path` and makes its handle.
     fn mnt(m: *Mount, ctx: server.Context, host: []const u8, path: []const u8, out: *[fh.size]u8) !Status {
         // Callers learn what exists only inside exports that admit them,
-        // reached without following links, as NFS reaches files.
+        // reached without following links, as NFS reaches files. Strangers
+        // are refused first: resolving runs as the server, and can block.
+        if (!m.currentTable().admits(ctx.from, null)) return .acces;
         var canonical_buf: [sys.max_path]u8 = undefined;
         var canonical: []const u8 = undefined;
         var z: [sys.max_path + 1]u8 = undefined;

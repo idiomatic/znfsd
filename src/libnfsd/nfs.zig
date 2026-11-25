@@ -380,6 +380,8 @@ const Request = struct {
     /// returns the status to report.
     fn find(r: *Request, buf: *[sys.max_path + 1]u8) Error!FindResult {
         const bytes = try r.d.opaque_(max_handle);
+        // Hosts no rule covers learn nothing of handles, and cost no lookups.
+        if (!r.table.admits(r.ctx.from, null)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         var attr: sys.Attr = undefined;
         const path = r.n.files.resolve(r.ctx.io, h, buf, &attr) catch |err| switch (err) {
@@ -1718,6 +1720,22 @@ test "look up, get attributes, read, and read links" {
     bogus[24] ^= 0x80;
     d = .init(try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, bogus, "")));
     try testing.expectEqual(Status.stale, try d.enumeration(Status));
+}
+
+test "hosts no rule covers get ACCES for any handle, stale or not" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.rules[0].client = try .parse("10.1.0.0/16");
+    const root = try f.rootHandle();
+    var stale = root;
+    stale[24] ^= 0x80;
+    var args: [128]u8 = undefined;
+    _ = try expectStatus(.stale, try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, stale, "")));
+    f.from = try .parse("192.0.2.66", 800);
+    for ([_][fh.size]u8{ root, stale }) |h| {
+        _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
+    }
 }
 
 test "read directories, plain and plus, across several calls" {
