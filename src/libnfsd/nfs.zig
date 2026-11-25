@@ -2385,7 +2385,9 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
     _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.rmdir), a.bytes()));
 
     // A case-insensitive file system takes another spelling for the root.
-    const folds = !sys.caseSensitive(@ptrCast(f.root));
+    const root_z = try testing.allocator.dupeSentinel(u8, f.root, 0);
+    defer testing.allocator.free(root_z);
+    const folds = !sys.caseSensitive(root_z);
     try testing.expectEqual(if (folds) Status.acces else .noent, try moveStatus(&f, .rename, root, "SECRET", root, "open"));
 
     // Everything else still moves.
@@ -2400,7 +2402,9 @@ test "case-variant names reach a nested export only under its rule" {
     defer f.deinit();
     try f.tmp.dir.createDirPath(io, "share/secret");
     try f.tmp.dir.writeFile(io, .{ .sub_path = "share/secret/plans", .data = "skynet" });
-    const folds = !sys.caseSensitive(@ptrCast(f.root));
+    const root_z = try testing.allocator.dupeSentinel(u8, f.root, 0);
+    defer testing.allocator.free(root_z);
+    const folds = !sys.caseSensitive(root_z);
     // Where names fold, the rule spells the root otherwise than the disk.
     const secret = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ f.root, if (folds) "SECRET" else "secret" });
     defer testing.allocator.free(secret);
