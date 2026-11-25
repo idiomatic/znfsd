@@ -180,7 +180,8 @@ pub const Mount = struct {
                     const trimmed = std.mem.trimEnd(u8, path, "/");
                     canonical = if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
                 }
-                try m.unmount(ctx.io, host, canonical);
+                var spelled_buf: [sys.max_path]u8 = undefined;
+                try m.unmount(ctx.io, host, m.currentTable().respell(canonical, &spelled_buf));
             },
             .umntall => try m.unmountAll(ctx.io, host),
             .@"export" => {
@@ -231,18 +232,23 @@ pub const Mount = struct {
                 else => .acces,
             };
         }
-        const match = m.currentTable().match(canonical, ctx.from, null) orelse return .acces;
+        // Export roots are matched as their rules spell them, whatever
+        // spelling a case-insensitive file system took.
+        const table = m.currentTable();
+        var spelled_buf: [sys.max_path]u8 = undefined;
+        const spelled = table.respell(canonical, &spelled_buf);
+        const match = table.match(spelled, ctx.from, null) orelse return .acces;
 
-        @memcpy(z[0..canonical.len], canonical);
-        z[canonical.len] = 0;
-        switch (sys.lstatSafe(z[0..canonical.len :0], &attr)) {
+        @memcpy(z[0..spelled.len], spelled);
+        z[spelled.len] = 0;
+        switch (sys.lstatSafe(z[0..spelled.len :0], &attr)) {
             .SUCCESS => {},
             .NOENT => return .noent,
             else => return .acces,
         }
         if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
         out.* = fh.Handle.fromAttr(exportId(match.path), attr).encode();
-        try m.remember(ctx.io, host, canonical);
+        try m.remember(ctx.io, host, spelled);
         return .ok;
     }
 

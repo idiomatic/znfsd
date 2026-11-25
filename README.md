@@ -71,6 +71,8 @@ Every export is synchronous, crosses mount points, and skips subtree checking; c
 
 `export add` is idempotent and merges new options into an existing rule; `export set` replaces them.
 
+Exports can nest: a file belongs to the deepest export holding it, so `/srv/home/art` can admit fewer clients than `/srv`. znfsd recognizes export roots by device and inode, not by spelling, so on a case-insensitive file system (macOS's default, or a Linux casefold directory) a client of `/srv` that asks for `HOME` still gets `/srv/home`'s rules. Clients of the outer export can't rename or remove an inner one's root, or a directory holding it, or put another file in its place; they get ACCES, as Linux's server answers for an export root that's a mount point.
+
 ## Groups
 
 Groups name a set of clients for reuse across rules:

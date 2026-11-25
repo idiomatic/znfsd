@@ -431,7 +431,8 @@ const Request = struct {
         if (!validName(name) and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) return fail(r, .noent, dir.attr);
 
         var target_buf: [sys.max_path + 1]u8 = undefined;
-        const target: [:0]const u8 = if (std.mem.eql(u8, name, "."))
+        const dot = std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+        var target: [:0]const u8 = if (std.mem.eql(u8, name, "."))
             dir.path
         else if (std.mem.eql(u8, name, "..")) parent: {
             const parent = std.fs.path.dirname(dir.path) orelse "/";
@@ -443,7 +444,12 @@ const Request = struct {
         var attr: sys.Attr = undefined;
         const e = sys.lstatSafe(target, &attr);
         if (e != .SUCCESS) return fail(r, .fromErrno(e), dir.attr);
-        const h: fh.Handle = .fromAttr(exportId(dir.match.path), attr);
+        var export_path = dir.match.path;
+        if (!dot) if (r.table.rootAt(name, attr)) |root| {
+            target = copyZ(&target_buf, root);
+            export_path = root;
+        };
+        const h: fh.Handle = .fromAttr(exportId(export_path), attr);
         try r.n.files.remember(r.ctx.io, h, target);
         try r.status(.ok);
         try r.e.opaque_(&h.encode());
@@ -574,7 +580,6 @@ const Request = struct {
         var l: Listing = undefined;
         if (!try r.list(found, cookie, verf, dircount, maxcount, &l)) return;
         defer l.reader.close();
-        const export_id = exportId(l.dir.match.path);
         // Entries' paths, stored together after the loop.
         var arena_state: std.heap.ArenaAllocator = .init(r.n.gpa);
         defer arena_state.deinit();
@@ -589,13 +594,15 @@ const Request = struct {
             var attr: sys.Attr = undefined;
             var path_buf: [sys.max_path + 1]u8 = undefined;
             const dot = std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..");
-            const path = if (dot) null else join(&path_buf, l.dir.path, entry.name);
-            if (path != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS) {
-                const h: fh.Handle = .fromAttr(export_id, attr);
+            const joined = if (dot) null else join(&path_buf, l.dir.path, entry.name);
+            if (joined != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS) {
+                const root = r.table.rootAt(entry.name, attr);
+                const path = root orelse joined.?;
+                const h: fh.Handle = .fromAttr(exportId(root orelse l.dir.match.path), attr);
                 try entries.append(arena_state.allocator(), .{
                     .fsid = h.fsid,
                     .inode = h.inode,
-                    .path = try arena_state.allocator().dupe(u8, path.?),
+                    .path = try arena_state.allocator().dupe(u8, path),
                 });
                 try r.postOp(attr);
                 try r.e.boolean(true);
@@ -1057,8 +1064,10 @@ const Request = struct {
         const have = sys.statAt(w.fd, w.name, &attr) == .SUCCESS;
         try r.status(.ok);
         if (have) {
-            const h: fh.Handle = .fromAttr(exportId(w.dir.match.path), attr);
-            if (w.path(&buf)) |p| try r.n.files.remember(r.ctx.io, h, p);
+            // A new directory may be the root of an export that lacked one.
+            const root = r.table.rootAt(w.name, attr);
+            const h: fh.Handle = .fromAttr(exportId(root orelse w.dir.match.path), attr);
+            if (root orelse w.path(&buf)) |p| try r.n.files.remember(r.ctx.io, h, p);
             try r.e.boolean(true);
             try r.e.opaque_(&h.encode());
             try r.postOp(attr);
@@ -1292,6 +1301,8 @@ const Request = struct {
             .fromErrno(e)
         else if (ftype(target.mode) != .dir)
             .notdir
+        else if (r.table.holdsRoot(w.name, target))
+            .acces
         else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
             .acces
         else
@@ -1322,12 +1333,16 @@ const Request = struct {
         var source: sys.Attr = undefined;
         var existing: sys.Attr = undefined;
         var e = sys.statAt(from.fd, from.name, &source);
+        const have_existing = sys.statAt(to.fd, to.name, &existing) == .SUCCESS;
         const st: Status = if (!std.mem.eql(u8, from.dir.match.path, to.dir.match.path))
             .xdev
         else if (e != .SUCCESS)
             .fromErrno(e)
-        else if (sticky(from.dir.attr, source, c) or
-            (sys.statAt(to.fd, to.name, &existing) == .SUCCESS and sticky(to.dir.attr, existing, c)))
+        else if (r.table.holdsRoot(from.name, source) or
+            r.table.takesRootsPlace(to.dir.attr, to.name, if (have_existing) existing else null))
+            // As Linux answers for a root that's a mount point.
+            .acces
+        else if (sticky(from.dir.attr, source, c) or (have_existing and sticky(to.dir.attr, existing, c)))
             .acces
         else st: {
             e = sys.renameIn(from.fd, from.name, to.fd, to.name);
@@ -1368,10 +1383,14 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
+        var existing: sys.Attr = undefined;
+        const have_existing = sys.statAt(w.fd, w.name, &existing) == .SUCCESS;
         var st: Status = if (!std.mem.eql(u8, f.match.path, w.dir.match.path))
             .xdev
         else if (ftype(f.attr.mode) == .dir)
             .isdir
+        else if (r.table.takesRootsPlace(w.dir.attr, w.name, if (have_existing) existing else null))
+            .acces
         else
             .ok;
         if (st == .ok) {
@@ -2307,4 +2326,137 @@ test "access follows mode bits, squashing, and read-only exports" {
     try testing.expect(member.allows(attr, 4) and !member.allows(attr, 2));
     try testing.expect(!other.allows(attr, 4));
     try testing.expect(root.allows(attr, 6) and !root.allows(attr, 1));
+}
+
+/// Calls RENAME, or LINK when `from` is a file's handle and `from_name`
+/// null, and returns its status.
+fn moveStatus(f: *Fixture, proc: Proc, from: [fh.size]u8, from_name: ?[]const u8, to: [fh.size]u8, to_name: []const u8) !Status {
+    var a: Args = .{};
+    const e = a.start(from);
+    if (from_name) |n| try e.string(n);
+    try e.opaque_(&to);
+    try e.string(to_name);
+    var d: xdr.Decoder = .init(try f.call(f.nfs.program(), @backingInt(proc), a.bytes()));
+    return d.enumeration(Status);
+}
+
+fn mntStatus(f: *Fixture, path: []const u8) !Status {
+    var args: [sys.max_path + 8]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(path);
+    var d: xdr.Decoder = .init(try f.call(f.mount.program(), 1, w.buffered()));
+    return d.enumeration(Status);
+}
+
+test "export roots can't be renamed, removed, or replaced from a parent export" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "share/secret");
+    try f.tmp.dir.createDirPath(io, "share/outer/inner");
+    try f.tmp.dir.createDirPath(io, "share/spare");
+    var paths: [3][]u8 = undefined;
+    for (&paths, [_][]const u8{ "secret", "outer/inner", "ghost" }) |*p, name| {
+        p.* = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ f.root, name });
+    }
+    defer for (paths) |p| testing.allocator.free(p);
+    const options = f.rules[0].options;
+    var rules = [_]exports.Rule{
+        .{ .path = f.root, .client = .any, .options = options },
+        .{ .path = paths[0], .client = try .parse("10.9.9.9"), .options = options },
+        .{ .path = paths[1], .client = try .parse("10.9.9.9"), .options = options },
+        // An export whose root doesn't exist yet.
+        .{ .path = paths[2], .client = try .parse("10.9.9.9"), .options = options },
+    };
+    f.table = .{ .rules = &rules };
+    const root = try f.rootHandle();
+    const outer = (try f.lookup(root, "outer")).ok;
+    const hal = (try f.lookup(root, "hal")).ok;
+
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "secret", root, "open"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "outer", root, "moved"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "secret"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "ghost"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .link, hal, null, root, "ghost"));
+    var a: Args = .{};
+    const e = a.start(outer);
+    try e.string("inner");
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.rmdir), a.bytes()));
+
+    // A case-insensitive file system takes another spelling for the root.
+    const folds = !sys.caseSensitive(@ptrCast(f.root));
+    try testing.expectEqual(if (folds) Status.acces else .noent, try moveStatus(&f, .rename, root, "SECRET", root, "open"));
+
+    // Everything else still moves.
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "spare", root, "spared"));
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .link, hal, null, root, "hard"));
+}
+
+test "case-variant names reach a nested export only under its rule" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "share/secret");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/secret/plans", .data = "skynet" });
+    const folds = !sys.caseSensitive(@ptrCast(f.root));
+    // Where names fold, the rule spells the root otherwise than the disk.
+    const secret = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ f.root, if (folds) "SECRET" else "secret" });
+    defer testing.allocator.free(secret);
+    const options = f.rules[0].options;
+    var rules = [_]exports.Rule{
+        .{ .path = f.root, .client = try .parse("10.1.0.0/16"), .options = options },
+        .{ .path = secret, .client = try .parse("10.9.9.9"), .options = options },
+    };
+    f.table = .{ .rules = &rules };
+    const root = try f.rootHandle();
+
+    // LOOKUP, by either spelling.
+    for ([_][]const u8{ "secret", "SECRET", "Secret" }) |name| {
+        switch (try f.lookup(root, name)) {
+            .ok => |h| {
+                const plans = try f.lookup(h, "plans");
+                try testing.expect(plans == .err and plans.err == .acces);
+            },
+            .err => |s| {
+                try testing.expect(!folds);
+                try testing.expectEqual(Status.noent, s);
+            },
+        }
+    }
+
+    // READDIRPLUS, whose names are the disk's.
+    var a: Args = .{};
+    var e = a.start(root);
+    try e.u64_(0);
+    try e.fixedOpaque(&@as([8]u8, @splat(0)));
+    try e.u32_(8192);
+    try e.u32_(8192);
+    var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.readdirplus), a.bytes()));
+    _ = try d.boolean();
+    _ = try d.fixedOpaque(84);
+    _ = try d.fixedOpaque(8);
+    var seen = false;
+    while (try d.boolean()) {
+        _ = try d.u64_();
+        const name = try d.string(max_name);
+        _ = try d.u64_();
+        if (try d.boolean()) _ = try d.fixedOpaque(84);
+        if (!try d.boolean()) continue;
+        const h = (try d.opaque_(64))[0..fh.size].*;
+        if (!std.mem.eql(u8, name, "secret")) continue;
+        seen = true;
+        var args: [128]u8 = undefined;
+        // Its own export's rule refuses 10.1.2.3.
+        _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
+    }
+    try testing.expect(seen);
+
+    // MNT, by the disk's spelling.
+    const on_disk = try std.fmt.allocPrint(testing.allocator, "{s}/secret", .{f.root});
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqual(Status.acces, try mntStatus(&f, on_disk));
+    f.from = try .parse("10.9.9.9", 800);
+    try testing.expectEqual(Status.ok, try mntStatus(&f, on_disk));
 }

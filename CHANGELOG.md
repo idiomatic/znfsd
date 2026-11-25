@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Nested exports keep their own rules: export roots are recognized by device and inode, so on a case-insensitive file system a parent export's client can't reach one under the parent's rules by another spelling (`SECRET` for `secret`) in LOOKUP, READDIRPLUS, or MNT; and RENAME, RMDIR, and LINK refuse with ACCES to move or remove a root, or a directory holding one, or to put a file in a root's place
 * `server.dispatch` asserts that `out` holds its largest status reply, `server.max_status_reply` bytes, not just a success header, so a smaller buffer fails at the assertion rather than mid-reply
 * UMNT canonicalizes its path as MNT does, so unmounting `/srv/share/` or a since-removed directory forgets its mount record
 * On Linux, a thread done acting as a caller gets back all the server's supplementary groups, not just the first 32, and file-system IDs that follow its effective ones rather than root's

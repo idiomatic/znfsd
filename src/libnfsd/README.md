@@ -134,6 +134,8 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in `server.z
 * `Options`: `read_only`, `squash` (`.root`, the default, `.all`, or `.none`), and `map`, a name in `Table.maps`. `Options.apply` parses `rw`, `ro`, `squash=…`, and `map=…`.
 * `Map`: entries that translate client IDs to host IDs, UIDs and GIDs independently; requests map remote to local, replies local to its first remote. An entry with no remote IDs is the anon, which unmapped IDs and squashing use; without one, unmapped IDs pass through and squashing uses the host's `nobody`.
 
+A path's export is the longest rule path holding it. Export roots are recognized by device and inode wherever a path is built (MNT, LOOKUP, READDIRPLUS, creation) and respelled as their rule spells them, so a case-insensitive file system can't reach a nested root under its parent's rules (`Table.rootAt`, `Table.respell`); RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). The checks stat a rule path only when an entry's name could name its root, so they cost nothing in a table without nested exports.
+
 Exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS only. Paths can't escape an export: every file is opened, stated, and has its link read without following symbolic links in any component.
 
 To change exports while serving, build a new table and call `setTable` on `Mount` and `Nfs`. Keep the old table alive: requests already running may still read it. znfsd keeps every table in an arena until exit.

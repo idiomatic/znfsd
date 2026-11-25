@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const net = std.Io.net;
+const sys = @import("sys.zig");
 
 pub const Squash = enum { root, all, none };
 
@@ -304,7 +305,118 @@ pub const Table = struct {
         }
         return .{ .path = p, .rule = best orelse return null };
     }
+
+    // Export roots by identity. Rules name roots by path, but a file system
+    // that folds case or normalizes names reaches one by other spellings
+    // too, so these compare device and inode, read fresh on each call (a
+    // root can be made or replaced at any time). Names filter first, so
+    // stats are rare: an entry may be a root only if `mayNameSame`.
+
+    /// The path of the export whose root is the directory with `attr`,
+    /// reached by the name `name`, as the rule spells it.
+    pub fn rootAt(t: *const Table, name: []const u8, attr: sys.Attr) ?[]const u8 {
+        if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return null;
+        for (t.rules) |r| {
+            if (r.path.len > sys.max_path or !mayNameSame(std.fs.path.basename(r.path), name)) continue;
+            if (sameFile(r.path, attr)) return r.path;
+        }
+        return null;
+    }
+
+    /// Whether the directory with `attr`, reached by `name`, is an export
+    /// root or holds one, so moving or removing it would move an export.
+    pub fn holdsRoot(t: *const Table, name: []const u8, attr: sys.Attr) bool {
+        if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return false;
+        for (t.rules) |r| {
+            if (r.path.len > sys.max_path) continue;
+            var end: usize = 0;
+            while (end < r.path.len) {
+                const start = end + 1;
+                end = std.mem.indexOfScalarPos(u8, r.path, start, '/') orelse r.path.len;
+                if (end == start or !mayNameSame(r.path[start..end], name)) continue;
+                if (sameFile(r.path[0..end], attr)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether an entry named `name` in the directory with `dir_attr`
+    /// would take an export root's place: the root is missing there, or is
+    /// `existing`. Conservative: a root that can't be read counts.
+    pub fn takesRootsPlace(t: *const Table, dir_attr: sys.Attr, name: []const u8, existing: ?sys.Attr) bool {
+        for (t.rules) |r| {
+            if (r.path.len > sys.max_path or !mayNameSame(std.fs.path.basename(r.path), name)) continue;
+            const parent = std.fs.path.dirname(r.path) orelse continue;
+            if (!sameFile(parent, dir_attr)) continue;
+            var root: sys.Attr = undefined;
+            if (!statPath(r.path, &root)) return true;
+            if (existing) |e| if (root.dev == e.dev and root.ino == e.ino) return true;
+        }
+        return false;
+    }
+
+    /// Respells `path`'s components that are export roots, found by
+    /// identity, as their rules spell them, into `out`; components past
+    /// one that can't be read stay as written.
+    pub fn respell(t: *const Table, path: []const u8, out: *[sys.max_path]u8) []const u8 {
+        if (path.len == 0 or path[0] != '/') return path;
+        var len: usize = 0;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (len + 1 + part.len >= out.len) return path;
+            out[len] = '/';
+            @memcpy(out[len + 1 ..][0..part.len], part);
+            const joined = len + 1 + part.len;
+            var z: [sys.max_path + 1]u8 = undefined;
+            @memcpy(z[0..joined], out[0..joined]);
+            z[joined] = 0;
+            var attr: sys.Attr = undefined;
+            if (sys.lstatSafe(z[0..joined :0], &attr) != .SUCCESS) {
+                const rest = path[parts.index..];
+                if (joined + rest.len > out.len) return path;
+                @memcpy(out[joined..][0..rest.len], rest);
+                return std.mem.trimEnd(u8, out[0 .. joined + rest.len], "/");
+            }
+            const root = t.rootAt(part, attr) orelse {
+                len = joined;
+                continue;
+            };
+            @memcpy(out[0..root.len], root);
+            len = root.len;
+        }
+        if (len == 0) return "/";
+        return out[0..len];
+    }
 };
+
+/// Whether `path`, reached without following links, is the file `attr`
+/// describes.
+fn sameFile(path: []const u8, attr: sys.Attr) bool {
+    var now: sys.Attr = undefined;
+    return statPath(path, &now) and now.dev == attr.dev and now.ino == attr.ino;
+}
+
+/// Stats `path` without following links; false if it can't be read.
+fn statPath(path: []const u8, attr: *sys.Attr) bool {
+    var z: [sys.max_path + 1]u8 = undefined;
+    if (path.len > sys.max_path) return false;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    return sys.lstatSafe(z[0..path.len :0], attr) == .SUCCESS;
+}
+
+/// Whether some file system may take `a` and `b` for one name: equal
+/// ignoring ASCII case, or either not ASCII, since Unicode case folding
+/// and normalization equate different bytes. Never false when they may.
+fn mayNameSame(a: []const u8, b: []const u8) bool {
+    if (!isAscii(a) or !isAscii(b)) return true;
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn isAscii(s: []const u8) bool {
+    for (s) |ch| if (ch >= 0x80) return false;
+    return true;
+}
 
 /// Whether `path` is `root` or lies beneath it, by whole components.
 pub fn contains(root: []const u8, path: []const u8) bool {
