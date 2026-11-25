@@ -13,6 +13,7 @@ const server = @import("server.zig");
 const exports = @import("exports.zig");
 const fh = @import("fh.zig");
 const sys = @import("sys.zig");
+const quota = @import("quota.zig");
 
 pub const prog: u32 = 100005;
 pub const max_path = 1024;
@@ -68,6 +69,9 @@ pub const Mount = struct {
     table: *const exports.Table,
     mutex: Io.Mutex = .init,
     records: std.ArrayList(Record) = .empty,
+    /// Mount records per address and in all; MNT of a path not yet
+    /// recorded is refused past them, so no host can grow them unbounded.
+    limits: quota.Limits = .{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 },
 
     pub fn init(gpa: std.mem.Allocator, table: *const exports.Table) Mount {
         return .{ .gpa = gpa, .table = table };
@@ -122,9 +126,12 @@ pub const Mount = struct {
         m.records.deinit(m.gpa);
     }
 
-    /// Adds a record kept from before a restart, without storing it again.
+    /// Adds a record kept from before a restart, without storing it again
+    /// and whatever the limits, as they held when it was made.
     pub fn restore(m: *Mount, io: Io, host: []const u8, path: []const u8) !void {
-        _ = try m.add(io, host, path);
+        try m.mutex.lock(io);
+        defer m.mutex.unlock(io);
+        if (!m.known(host, path)) try m.insert(host, path);
     }
 
     pub fn program(m: *Mount) server.Program {
@@ -163,11 +170,14 @@ pub const Mount = struct {
             },
             .dump => {
                 // Only the caller's own mounts: others' are no business of
-                // its own, and `showmount -a` needs nothing more.
+                // its own, and `showmount -a` needs nothing more. As many as
+                // fit, should restored records exceed the limits.
                 try m.mutex.lock(ctx.io);
                 defer m.mutex.unlock(ctx.io);
                 for (m.records.items) |r| {
                     if (!std.mem.eql(u8, r.host, host)) continue;
+                    const size = 4 + 4 + r.host.len + xdr.padding(r.host.len) + 4 + r.path.len + xdr.padding(r.path.len);
+                    if (results.end + size + 4 > results.buffer.len) break;
                     try e.boolean(true);
                     try e.string(r.host);
                     try e.string(r.path);
@@ -255,26 +265,46 @@ pub const Mount = struct {
             else => return .acces,
         }
         if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
+        // Past the limits, SERVERFAULT: the path may be mounted, but the
+        // server can't record it now; ACCES would send an administrator
+        // to the export rules, and some clients remember it.
+        switch (try m.add(ctx.io, host, spelled)) {
+            .new => if (m.store) |s| s.mounted(s.ptr, host, spelled),
+            .known => {},
+            .full => return .serverfault,
+        }
         out.* = fh.Handle.fromAttr(exportId(match.path), attr).encode();
-        try m.remember(ctx.io, host, spelled);
         return .ok;
     }
 
-    fn remember(m: *Mount, io: Io, host: []const u8, path: []const u8) !void {
-        if (try m.add(io, host, path)) if (m.store) |s| s.mounted(s.ptr, host, path);
-    }
+    const Added = enum { new, known, full };
 
-    /// Adds a record; returns whether it was new.
-    fn add(m: *Mount, io: Io, host: []const u8, path: []const u8) !bool {
+    /// Adds a record unless it's known, or `limits` leave no room.
+    fn add(m: *Mount, io: Io, host: []const u8, path: []const u8) !Added {
         try m.mutex.lock(io);
         defer m.mutex.unlock(io);
+        if (m.known(host, path)) return .known;
+        const peer = quota.peerOfText(host);
+        var held: usize = 0;
+        if (peer != null) for (m.records.items) |r| {
+            if (std.meta.eql(quota.peerOfText(r.host), peer)) held += 1;
+        };
+        if (!m.limits.admits(m.records.items.len, if (peer != null) held else null)) return .full;
+        try m.insert(host, path);
+        return .new;
+    }
+
+    fn known(m: *const Mount, host: []const u8, path: []const u8) bool {
         for (m.records.items) |r| {
-            if (std.mem.eql(u8, r.host, host) and std.mem.eql(u8, r.path, path)) return false;
+            if (std.mem.eql(u8, r.host, host) and std.mem.eql(u8, r.path, path)) return true;
         }
+        return false;
+    }
+
+    fn insert(m: *Mount, host: []const u8, path: []const u8) !void {
         const record: Record = .{ .host = try m.gpa.dupe(u8, host), .path = try m.gpa.dupe(u8, path) };
         errdefer m.freeRecord(record);
         try m.records.append(m.gpa, record);
-        return true;
     }
 
     /// Drops the records `match.matches`, without storing that.
@@ -441,4 +471,42 @@ test "mount, list, and unmount" {
     try testing.expect(!try d.boolean());
     r = try callMount(&m, 1, .@"export", "", skynet, &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
+}
+
+test "mount records are limited per address and in all" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "share/a", "share/b", "share/c" }) |d| try tmp.dir.createDirPath(testing.io, d);
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root_buf[0..root_len]});
+    defer testing.allocator.free(share);
+    const rules = [_]exports.Rule{.{ .path = share, .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    var m: Mount = .init(testing.allocator, &table);
+    defer m.deinit();
+    m.limits = .{ .per_address = 2, .total = 3, .reserve = 1, .reserve_each = 1 };
+
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    var out: [512]u8 = undefined;
+    const Case = struct { []const u8, []const u8, Status };
+    for ([_]Case{
+        .{ "10.0.0.1", "a", .ok },
+        .{ "10.0.0.1", "b", .ok },
+        // Its own limit reached, but a path it has may be mounted again.
+        .{ "10.0.0.1", "c", .serverfault },
+        .{ "10.0.0.1", "a", .ok },
+        // The last of the total goes to an address holding none.
+        .{ "10.0.0.2", "a", .ok },
+        .{ "10.0.0.3", "a", .serverfault },
+    }) |c| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ share, c[1] });
+        defer testing.allocator.free(p);
+        const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, p), try net.IpAddress.parse(c[0], 700), &out);
+        try testing.expectEqual(@backingInt(c[2]), std.mem.readInt(u32, r[0..4], .big));
+    }
+    try testing.expectEqual(3, m.records.items.len);
+    // Restored records aren't limited.
+    try m.restore(testing.io, "10.0.0.1", "/srv/old");
+    try testing.expectEqual(4, m.records.items.len);
 }

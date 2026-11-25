@@ -21,7 +21,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * MNT: ACCES unless the path lies, reached without links, inside an export admitting the caller, so it tells nothing of other paths
 * Strangers (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * MOUNT EXPORT and DUMP: only the caller's: exports admitting it, each with its rule's client, and its own mount records
-* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes
+* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address (IPv6 by /64) and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
 * READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed
 * Writes: UNSTABLE ones reach storage by COMMIT, others before the reply
 * CREATE UNCHECKED of an existing file: applies only the size, as Linux does, if the caller may write the file or owns it, as for WRITE; else ACCES
