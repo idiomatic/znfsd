@@ -187,11 +187,13 @@ pub const Mount = struct {
                 try e.boolean(false);
             },
             .umnt => {
-                // Records hold MNT's canonical paths.
+                // Records hold MNT's canonical paths. A stranger's path isn't
+                // resolved, which could block on a dead network mount; its
+                // records, from before a rule change, match trimmed.
                 const path = try d.string(max_path);
                 var canonical_buf: [sys.max_path]u8 = undefined;
                 var canonical: []const u8 = undefined;
-                if (sys.canonical(path, &canonical_buf, &canonical) != .SUCCESS) {
+                if (!m.currentTable().admits(ctx.from, null) or sys.canonical(path, &canonical_buf, &canonical) != .SUCCESS) {
                     const trimmed = std.mem.trimEnd(u8, path, "/");
                     canonical = if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
                 }
@@ -473,6 +475,31 @@ test "mount, list, and unmount" {
     try testing.expect(!try d.boolean());
     r = try callMount(&m, 1, .@"export", "", skynet, &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
+}
+
+test "a stranger's UMNT removes its record without resolving the path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "elsewhere");
+    try tmp.dir.symLink(testing.io, "elsewhere", "link", .{});
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const link = try std.fmt.allocPrint(testing.allocator, "{s}/link", .{root});
+    defer testing.allocator.free(link);
+    const sent = try std.fmt.allocPrint(testing.allocator, "{s}//", .{link});
+    defer testing.allocator.free(sent);
+
+    const rules = [_]exports.Rule{.{ .path = "/srv/share", .client = try .parse("10.0.0.0/8"), .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    var m: Mount = .init(testing.allocator, &table);
+    defer m.deinit();
+    // A record from before a rule change. Resolving its path would follow
+    // the link elsewhere; a stranger's is only trimmed, so it matches.
+    try m.restore(testing.io, "192.0.2.66", link);
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    var out: [64]u8 = undefined;
+    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, sent), try .parse("192.0.2.66", 700), &out);
+    try testing.expectEqual(0, m.records.items.len);
 }
 
 test "mount records are limited per address and in all" {
