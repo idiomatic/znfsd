@@ -35,8 +35,9 @@ const sqlite = struct {
 pub const Error = error{ Sqlite, OutOfMemory };
 
 /// The schema's version, in `PRAGMA user_version`. Version 5 keys rules
-/// and group members by `clientKey`.
-const schema_version = 5;
+/// and group members by `clientKey`; version 6 keys monitors by name and
+/// address.
+const schema_version = 6;
 const schema =
     \\CREATE TABLE IF NOT EXISTS export_rules (
     \\  path TEXT NOT NULL,
@@ -59,8 +60,9 @@ const schema =
     \\  state INTEGER NOT NULL
     \\);
     \\CREATE TABLE IF NOT EXISTS monitors (
-    \\  name TEXT PRIMARY KEY,
-    \\  address TEXT NOT NULL
+    \\  name TEXT NOT NULL,
+    \\  address TEXT NOT NULL,
+    \\  PRIMARY KEY (name, address)
     \\);
     \\CREATE TABLE IF NOT EXISTS map_entries (
     \\  name TEXT NOT NULL,
@@ -114,14 +116,26 @@ pub const Db = struct {
         try db.exec("PRAGMA foreign_keys = ON");
         try db.exec("BEGIN IMMEDIATE");
         const version = try db.userVersion();
+        const old_monitors = version < 6 and try db.hasTable("monitors");
+        if (old_monitors) try db.exec("ALTER TABLE monitors RENAME TO monitors_v5");
         try db.exec(schema);
         if (version < 5) {
             try db.canonicalizeClients("export_rules", "path");
             try db.canonicalizeClients("group_members", "name");
         }
+        if (old_monitors) {
+            try db.exec("INSERT INTO monitors (name, address) SELECT name, address FROM monitors_v5");
+            try db.exec("DROP TABLE monitors_v5");
+        }
         try db.exec(std.fmt.comptimePrint("PRAGMA user_version = {d}", .{schema_version}));
         try db.exec("COMMIT");
         return db;
+    }
+
+    fn hasTable(db: *Db, name: []const u8) Error!bool {
+        var stmt = try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", &.{name});
+        defer stmt.finish();
+        return stmt.next();
     }
 
     fn userVersion(db: *Db) Error!i64 {
@@ -440,7 +454,7 @@ pub const Db = struct {
     }
 
     pub fn monitors(db: *Db, arena: std.mem.Allocator) Error![]libnfsd.nsm.Host {
-        var stmt = try db.prepare("SELECT name, address FROM monitors ORDER BY name", &.{});
+        var stmt = try db.prepare("SELECT name, address FROM monitors ORDER BY name, address", &.{});
         defer stmt.finish();
         var out: std.ArrayList(libnfsd.nsm.Host) = .empty;
         while (try stmt.next()) {
@@ -449,8 +463,8 @@ pub const Db = struct {
         return out.items;
     }
 
-    pub fn deleteMonitor(db: *Db, name: []const u8) Error!void {
-        _ = try db.run("DELETE FROM monitors WHERE name = ?1", &.{name});
+    pub fn deleteMonitor(db: *Db, host: libnfsd.nsm.Host) Error!void {
+        _ = try db.run("DELETE FROM monitors WHERE name = ?1 AND address = ?2", &.{ host.name, host.address });
     }
 
     /// Stops monitoring hosts named `key`, or at address `key`, as
@@ -464,15 +478,18 @@ pub const Db = struct {
         const S = struct {
             fn monitor(ptr: *anyopaque, host: libnfsd.nsm.Host) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                _ = d.run("INSERT INTO monitors (name, address) VALUES (?1, ?2) " ++
-                    "ON CONFLICT (name) DO UPDATE SET address = excluded.address", &.{ host.name, host.address }) catch {};
+                _ = d.run("INSERT INTO monitors (name, address) VALUES (?1, ?2) ON CONFLICT DO NOTHING", &.{ host.name, host.address }) catch {};
             }
-            fn unmonitor(ptr: *anyopaque, name: []const u8) void {
+            fn unmonitor(ptr: *anyopaque, host: libnfsd.nsm.Host) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                d.deleteMonitor(name) catch {};
+                d.deleteMonitor(host) catch {};
+            }
+            fn forget(ptr: *anyopaque, key: []const u8) void {
+                const d: *Db = @ptrCast(@alignCast(ptr));
+                d.forgetMonitors(key) catch {};
             }
         };
-        return .{ .ptr = db, .monitor = S.monitor, .unmonitor = S.unmonitor };
+        return .{ .ptr = db, .monitor = S.monitor, .unmonitor = S.unmonitor, .forget = S.forget };
     }
 
     /// Builds an export table from the stored rules, groups, and maps.
@@ -621,12 +638,20 @@ test "NSM state numbers advance and stay odd" {
     try testing.expectEqual(1, try db.advanceNsmState());
     try testing.expectEqual(3, try db.advanceNsmState());
     const store = db.nsmStore();
+    // One name at two addresses is two hosts.
+    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.66" });
     store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings("192.168.213.11", (try db.monitors(arena_state.allocator()))[0].address);
-    store.unmonitor(store.ptr, "art");
-    try testing.expectEqual(0, (try db.monitors(arena_state.allocator())).len);
+    const arena = arena_state.allocator();
+    try testing.expectEqual(2, (try db.monitors(arena)).len);
+    store.unmonitor(store.ptr, .{ .name = "art", .address = "192.168.213.66" });
+    const left = try db.monitors(arena);
+    try testing.expectEqual(1, left.len);
+    try testing.expectEqualStrings("192.168.213.11", left[0].address);
+    store.forget(store.ptr, "art");
+    try testing.expectEqual(0, (try db.monitors(arena)).len);
 }
 
 test "file handle paths persist and move with renamed directories" {
@@ -701,4 +726,32 @@ test "clients are keyed canonically, and older rows rekeyed" {
     const lab = try db.members(arena, "lab");
     try testing.expectEqual(1, lab.len);
     try testing.expectEqualStrings("10.1.0.0/16", lab[0].client);
+}
+
+test "monitors keyed by name alone are rekeyed by name and address" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/znfsd.db", .{dir}, 0);
+    defer testing.allocator.free(path);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A version 5 database's table.
+    var db: Db = try .open(path);
+    try db.exec("DROP TABLE monitors");
+    try db.exec("CREATE TABLE monitors (name TEXT PRIMARY KEY, address TEXT NOT NULL)");
+    try db.exec("INSERT INTO monitors VALUES ('art', '192.168.213.11')");
+    try db.exec("PRAGMA user_version = 5");
+    db.close();
+
+    db = try .open(path);
+    defer db.close();
+    const store = db.nsmStore();
+    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.66" });
+    const hosts = try db.monitors(arena);
+    try testing.expectEqual(2, hosts.len);
+    try testing.expectEqualStrings("192.168.213.11", hosts[0].address);
 }

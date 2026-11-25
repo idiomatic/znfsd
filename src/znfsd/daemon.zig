@@ -172,7 +172,7 @@ pub fn serve(
     defer nlm.deinit(io);
     status.rebooted = nlm.rebooted();
     const locking = !options.no_portmap;
-    if (!locking) for (previous) |h| try db.deleteMonitor(h.name);
+    if (!locking) for (previous) |h| try db.deleteMonitor(h);
     var started: Started = .{ .io = io, .recovering = if (locking and previous.len > 0) &nlm else null };
 
     d.mount = &mount;
@@ -597,12 +597,12 @@ fn notifyRestart(io: Io, gpa: std.mem.Allocator, db: *dbm.Db, hosts: []const lib
             if (!p.*) continue;
             if (libnfsd.nsm.notify(io, &.{h}, state) == 1) {
                 p.* = false;
-                db.deleteMonitor(h.name) catch {};
+                db.deleteMonitor(h) catch {};
             } else left += 1;
         }
         if (left == 0) return;
     }
-    for (hosts, pending) |h, p| if (p) db.deleteMonitor(h.name) catch {};
+    for (hosts, pending) |h, p| if (p) db.deleteMonitor(h) catch {};
 }
 
 fn sameClient(a: exports.Client, b: exports.Client) bool {

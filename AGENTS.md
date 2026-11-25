@@ -51,7 +51,8 @@ NFS v3 server daemon with few options and sensible defaults.
 * State: SQLite at `--db` (exports, groups, maps, file handles, mount records, statd monitor list, NSM state number); locks aren't stored
 * Lock limits: locks 4096 per client address and 32768 in all; blocked requests, granted ones awaiting confirmation included, 64 per address and 1024 in all; monitored hosts 16 names per address and 16384 in all; past any, `denied_nolocks`
 * Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts and grant only lock reclaims during a ~90 s grace period
-* `mount del` and `lock del`: also drop the host from the statd monitor list
+* Monitored hosts: keyed by name and address together, each pair notified and released on its own
+* `mount del` and `lock del`: also drop the host, by name or address, from the statd monitor list
 * File handles: ≤64 bytes: format version, export ID, filesystem ID (the device number), inode, and generation (0 when unreadable)
 * Acting as callers: as root, each NFS request's thread acts as its caller (after squash and maps); on Linux, with none of root's effective capabilities unless the caller is root, and the request fails if they can't be dropped
 * Paths from clients or handles: opened, stated, read as links, and queried for capacity through descriptors that follow no symbolic link in any component, so none reaches outside its export

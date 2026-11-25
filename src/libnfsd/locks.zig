@@ -31,6 +31,10 @@ pub const Owner = struct {
         return std.mem.eql(u8, o.host, host) and std.mem.eql(u8, o.address, address);
     }
 
+    fn at(o: Owner) At {
+        return .{ .host = o.host, .address = o.address };
+    }
+
     fn dupe(o: Owner, gpa: std.mem.Allocator) std.mem.Allocator.Error!Owner {
         const host = try gpa.dupe(u8, o.host);
         errdefer gpa.free(host);
@@ -38,6 +42,26 @@ pub const Owner = struct {
         errdefer gpa.free(address);
         return .{ .host = host, .address = address, .svid = o.svid, .oh = try gpa.dupe(u8, o.oh) };
     }
+};
+
+/// A host name at an address, as locks are counted by.
+const At = struct {
+    host: []const u8,
+    address: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, a: At) u64 {
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(a.address);
+            // Addresses hold no NUL, so pairs can't run together.
+            hasher.update("\x00");
+            hasher.update(a.host);
+            return hasher.final();
+        }
+        pub fn eql(_: Context, a: At, b: At) bool {
+            return std.mem.eql(u8, a.host, b.host) and std.mem.eql(u8, a.address, b.address);
+        }
+    };
 };
 
 /// A byte range, `end` exclusive; `end == eof` means to the end of file.
@@ -84,11 +108,13 @@ pub const Locks = struct {
     /// Each file's locks, owning their owners' strings; no file's list is
     /// empty. An owner's locks on a file never overlap.
     files: std.AutoHashMapUnmanaged(File, std.ArrayList(Lock)) = .empty,
-    /// How many locks are held in all, under each host name, and from each
-    /// address; the maps own their keys, and hold no zeros.
+    /// How many locks are held in all, under each host name, from each
+    /// address, and under each name from each address; the maps own their
+    /// keys, and hold no zeros.
     count: usize = 0,
     by_name: std.StringHashMapUnmanaged(usize) = .empty,
     by_address: std.StringHashMapUnmanaged(usize) = .empty,
+    by_host: std.HashMapUnmanaged(At, usize, At.Context, std.hash_map.default_max_load_percentage) = .empty,
 
     pub const Error = error{TooManyLocks} || std.mem.Allocator.Error || Io.Cancelable;
 
@@ -108,6 +134,14 @@ pub const Locks = struct {
             while (keys.next()) |k| l.gpa.free(k.*);
             counts.deinit(l.gpa);
         }
+        var keys = l.by_host.keyIterator();
+        while (keys.next()) |k| l.freeAt(k.*);
+        l.by_host.deinit(l.gpa);
+    }
+
+    fn freeAt(l: *Locks, a: At) void {
+        l.gpa.free(a.host);
+        l.gpa.free(a.address);
     }
 
     fn free(l: *Locks, lock: Lock) void {
@@ -127,6 +161,13 @@ pub const Locks = struct {
         const name = if (l.by_name.contains(owner.host)) null else try l.gpa.dupe(u8, owner.host);
         errdefer if (name) |x| l.gpa.free(x);
         const address = if (l.by_address.contains(owner.address)) null else try l.gpa.dupe(u8, owner.address);
+        errdefer if (address) |x| l.gpa.free(x);
+        try l.by_host.ensureUnusedCapacity(l.gpa, 1);
+        if (!l.by_host.contains(owner.at())) {
+            const host = try l.gpa.dupe(u8, owner.host);
+            errdefer l.gpa.free(host);
+            l.by_host.putAssumeCapacityNoClobber(.{ .host = host, .address = try l.gpa.dupe(u8, owner.address) }, 0);
+        }
         if (name) |x| l.by_name.putAssumeCapacityNoClobber(x, 0);
         if (address) |x| l.by_address.putAssumeCapacityNoClobber(x, 0);
     }
@@ -136,6 +177,7 @@ pub const Locks = struct {
         l.count += 1;
         l.by_name.getPtr(owner.host).?.* += 1;
         l.by_address.getPtr(owner.address).?.* += 1;
+        l.by_host.getPtr(owner.at()).?.* += 1;
     }
 
     /// Counts a lock removed, or none after `reserve`.
@@ -149,6 +191,13 @@ pub const Locks = struct {
                 pair[0].removeByPtr(entry.key_ptr);
                 l.gpa.free(key);
             }
+        }
+        const entry = l.by_host.getEntry(owner.at()).?;
+        entry.value_ptr.* -= n;
+        if (entry.value_ptr.* == 0) {
+            const key = entry.key_ptr.*;
+            l.by_host.removeByPtr(entry.key_ptr);
+            l.freeAt(key);
         }
     }
 
@@ -359,10 +408,7 @@ pub const Locks = struct {
     pub fn hostHoldsAt(l: *Locks, io: Io, host: []const u8, address: []const u8) !bool {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
-        if (!l.by_name.contains(host) or !l.by_address.contains(address)) return false;
-        var it = l.files.valueIterator();
-        while (it.next()) |list| for (list.items) |h| if (h.owner.of(host, address)) return true;
-        return false;
+        return l.by_host.contains(.{ .host = host, .address = address });
     }
 
     /// How many locks are held.
@@ -476,6 +522,7 @@ test "limits, per address and in all" {
     try testing.expectEqual(0, l.files.count());
     try testing.expectEqual(0, l.by_name.count());
     try testing.expectEqual(0, l.by_address.count());
+    try testing.expectEqual(0, l.by_host.count());
     try testing.expect(try l.acquire(io, file_a, art, true, .fromLength(20, 10)));
 }
 

@@ -103,7 +103,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 ### Medium
 
 * **CREATE UNCHECKED truncates unwritable files when not root:** `truncateExisting` checks no permission ([nfs.zig:1103](src/libnfsd/nfs.zig:1103)), and unprivileged or `--run-as` libnfsd is the only gate. Require write permission or ownership, as WRITE does.
-* **Squatting a name keeps a host from being monitored:** monitors are keyed by name, and a held name doesn't move ([nlm.zig:306](src/libnfsd/nlm.zig:306), [nsm.zig:93](src/libnfsd/nsm.zig:93)), so locking first as `art` sends art's restart notices to the squatter, and art's own SM_NOTIFY frees nothing. Key monitors by name and address.
 * **Restart notices can outlast the grace period:** hosts are told one at a time, ~4 s each when silent, in name order ([daemon.zig:588](src/znfsd/daemon.zig:588)), so a few silent addresses with early names delay real clients past 90 s. Notify concurrently; start the grace period after the first round.
 * **Eight addresses fill the lock table:** 4096 per address of 32768 in all ([locks.zig:182](src/libnfsd/locks.zig:182)); waiters and monitored names likewise, and IPv6 gives unlimited addresses. Count IPv6 per /64; keep room for addresses holding nothing.
 * **GRANTED_RES matches by cookie and address only** ([nlm.zig:552](src/libnfsd/nlm.zig:552); read): a client sharing the address guesses the cookie and releases another's grant. Send each grant a random cookie of the server's own.

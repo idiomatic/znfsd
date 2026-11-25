@@ -27,17 +27,39 @@ pub const Proc = enum(u32) {
 const stat_succ: u32 = 0;
 const stat_fail: u32 = 1;
 
-/// A host holding locks, as recorded across restarts.
+/// A host holding locks, as recorded across restarts: the name it gives
+/// and the address it calls from. Each pair is monitored on its own, so a
+/// caller giving another host's name monitors only itself.
 pub const Host = struct {
     name: []const u8,
     address: []const u8,
+
+    fn eql(a: Host, b: Host) bool {
+        return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.address, b.address);
+    }
+
+    const Context = struct {
+        pub fn hash(_: Context, h: Host) u64 {
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(h.address);
+            // Addresses hold no NUL, so pairs can't run together.
+            hasher.update("\x00");
+            hasher.update(h.name);
+            return hasher.final();
+        }
+        pub fn eql(_: Context, a: Host, b: Host) bool {
+            return a.eql(b);
+        }
+    };
 };
 
 /// Where an embedder keeps the monitored hosts.
 pub const Store = struct {
     ptr: *anyopaque,
     monitor: *const fn (ptr: *anyopaque, host: Host) void,
-    unmonitor: *const fn (ptr: *anyopaque, name: []const u8) void,
+    unmonitor: *const fn (ptr: *anyopaque, host: Host) void,
+    /// Drops every host named `key`, or at address `key`.
+    forget: *const fn (ptr: *anyopaque, key: []const u8) void,
 };
 
 /// Called when a client host reports it restarted, so its locks go.
@@ -63,20 +85,22 @@ pub const Nsm = struct {
     store: ?Store = null,
     rebooted: ?Rebooted = null,
     mutex: Io.Mutex = .init,
-    /// Monitored hosts: name to address text.
-    hosts: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Monitored hosts, owning their strings.
+    hosts: std.HashMapUnmanaged(Host, void, Host.Context, std.hash_map.default_max_load_percentage) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, state: u32) Nsm {
         return .{ .gpa = gpa, .state = state };
     }
 
     pub fn deinit(n: *Nsm) void {
-        var it = n.hosts.iterator();
-        while (it.next()) |e| {
-            n.gpa.free(e.key_ptr.*);
-            n.gpa.free(e.value_ptr.*);
-        }
+        var it = n.hosts.keyIterator();
+        while (it.next()) |h| n.free(h.*);
         n.hosts.deinit(n.gpa);
+    }
+
+    fn free(n: *Nsm, h: Host) void {
+        n.gpa.free(h.name);
+        n.gpa.free(h.address);
     }
 
     pub fn program(n: *Nsm) server.Program {
@@ -87,41 +111,34 @@ pub const Nsm = struct {
     /// `TooManyHosts` past the limits.
     pub fn monitor(n: *Nsm, io: Io, name: []const u8, address: net.IpAddress) !void {
         var buf: [64]u8 = undefined;
-        const text = addressText(address, &buf);
+        const host: Host = .{ .name = name, .address = addressText(address, &buf) };
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
-        if (n.hosts.get(name)) |existing| if (std.mem.eql(u8, existing, text)) return;
-        if (!n.fitsLocked(name, text)) return error.TooManyHosts;
-        const gop = try n.hosts.getOrPut(n.gpa, name);
-        if (gop.found_existing) {
-            n.gpa.free(gop.value_ptr.*);
-        } else {
-            gop.key_ptr.* = n.gpa.dupe(u8, name) catch |err| {
-                n.hosts.removeByPtr(gop.key_ptr);
-                return err;
-            };
-        }
-        gop.value_ptr.* = try n.gpa.dupe(u8, text);
-        if (n.store) |s| s.monitor(s.ptr, .{ .name = name, .address = text });
+        if (n.hosts.contains(host)) return;
+        if (!n.fitsLocked(host)) return error.TooManyHosts;
+        try n.hosts.ensureUnusedCapacity(n.gpa, 1);
+        const owned_name = try n.gpa.dupe(u8, name);
+        errdefer n.gpa.free(owned_name);
+        n.hosts.putAssumeCapacityNoClobber(.{ .name = owned_name, .address = try n.gpa.dupe(u8, host.address) }, {});
+        if (n.store) |s| s.monitor(s.ptr, host);
     }
 
     /// Whether monitoring `name` at `address` stays within the limits.
     pub fn fits(n: *Nsm, io: Io, name: []const u8, address: net.IpAddress) bool {
         var buf: [64]u8 = undefined;
-        const text = addressText(address, &buf);
+        const host: Host = .{ .name = name, .address = addressText(address, &buf) };
         n.mutex.lock(io) catch return false;
         defer n.mutex.unlock(io);
-        return n.fitsLocked(name, text);
+        return n.fitsLocked(host);
     }
 
-    fn fitsLocked(n: *const Nsm, name: []const u8, address: []const u8) bool {
-        const existing = n.hosts.get(name);
-        if (existing) |at| if (std.mem.eql(u8, at, address)) return true;
-        if (existing == null and n.hosts.count() >= n.limits.total) return false;
+    fn fitsLocked(n: *const Nsm, host: Host) bool {
+        if (n.hosts.contains(host)) return true;
+        if (n.hosts.count() >= n.limits.total) return false;
         var at_address: usize = 0;
-        var it = n.hosts.valueIterator();
-        while (it.next()) |at| {
-            if (std.mem.eql(u8, at.*, address)) at_address += 1;
+        var it = n.hosts.keyIterator();
+        while (it.next()) |h| {
+            if (std.mem.eql(u8, h.address, host.address)) at_address += 1;
         }
         return at_address < n.limits.per_address;
     }
@@ -130,56 +147,46 @@ pub const Nsm = struct {
     /// to release its locks are accepted from.
     pub fn monitoredAt(n: *Nsm, io: Io, name: []const u8, address: net.IpAddress) bool {
         var buf: [64]u8 = undefined;
-        const text = addressText(address, &buf);
         n.mutex.lock(io) catch return false;
         defer n.mutex.unlock(io);
-        const at = n.hosts.get(name) orelse return false;
-        return std.mem.eql(u8, at, text);
+        return n.hosts.contains(.{ .name = name, .address = addressText(address, &buf) });
     }
 
-    /// Where `name` is monitored, copied into `buf`.
-    pub fn addressOf(n: *Nsm, io: Io, name: []const u8, buf: []u8) ?[]const u8 {
-        n.mutex.lock(io) catch return null;
-        defer n.mutex.unlock(io);
-        const at = n.hosts.get(name) orelse return null;
-        if (at.len > buf.len) return null;
-        @memcpy(buf[0..at.len], at);
-        return buf[0..at.len];
-    }
-
-    /// Stops monitoring `name`, which holds no more locks.
-    pub fn unmonitor(n: *Nsm, io: Io, name: []const u8) !void {
+    /// The addresses `name` is monitored at, in `arena`.
+    pub fn addressesOf(n: *Nsm, io: Io, arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
-        if (n.hosts.fetchRemove(name)) |kv| {
-            n.gpa.free(kv.key);
-            n.gpa.free(kv.value);
+        var it = n.hosts.keyIterator();
+        while (it.next()) |h| {
+            if (std.mem.eql(u8, h.name, name)) try out.append(arena, try arena.dupe(u8, h.address));
         }
-        if (n.store) |s| s.unmonitor(s.ptr, name);
+        return out.items;
+    }
+
+    /// Stops monitoring `host`, which holds no more locks.
+    pub fn unmonitor(n: *Nsm, io: Io, host: Host) !void {
+        try n.mutex.lock(io);
+        defer n.mutex.unlock(io);
+        if (n.hosts.fetchRemove(host)) |kv| n.free(kv.key);
+        if (n.store) |s| s.unmonitor(s.ptr, host);
     }
 
     /// Stops monitoring hosts named `key`, or at address `key`, as when an
     /// administrator forgets a client.
     pub fn forget(n: *Nsm, io: Io, key: []const u8) !void {
-        var names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (names.items) |x| n.gpa.free(x);
-            names.deinit(n.gpa);
-        }
-        {
-            try n.mutex.lock(io);
-            defer n.mutex.unlock(io);
-            var it = n.hosts.iterator();
-            while (it.next()) |h| {
-                if (std.mem.eql(u8, h.key_ptr.*, key) or std.mem.eql(u8, h.value_ptr.*, key)) {
-                    try names.append(n.gpa, try n.gpa.dupe(u8, h.key_ptr.*));
-                }
+        try n.mutex.lock(io);
+        defer n.mutex.unlock(io);
+        var it = n.hosts.keyIterator();
+        while (it.next()) |h| {
+            if (std.mem.eql(u8, h.name, key) or std.mem.eql(u8, h.address, key)) {
+                const owned = h.*;
+                n.hosts.removeByPtr(h);
+                n.free(owned);
             }
         }
-        if (names.items.len == 0) {
-            if (n.store) |s| s.unmonitor(s.ptr, key);
-        }
-        for (names.items) |name| try n.unmonitor(io, name);
+        // Stored ones too, recorded before this start or not.
+        if (n.store) |s| s.forget(s.ptr, key);
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -222,16 +229,16 @@ pub const Nsm = struct {
                 {
                     try n.mutex.lock(ctx.io);
                     defer n.mutex.unlock(ctx.io);
-                    var it = n.hosts.iterator();
+                    var it = n.hosts.keyIterator();
                     while (it.next()) |h| {
-                        if (std.mem.eql(u8, h.value_ptr.*, from)) {
-                            try names.append(n.gpa, try n.gpa.dupe(u8, h.key_ptr.*));
+                        if (std.mem.eql(u8, h.address, from)) {
+                            try names.append(n.gpa, try n.gpa.dupe(u8, h.name));
                         }
                     }
                 }
-                for (names.items) |host| {
-                    if (n.rebooted) |r| r.call(r.ptr, ctx.io, host, from);
-                    try n.unmonitor(ctx.io, host);
+                for (names.items) |name| {
+                    if (n.rebooted) |r| r.call(r.ptr, ctx.io, name, from);
+                    try n.unmonitor(ctx.io, .{ .name = name, .address = from });
                 }
             },
             _ => return .proc_unavail,
@@ -327,8 +334,8 @@ test "monitor, and release a host that reports a restart" {
     try testing.expectEqual(rpc.Reply.success, n.handleCall(ctx, c, &results));
     try testing.expectEqual(1, seen.count);
     try testing.expectEqualStrings("art", seen.last[0..seen.last_len]);
-    try testing.expect(!n.hosts.contains("art"));
-    try testing.expect(n.hosts.contains("hal"));
+    try testing.expect(!n.hosts.contains(.{ .name = "art", .address = "192.168.213.11" }));
+    try testing.expect(n.hosts.contains(.{ .name = "hal", .address = "192.168.213.12" }));
 }
 
 test "monitor only so many hosts" {
@@ -344,6 +351,22 @@ test "monitor only so many hosts" {
     try n.monitor(io, "skynet2", skynet);
     try n.monitor(io, "hal", try .parse("192.168.213.12", 0));
     try testing.expectError(error.TooManyHosts, n.monitor(io, "art", try .parse("192.168.213.11", 0)));
-    try n.unmonitor(io, "skynet1");
+    try n.unmonitor(io, .{ .name = "skynet1", .address = "192.168.213.66" });
     try n.monitor(io, "art", try .parse("192.168.213.11", 0));
+}
+
+test "forget hosts by name or by address" {
+    const io = testing.io;
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    try n.monitor(io, "art", try .parse("192.168.213.11", 0));
+    try n.monitor(io, "art", try .parse("192.168.213.66", 0));
+    try n.monitor(io, "hal", try .parse("192.168.213.66", 0));
+    try n.monitor(io, "hal", try .parse("192.168.213.12", 0));
+    try testing.expectEqual(4, n.hosts.count());
+    try n.forget(io, "art");
+    try testing.expectEqual(2, n.hosts.count());
+    try n.forget(io, "192.168.213.66");
+    try testing.expectEqual(1, n.hosts.count());
+    try testing.expect(n.monitoredAt(io, "hal", try .parse("192.168.213.12", 0)));
 }

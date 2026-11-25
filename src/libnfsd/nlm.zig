@@ -220,7 +220,9 @@ pub const Nlm = struct {
             }
         };
         try n.dropWaits(io, Match{ .host = host });
-        return n.afterRelease(io, host, released);
+        try n.unmonitorIdleNamed(io, host);
+        try n.wake(io);
+        return released;
     }
 
     /// Releases `host`'s locks and waits on `file`, then grants what waited
@@ -235,7 +237,9 @@ pub const Nlm = struct {
             }
         };
         try n.dropWaits(io, Match{ .host = host, .file = file });
-        return n.afterRelease(io, host, released);
+        try n.unmonitorIdleNamed(io, host);
+        try n.wake(io);
+        return released;
     }
 
     /// Releases the locks and waits `host` holds from `address`, as when it
@@ -252,7 +256,9 @@ pub const Nlm = struct {
             }
         };
         try n.dropWaits(io, Match{ .host = host, .address = address });
-        return n.afterRelease(io, host, released);
+        try n.unmonitorIdle(io, .{ .name = host, .address = address });
+        try n.wake(io);
+        return released;
     }
 
     /// Drops the waits, and the grants awaiting confirmation, whose waiter
@@ -274,18 +280,20 @@ pub const Nlm = struct {
         }
     }
 
-    /// Unmonitors `host` if it holds no more locks, and grants what can be.
-    fn afterRelease(n: *Nlm, io: Io, host: []const u8, count: usize) !usize {
-        try n.unmonitorIdle(io, host);
-        try n.wake(io);
-        return count;
-    }
-
-    /// Unmonitors `host` if it holds no locks.
-    fn unmonitorIdle(n: *Nlm, io: Io, host: []const u8) !void {
+    /// Unmonitors `host` if it holds no locks from its address.
+    fn unmonitorIdle(n: *Nlm, io: Io, host: nsm_.Host) !void {
         try n.monitoring.lock(io);
         defer n.monitoring.unlock(io);
-        if (!try n.locks.hostHolds(io, host)) n.nsm.unmonitor(io, host) catch {};
+        if (!try n.locks.hostHoldsAt(io, host.name, host.address)) n.nsm.unmonitor(io, host) catch {};
+    }
+
+    /// Unmonitors `name` wherever it holds no locks.
+    fn unmonitorIdleNamed(n: *Nlm, io: Io, name: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(n.gpa);
+        defer arena_state.deinit();
+        for (try n.nsm.addressesOf(io, arena_state.allocator(), name)) |at| {
+            try n.unmonitorIdle(io, .{ .name = name, .address = at });
+        }
     }
 
     /// Takes a lock for LOCK, monitoring its host; returns whether it was
@@ -296,21 +304,10 @@ pub const Nlm = struct {
         defer n.monitoring.unlock(io);
         if (!n.nsm.fits(io, lock.caller_name, address)) return error.TooManyHosts;
         if (!try n.locks.acquire(io, file, lock.owner(nsm_.addressText(address, &buf)), exclusive, lock.range())) return false;
-        n.monitor(io, lock.caller_name, address);
+        // Monitored by name and address, so a caller giving another host's
+        // name takes neither its restart notices nor its FREE_ALL.
+        n.nsm.monitor(io, lock.caller_name, address) catch {};
         return true;
-    }
-
-    /// Monitors `host` at `address`, unless it still holds locks from where
-    /// it's monitored now: a caller can't move another host's restart
-    /// notices, or its FREE_ALL, to itself by giving its name.
-    fn monitor(n: *Nlm, io: Io, host: []const u8, address: net.IpAddress) void {
-        var buf: [64]u8 = undefined;
-        var at_buf: [64]u8 = undefined;
-        if (n.nsm.addressOf(io, host, &at_buf)) |at| {
-            if (!std.mem.eql(u8, at, nsm_.addressText(address, &buf)) and
-                (n.locks.hostHoldsAt(io, host, at) catch true)) return;
-        }
-        n.nsm.monitor(io, host, address) catch {};
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -447,7 +444,7 @@ pub const Nlm = struct {
                 const file: locks_.File = .{ .fsid = h.fsid, .inode = h.inode };
                 try n.locks.release(ctx.io, file, lock.owner(from), lock.range());
                 try n.dropGrants(ctx.io, file, lock.owner(from), lock.range());
-                try n.unmonitorIdle(ctx.io, lock.caller_name);
+                try n.unmonitorIdle(ctx.io, .{ .name = lock.caller_name, .address = from });
                 try e.enumeration(Stat.granted);
                 try n.wake(ctx.io);
             },
@@ -563,8 +560,9 @@ pub const Nlm = struct {
     /// what can be.
     fn releaseGranted(n: *Nlm, io: Io, g: Grant) !void {
         var buf: [64]u8 = undefined;
-        try n.locks.release(io, g.waiter.file, g.waiter.owner(&buf), g.waiter.lock.range());
-        try n.unmonitorIdle(io, g.waiter.lock.caller_name);
+        const owner = g.waiter.owner(&buf);
+        try n.locks.release(io, g.waiter.file, owner, g.waiter.lock.range());
+        try n.unmonitorIdle(io, .{ .name = owner.host, .address = owner.address });
         try n.wake(io);
     }
 
@@ -595,7 +593,7 @@ pub const Nlm = struct {
                     } else i += 1;
                 }
             }
-            for (granted.items) |w| n.monitor(io, w.lock.caller_name, w.address);
+            for (granted.items) |w| n.nsm.monitor(io, w.lock.caller_name, w.address) catch {};
         }
         for (granted.items) |w| n.grant(io, w);
     }
@@ -860,15 +858,14 @@ test "lock, test, block, unlock, and grace" {
     var a: [512]u8 = undefined;
 
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, h)));
-    try testing.expect(f.status.hosts.contains("art"));
+    try testing.expect(f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.1" }));
 
     // Another address giving art's name and process can't unlock art's
-    // lock, nor, by locking another range as art, take over art's monitor
-    // and free art's locks with FREE_ALL.
+    // lock, nor free art's locks with FREE_ALL.
     const skynet: server.Context = .{ .io = io, .from = try .parse("127.0.0.66", 9), .protocol = .tcp };
     try testing.expectEqual(Stat.granted, try f.run(skynet, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, h)));
     try testing.expectEqual(1, f.locks.count);
-    try testing.expectEqualStrings("127.0.0.1", f.status.hosts.get("art").?);
+    try testing.expectEqual(1, f.status.hosts.count());
     var free_all: [max_string + 16]u8 = undefined;
     var fw: Io.Writer = .fixed(&free_all);
     try xdr.Encoder.init(&fw).string("art");
@@ -891,8 +888,8 @@ test "lock, test, block, unlock, and grace" {
     // Unlocking grants the waiter its lock.
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, h)));
     try testing.expectEqual(0, f.nlm.waiters.items.len);
-    try testing.expect(!f.status.hosts.contains("art"));
-    try testing.expect(f.status.hosts.contains("hal"));
+    try testing.expect(!f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.1" }));
+    try testing.expect(f.status.hosts.contains(.{ .name = "hal", .address = "127.0.0.1" }));
     try testing.expectEqual(Stat.denied, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .exclusive = false }).lockArgs(&a, h)));
 
     // A stale handle, and the grace period after a restart.
@@ -1028,7 +1025,7 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
         if (!try f.locks.hostHolds(io, "hal")) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.TestUnexpectedResult;
-    try testing.expect(!f.status.hosts.contains("hal"));
+    try testing.expect(!f.status.hosts.contains(.{ .name = "hal", .address = "127.0.0.1" }));
 
     // Confirmed, it's sent no more, and kept.
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
@@ -1085,6 +1082,48 @@ test "a client cancelling a grant it never heard of releases it" {
     try testing.expectEqual(1, f.nlm.grants.items.len);
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, hal.lockArgs(&a, &f.handle)));
     try testing.expectEqual(0, f.nlm.grants.items.len);
+}
+
+/// Sends SM_NOTIFY from `from`, giving `name`, to `f`'s NSM.
+fn notifyFrom(f: *Fixture, from: server.Context, name: []const u8) !void {
+    var args: [max_string + 16]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(name);
+    try xdr.Encoder.init(&w).u32_(5);
+    var b: [max_string + 512]u8 = undefined;
+    var bw: Io.Writer = .fixed(&b);
+    const m: rpc.Call = .{ .xid = 1, .prog = nsm_.prog, .vers = nsm_.vers, .proc = @backingInt(nsm_.Proc.notify), .cred = .none, .verf = .none, .args = w.buffered() };
+    try m.encode(.init(&bw));
+    const progs = [_]server.Program{f.status.program()};
+    var out: [512]u8 = undefined;
+    _ = server.dispatch(&progs, from, bw.buffered(), &out);
+}
+
+test "a host giving another's name doesn't keep it from being monitored" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.status.rebooted = f.nlm.rebooted();
+    const skynet: server.Context = .{ .io = io, .from = try .parse("127.0.0.66", 9), .protocol = .tcp };
+    const art: server.Context = .{ .io = io, .from = try .parse("127.0.0.11", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    // skynet locks first, as art.
+    try testing.expectEqual(Stat.granted, try f.run(skynet, .lock, (Request{ .who = "art", .svid = 99, .offset = 1000, .len = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.granted, try f.run(art, .lock, (Request{ .who = "art", .svid = 1, .len = 10 }).lockArgs(&a, &f.handle)));
+    try testing.expect(f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.11" }));
+    try testing.expect(f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.66" }));
+
+    // art's restart frees art's locks, not skynet's, so art locks again.
+    try notifyFrom(&f, art, "art");
+    try testing.expect(!try f.locks.hostHoldsAt(io, "art", "127.0.0.11"));
+    try testing.expect(try f.locks.hostHoldsAt(io, "art", "127.0.0.66"));
+    try testing.expect(!f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.11" }));
+    try testing.expectEqual(Stat.granted, try f.run(art, .lock, (Request{ .who = "art", .svid = 2, .len = 10 }).lockArgs(&a, &f.handle)));
+
+    // Releasing a name everywhere unmonitors it everywhere.
+    try testing.expectEqual(2, try f.nlm.releaseHost(io, "art"));
+    try testing.expectEqual(0, f.status.hosts.count());
 }
 
 test "limits refuse with denied_nolocks" {
