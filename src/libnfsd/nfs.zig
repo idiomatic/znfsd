@@ -182,6 +182,7 @@ pub const Nfs = struct {
         file: @import("locks.zig").File,
         path_buf: [sys.max_path + 1]u8,
         path_len: usize,
+        gid_buf: [rpc.AuthSys.max_gids]u32,
 
         pub fn path(l: *const Located) []const u8 {
             return l.path_buf[0..l.path_len];
@@ -193,21 +194,40 @@ pub const Nfs = struct {
         return @atomicLoad(*const exports.Table, &n.table, .acquire).admits(from, null);
     }
 
-    /// The file a handle names, if it still exists and `from` may reach
-    /// it, as for NLM's lock requests.
-    pub fn locate(n: *Nfs, io: Io, bytes: []const u8, from: Io.net.IpAddress, out: *Located) bool {
-        const h = fh.Handle.decode(bytes) catch return false;
+    /// What NLM asks of a file. As Linux's server opens a file to lock
+    /// it, an exclusive lock needs writing (so not a read-only export), a
+    /// shared one reading, and TEST either; owners may whatever the mode.
+    pub const LockUse = enum { shared, exclusive, @"test" };
+
+    pub const Location = enum { found, stale, refused };
+
+    /// The file a handle names, if it still exists, `from` may reach it,
+    /// and `cred` (AUTH_SYS, else anon) may lock it for `use`, as for
+    /// NLM's lock requests.
+    pub fn locate(n: *Nfs, io: Io, bytes: []const u8, from: Io.net.IpAddress, cred: rpc.OpaqueAuth, use: LockUse, out: *Located) Location {
+        const h = fh.Handle.decode(bytes) catch return .stale;
         const table = @atomicLoad(*const exports.Table, &n.table, .acquire);
         var attr: sys.Attr = undefined;
         const path = n.files.resolve(io, h, &out.path_buf, &attr) catch |err| switch (err) {
-            error.Stale => exportRootPath(n.files, table, io, h, &attr, &out.path_buf) orelse return false,
-            error.Canceled, error.ResumeFailed => return false,
+            error.Stale => exportRootPath(n.files, table, io, h, &attr, &out.path_buf) orelse return .stale,
+            error.Canceled, error.ResumeFailed => return .stale,
         };
-        const match = table.match(path, from, null) orelse return false;
-        if (exportId(match.path) != h.export_id) return false;
+        const match = table.match(path, from, null) orelse return .stale;
+        if (exportId(match.path) != h.export_id) return .stale;
+        const auth: ?rpc.AuthSys = if (cred.flavor == .sys) rpc.AuthSys.decode(cred.body) catch null else null;
+        const c = credsUnder(table, n.nobody, if (auth) |*a| a else null, match.rule, &out.gid_buf);
+        const owns = ftype(attr.mode) == .reg and c.uid == attr.uid;
+        const writable = !match.rule.options.read_only and (owns or c.allows(attr, 2));
+        const readable = owns or c.allows(attr, 4);
+        const may = switch (use) {
+            .exclusive => writable,
+            .shared => readable,
+            .@"test" => readable or writable,
+        };
+        if (!may) return .refused;
         out.file = .{ .fsid = h.fsid, .inode = h.inode };
         out.path_len = path.len;
-        return true;
+        return .found;
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -232,6 +252,43 @@ pub const Nfs = struct {
         return .success;
     }
 };
+
+fn mapOf_(table: *const exports.Table, rule: *const exports.Rule) ?exports.Map {
+    const name = rule.options.map orelse return null;
+    return table.maps.get(name);
+}
+
+/// `auth`'s credentials under `rule`'s squashing and map, keeping groups
+/// in `gid_buf`: squashed callers, and those without AUTH_SYS (null), act
+/// as the map's anon, else the host's `nobody`.
+fn credsUnder(table: *const exports.Table, nobody: @TypeOf(sys.nobody()), auth: ?*const rpc.AuthSys, rule: *const exports.Rule, gid_buf: *[rpc.AuthSys.max_gids]u32) Creds {
+    const m = mapOf_(table, rule);
+    const anon: Creds = .{
+        .uid = if (m) |x| x.anonUid() orelse nobody.uid else nobody.uid,
+        .gid = if (m) |x| x.anonGid() orelse nobody.gid else nobody.gid,
+        .gids = &.{},
+    };
+    const a = auth orelse return anon;
+    switch (rule.options.squash) {
+        .all => return anon,
+        .root => if (a.uid == 0) return anon,
+        .none => {},
+    }
+    // Squashing root squashes group 0 too: as the primary group it
+    // becomes the anon's, and from the supplementary groups it goes.
+    const squash_group = rule.options.squash == .root;
+    var n: usize = 0;
+    for (a.gids()) |g| {
+        if (squash_group and g == 0) continue;
+        gid_buf[n] = if (m) |x| x.localGid(g) else g;
+        n += 1;
+    }
+    const gid = if (squash_group and a.gid == 0)
+        anon.gid
+    else if (m) |x| x.localGid(a.gid) else a.gid;
+    const uid = if (m) |x| x.localUid(a.uid) else a.uid;
+    return .{ .uid = uid, .gid = gid, .gids = gid_buf[0..n] };
+}
 
 /// A file found from a handle: where it is, what it is, and the rule
 /// covering it.
@@ -342,39 +399,13 @@ const Request = struct {
         try r.e.boolean(false);
     }
 
-    /// The caller's credentials under `rule`'s squashing and map: squashed
-    /// callers act as the map's anon, else the host's `nobody`.
+    /// The caller's credentials under `rule`'s squashing and map.
     fn creds(r: *Request, rule: *const exports.Rule) Creds {
-        const m = r.mapOf(rule);
-        const anon: Creds = .{
-            .uid = if (m) |x| x.anonUid() orelse r.n.nobody.uid else r.n.nobody.uid,
-            .gid = if (m) |x| x.anonGid() orelse r.n.nobody.gid else r.n.nobody.gid,
-            .gids = &.{},
-        };
-        switch (rule.options.squash) {
-            .all => return anon,
-            .root => if (r.auth.uid == 0) return anon,
-            .none => {},
-        }
-        // Squashing root squashes group 0 too: as the primary group it
-        // becomes the anon's, and from the supplementary groups it goes.
-        const squash_group = rule.options.squash == .root;
-        var n: usize = 0;
-        for (r.auth.gids()) |g| {
-            if (squash_group and g == 0) continue;
-            r.gid_buf[n] = if (m) |x| x.localGid(g) else g;
-            n += 1;
-        }
-        const gid = if (squash_group and r.auth.gid == 0)
-            anon.gid
-        else if (m) |x| x.localGid(r.auth.gid) else r.auth.gid;
-        const uid = if (m) |x| x.localUid(r.auth.uid) else r.auth.uid;
-        return .{ .uid = uid, .gid = gid, .gids = r.gid_buf[0..n] };
+        return credsUnder(r.table, r.n.nobody, &r.auth, rule, &r.gid_buf);
     }
 
     fn mapOf(r: *const Request, rule: *const exports.Rule) ?exports.Map {
-        const name = rule.options.map orelse return null;
-        return r.table.maps.get(name);
+        return mapOf_(r.table, rule);
     }
 
     /// Decodes a handle and finds its file, keeping its path in `buf`, or

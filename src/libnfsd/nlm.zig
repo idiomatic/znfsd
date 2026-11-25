@@ -351,7 +351,7 @@ pub const Nlm = struct {
         switch (proc) {
             .null => return .success,
             .@"test", .lock, .cancel, .unlock, .nm_lock => {
-                try n.answer(ctx, proc, &d, .init(results));
+                try n.answer(ctx, call.cred, proc, &d, .init(results));
                 return .success;
             },
             .test_msg, .lock_msg, .cancel_msg, .unlock_msg => {
@@ -362,7 +362,7 @@ pub const Nlm = struct {
                 const sync: Proc = @fromBackingInt(@intCast(call.proc - 5));
                 var buf: [max_netobj * 2 + 64]u8 = undefined;
                 var w: Io.Writer = .fixed(&buf);
-                try n.answer(ctx, sync, &d, .init(&w));
+                try n.answer(ctx, call.cred, sync, &d, .init(&w));
                 n.sendLater(ctx.io, ctx.from, @fromBackingInt(call.proc + 5), w.buffered());
                 return .none;
             },
@@ -400,9 +400,9 @@ pub const Nlm = struct {
         }
     }
 
-    /// Decodes and performs TEST, LOCK, CANCEL, UNLOCK, or NM_LOCK, and
-    /// encodes its result.
-    fn answer(n: *Nlm, ctx: server.Context, proc: Proc, d: *xdr.Decoder, e: xdr.Encoder) !void {
+    /// Decodes and performs TEST, LOCK, CANCEL, UNLOCK, or NM_LOCK, for a
+    /// caller with credentials `cred`, and encodes its result.
+    fn answer(n: *Nlm, ctx: server.Context, cred: rpc.OpaqueAuth, proc: Proc, d: *xdr.Decoder, e: xdr.Encoder) !void {
         const cookie = try d.opaque_(max_netobj);
         try e.opaque_(cookie);
         var from_buf: [64]u8 = undefined;
@@ -413,7 +413,11 @@ pub const Nlm = struct {
                 const lock: LockArgs = try .decode(d);
                 if (n.inGrace(ctx.io)) return e.enumeration(Stat.denied_grace_period);
                 var located: Nfs.Located = undefined;
-                if (!n.nfs.locate(ctx.io, lock.fh, ctx.from, &located)) return e.enumeration(Stat.stale_fh);
+                switch (n.nfs.locate(ctx.io, lock.fh, ctx.from, cred, .@"test", &located)) {
+                    .found => {},
+                    .stale => return e.enumeration(Stat.stale_fh),
+                    .refused => return e.enumeration(Stat.failed),
+                }
                 var arena_state: std.heap.ArenaAllocator = .init(n.gpa);
                 defer arena_state.deinit();
                 const holder = try n.locks.conflict(ctx.io, arena_state.allocator(), located.file, lock.owner(from), exclusive, lock.range()) orelse
@@ -433,7 +437,12 @@ pub const Nlm = struct {
                 _ = try d.i32_(); // the client's NSM state
                 if (n.inGrace(ctx.io) and !reclaim) return e.enumeration(Stat.denied_grace_period);
                 var located: Nfs.Located = undefined;
-                if (!n.nfs.locate(ctx.io, lock.fh, ctx.from, &located)) return e.enumeration(Stat.stale_fh);
+                // Refused as Linux refuses: NLM4_FAILED.
+                switch (n.nfs.locate(ctx.io, lock.fh, ctx.from, cred, if (exclusive) .exclusive else .shared, &located)) {
+                    .found => {},
+                    .stale => return e.enumeration(Stat.stale_fh),
+                    .refused => return e.enumeration(Stat.failed),
+                }
                 const taken = switch (proc) {
                     .lock => n.lockMonitored(ctx.io, located.file, lock, exclusive, ctx.from),
                     else => n.locks.acquire(ctx.io, located.file, lock.owner(from), exclusive, lock.range()),
@@ -765,6 +774,9 @@ const Fixture = struct {
     programs: [1]server.Program,
     /// `hal`'s handle.
     handle: [fh.size]u8,
+    /// The caller's AUTH_SYS IDs; by default, those running the tests.
+    uid: u32 = 0,
+    gid: u32 = 0,
 
     fn init(f: *Fixture) !void {
         const io = testing.io;
@@ -777,7 +789,8 @@ const Fixture = struct {
         const hal_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{f.root}, 0);
         defer testing.allocator.free(hal_path);
 
-        f.rules = .{.{ .path = f.root, .client = .any, .options = .{} }};
+        // Root's calls aren't squashed, so they may write what root made.
+        f.rules = .{.{ .path = f.root, .client = .any, .options = .{ .squash = if (sys.isRoot()) .none else .root } }};
         f.table = .{ .rules = &f.rules };
         f.files = .init(testing.allocator);
         errdefer f.files.deinit();
@@ -791,6 +804,8 @@ const Fixture = struct {
         f.status = .init(testing.allocator, 1);
         f.nlm = .init(testing.allocator, &f.nfs, &f.locks, &f.status);
         f.programs = .{f.nlm.program()};
+        f.uid = std.c.getuid();
+        f.gid = std.c.getgid();
     }
 
     fn deinit(f: *Fixture) void {
@@ -804,9 +819,13 @@ const Fixture = struct {
 
     /// Dispatches `proc` from `from`; returns the reply, or null for none.
     fn dispatch(f: *Fixture, from: server.Context, proc: Proc, args: []const u8, out: []u8) !?[]const u8 {
+        var cred_buf: [64]u8 = undefined;
+        var cw: Io.Writer = .fixed(&cred_buf);
+        const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "art", .uid = f.uid, .gid = f.gid };
+        try auth.encode(.init(&cw));
         var b: [max_string + 512]u8 = undefined;
         var w: Io.Writer = .fixed(&b);
-        const m: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args };
+        const m: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .{ .flavor = .sys, .body = cw.buffered() }, .verf = .none, .args = args };
         try m.encode(.init(&w));
         return server.dispatch(&f.programs, from, w.buffered(), out);
     }
@@ -932,6 +951,39 @@ test "lock, test, block, unlock, and grace" {
     f.nlm.startGrace(io);
     try testing.expectEqual(Stat.denied_grace_period, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, h)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .reclaim = true }).lockArgs(&a, h)));
+}
+
+test "locks need the access Linux's server opens the file with" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const h = &f.handle;
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    // `hal` is 0644: others may read it, not write it.
+    try f.tmp.dir.setFilePermissions(io, "hal", .fromMode(0o644), .{});
+    const shared: Request = .{ .who = "art", .svid = 1, .exclusive = false };
+    const exclusive: Request = .{ .who = "art", .svid = 2 };
+
+    // Squashed, the caller is nobody: shared and TEST, but not exclusive.
+    f.rules[0].options.squash = .all;
+    try testing.expectEqual(Stat.failed, try f.run(ctx, .lock, exclusive.lockArgs(&a, h)));
+    try testing.expectEqual(Stat.failed, try f.run(ctx, .nm_lock, exclusive.lockArgs(&a, h)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .@"test", exclusive.testArgs(&a, h)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, shared.lockArgs(&a, h)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, shared.unlockArgs(&a, h)));
+
+    // The owner may lock even what its mode denies it.
+    f.rules[0].options.squash = .none;
+    try f.tmp.dir.setFilePermissions(io, "hal", .fromMode(0o000), .{});
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, exclusive.lockArgs(&a, h)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, exclusive.unlockArgs(&a, h)));
+
+    // Read-only exports take shared locks only.
+    f.rules[0].options.read_only = true;
+    try testing.expectEqual(Stat.failed, try f.run(ctx, .lock, exclusive.lockArgs(&a, h)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, shared.lockArgs(&a, h)));
 }
 
 test "the grace period lasts past the first round of notices, but only so long" {
