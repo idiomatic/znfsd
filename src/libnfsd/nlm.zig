@@ -391,9 +391,10 @@ pub const Nlm = struct {
             .free_all => {
                 const name = try d.string(max_string);
                 _ = try d.i32_();
-                // A host frees its own locks, from where it holds them.
+                // A host frees its own locks, from where it holds them,
+                // monitored or not: NM_LOCK's never are.
                 var buf: [64]u8 = undefined;
-                if (n.nsm.monitoredAt(ctx.io, name, ctx.from)) _ = try n.releaseHostAt(ctx.io, name, nsm_.addressText(ctx.from, &buf));
+                _ = try n.releaseHostAt(ctx.io, name, nsm_.addressText(ctx.from, &buf));
                 return .success;
             },
             _ => return .proc_unavail,
@@ -984,6 +985,24 @@ test "locks need the access Linux's server opens the file with" {
     f.rules[0].options.read_only = true;
     try testing.expectEqual(Stat.failed, try f.run(ctx, .lock, exclusive.lockArgs(&a, h)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, shared.lockArgs(&a, h)));
+}
+
+test "FREE_ALL frees NM_LOCK's unmonitored locks" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .nm_lock, (Request{ .who = "perihelion", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(0, f.status.hosts.count());
+    var free_all: [64]u8 = undefined;
+    var fw: Io.Writer = .fixed(&free_all);
+    try xdr.Encoder.init(&fw).string("perihelion");
+    try xdr.Encoder.init(&fw).i32_(3);
+    var out: [512]u8 = undefined;
+    _ = try f.dispatch(ctx, .free_all, fw.buffered(), &out);
+    try testing.expectEqual(0, f.locks.count);
 }
 
 test "the grace period lasts past the first round of notices, but only so long" {
