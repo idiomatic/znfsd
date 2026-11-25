@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* GRANTED_MSG carries a random cookie of the server's own, not the request's, and GRANTED_RES must return it, so another client sharing the address can't guess the cookie and confirm or refuse the grant
 * After telling a host of a restart, the daemon drops its stored monitor only if the host hasn't locked again meanwhile, rather than every monitor of its name, so a host that reclaims quickly is still told of the next restart
 * SM_NOTIFY releases only the names it gives (ignoring case, and matching `art` with `art.example.com`), unless its address has just one, so one client behind a NAT restarting no longer frees its neighbors' locks
 * Hosts are monitored by name and address together, in memory and in the database (whose `monitors` rows are rekeyed), so a host locking first under another's name no longer takes that host's restart notices and keeps its SM_NOTIFY from freeing anything; each pair is notified and released on its own

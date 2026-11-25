@@ -32,6 +32,9 @@ pub const grace_seconds = 90;
 /// Callbacks sent at once; more are dropped, as lost datagrams would be.
 pub const max_callbacks = 64;
 
+/// The length of the cookies GRANTED_MSG sends.
+pub const grant_cookie_len = 8;
+
 /// GRANTED_MSG sends before an unconfirmed grant is released.
 pub const grant_sends = 5;
 
@@ -124,7 +127,6 @@ const LockArgs = struct {
 const Waiter = struct {
     file: locks_.File,
     exclusive: bool,
-    cookie: []u8,
     /// The request's nlm4_lock, owned.
     lock: LockArgs,
     address: net.IpAddress,
@@ -137,6 +139,9 @@ const Waiter = struct {
 /// A granted request its client hasn't confirmed with GRANTED_RES.
 const Grant = struct {
     waiter: Waiter,
+    /// GRANTED_MSG's cookie, the server's own and random, so another
+    /// client at the waiter's address can't confirm or refuse it.
+    cookie: [grant_cookie_len]u8,
     /// GRANTED_MSG's arguments, owned.
     args: []u8,
     /// GRANTED_MSGs sent so far.
@@ -422,7 +427,7 @@ pub const Nlm = struct {
                     return n.wake(ctx.io);
                 }
                 if (!block) return e.enumeration(Stat.denied);
-                n.wait(ctx.io, located.file, exclusive, cookie, lock, ctx.from) catch |err| switch (err) {
+                n.wait(ctx.io, located.file, exclusive, lock, ctx.from) catch |err| switch (err) {
                     error.TooManyWaiters => return e.enumeration(Stat.denied_nolocks),
                     else => |other| return other,
                 };
@@ -454,7 +459,7 @@ pub const Nlm = struct {
 
     /// Queues a blocked request, unless the client is just repeating one.
     /// Fails with `TooManyWaiters` past the limits.
-    fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, cookie: []const u8, lock: LockArgs, address: net.IpAddress) !void {
+    fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, lock: LockArgs, address: net.IpAddress) !void {
         var from_buf: [64]u8 = undefined;
         const from = nsm_.addressText(address, &from_buf);
         try n.mutex.lock(io);
@@ -475,11 +480,9 @@ pub const Nlm = struct {
         var owned: Waiter = .{
             .file = file,
             .exclusive = exclusive,
-            .cookie = try n.gpa.dupe(u8, cookie),
             .lock = lock,
             .address = address,
         };
-        errdefer n.gpa.free(owned.cookie);
         owned.lock.caller_name = try n.gpa.dupe(u8, lock.caller_name);
         errdefer n.gpa.free(owned.lock.caller_name);
         owned.lock.fh = try n.gpa.dupe(u8, lock.fh);
@@ -546,7 +549,7 @@ pub const Nlm = struct {
             defer n.mutex.unlock(io);
             for (n.grants.items, 0..) |*g, i| {
                 var buf: [64]u8 = undefined;
-                if (!std.mem.eql(u8, g.waiter.cookie, cookie) or !std.mem.eql(u8, nsm_.addressText(g.waiter.address, &buf), text)) continue;
+                if (!std.mem.eql(u8, &g.cookie, cookie) or !std.mem.eql(u8, nsm_.addressText(g.waiter.address, &buf), text)) continue;
                 if (stat == .denied_grace_period) return;
                 break :found n.grants.orderedRemove(i);
             }
@@ -599,29 +602,33 @@ pub const Nlm = struct {
     }
 
     /// Tells a client its blocked request was granted: GRANTED_MSG, with
-    /// nlm4_testargs (cookie, exclusive, and the original lock), sent again
-    /// until the client confirms it.
+    /// nlm4_testargs (a cookie of our own, exclusive, and the original
+    /// lock), sent again until the client confirms it. Clients match
+    /// GRANTED_MSG to their requests by the lock, as Linux's lockd, which
+    /// sends cookies of its own too, relies on.
     fn grant(n: *Nlm, io: Io, w: Waiter) void {
+        var cookie: [grant_cookie_len]u8 = undefined;
+        io.random(&cookie);
         var buf: [max_netobj * 4 + 64]u8 = undefined;
         var bw: Io.Writer = .fixed(&buf);
         const e: xdr.Encoder = .init(&bw);
-        e.opaque_(w.cookie) catch unreachable;
+        e.opaque_(&cookie) catch unreachable;
         e.boolean(w.exclusive) catch unreachable;
         w.lock.encode(e) catch unreachable;
         n.sendLater(io, w.address, .granted_msg, bw.buffered());
-        n.track(io, w, bw.buffered()) catch {
+        n.track(io, w, cookie, bw.buffered()) catch {
             log.warn("nlm: granting to {s}: out of memory; not resending", .{w.lock.caller_name});
             n.freeWaiter(w);
         };
     }
 
     /// Keeps a grant, owning `w`, for `resend`, which it starts if need be.
-    fn track(n: *Nlm, io: Io, w: Waiter, args: []const u8) !void {
+    fn track(n: *Nlm, io: Io, w: Waiter, cookie: [grant_cookie_len]u8, args: []const u8) !void {
         const owned = try n.gpa.dupe(u8, args);
         errdefer n.gpa.free(owned);
         n.mutex.lockUncancelable(io);
         defer n.mutex.unlock(io);
-        try n.grants.append(n.gpa, .{ .waiter = w, .args = owned, .sent = 1, .due = .fromNow(io, n.grant_interval) });
+        try n.grants.append(n.gpa, .{ .waiter = w, .cookie = cookie, .args = owned, .sent = 1, .due = .fromNow(io, n.grant_interval) });
         if (n.resending) return;
         // Without a task, the grant waits for the next one.
         n.callbacks.concurrent(io, resend, .{ n, io }) catch return;
@@ -709,7 +716,6 @@ pub const Nlm = struct {
     }
 
     fn freeWaiter(n: *Nlm, w: Waiter) void {
-        n.gpa.free(w.cookie);
         n.gpa.free(w.lock.caller_name);
         n.gpa.free(w.lock.fh);
         n.gpa.free(w.lock.oh);
@@ -998,6 +1004,14 @@ test "a failure granting leaves waiters waiting" {
     try testing.expectEqual(1, f.locks.count);
 }
 
+/// The next GRANTED_MSG's cookie.
+fn grantCookie(client: Client, buf: []u8) ![grant_cookie_len]u8 {
+    const proc, const args = try client.next(buf);
+    try testing.expectEqual(Proc.granted_msg, proc);
+    var d: xdr.Decoder = .init(args);
+    return (try d.opaque_(max_netobj))[0..grant_cookie_len].*;
+}
+
 test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     const io = testing.io;
     var f: Fixture = undefined;
@@ -1015,11 +1029,17 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, hal.lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
-    for (0..grant_sends) |_| {
+    var first: [grant_cookie_len]u8 = undefined;
+    for (0..grant_sends) |i| {
         const proc, const args = try client.next(&buf);
         try testing.expectEqual(Proc.granted_msg, proc);
         var d: xdr.Decoder = .init(args);
-        try testing.expectEqualStrings("hal1", try d.opaque_(max_netobj));
+        // Our own cookie, the same each time, not the request's.
+        const cookie = try d.opaque_(max_netobj);
+        try testing.expectEqual(grant_cookie_len, cookie.len);
+        if (i == 0) @memcpy(&first, cookie) else try testing.expectEqualSlices(u8, &first, cookie);
+        _ = try d.boolean();
+        try testing.expectEqualStrings("hal", try d.string(max_string));
     }
     for (0..200) |_| {
         if (!try f.locks.hostHolds(io, "hal")) break;
@@ -1031,12 +1051,19 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, hal.lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
-    _ = try client.next(&buf);
+    var cookie = try grantCookie(client, &buf);
     var res: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&res);
-    try xdr.Encoder.init(&w).opaque_("hal1");
-    try xdr.Encoder.init(&w).enumeration(Stat.granted);
     var out: [512]u8 = undefined;
+    // With the request's cookie, a client sharing the address can't confirm
+    // or refuse it.
+    try xdr.Encoder.init(&w).opaque_("hal1");
+    try xdr.Encoder.init(&w).enumeration(Stat.denied);
+    try testing.expectEqual(null, try f.dispatch(ctx, .granted_res, w.buffered(), &out));
+    try testing.expectEqual(1, f.nlm.grants.items.len);
+    w = .fixed(&res);
+    try xdr.Encoder.init(&w).opaque_(&cookie);
+    try xdr.Encoder.init(&w).enumeration(Stat.granted);
     // From elsewhere, it doesn't count.
     const skynet: server.Context = .{ .io = io, .from = try .parse("127.0.0.66", 800), .protocol = .udp };
     try testing.expectEqual(null, try f.dispatch(skynet, .granted_res, w.buffered(), &out));
@@ -1051,9 +1078,9 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     // A refused grant is released.
     try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .block = true, .cookie = "art1" }).lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, hal.unlockArgs(&a, &f.handle)));
-    _ = try client.next(&buf);
+    cookie = try grantCookie(client, &buf);
     w = .fixed(&res);
-    try xdr.Encoder.init(&w).opaque_("art1");
+    try xdr.Encoder.init(&w).opaque_(&cookie);
     try xdr.Encoder.init(&w).enumeration(Stat.denied);
     try testing.expectEqual(null, try f.dispatch(ctx, .granted_res, w.buffered(), &out));
     try testing.expect(!try f.locks.hostHolds(io, "art"));
