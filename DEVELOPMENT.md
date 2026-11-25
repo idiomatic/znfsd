@@ -100,8 +100,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 * **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
-* **Many addresses still fill the caps:** per-address caps ([server.zig](src/libnfsd/server.zig)'s `Pool`) bound one host, but 8 addresses (or /64s, which one IPv6 /48 has 65536 of) fill the 1024 connections, each sending one call and then idling 6 minutes, and data actually sent still holds the budget while a record's bytes trickle in under 30 s apart. Consider admitting by export before the idle timeout applies, or a shorter idle for hosts no export admits.
-* **UDP source spoofing defeats owner addresses** (SM_NOTIFY, UNLOCK after TEST, quotas): inherent to AUTH_SYS over UDP; accept as a limit, noted beside [AGENTS.md](AGENTS.md)'s lock-owner line.
 
 ## To do
 
