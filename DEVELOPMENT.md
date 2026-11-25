@@ -22,6 +22,10 @@ Each covers only what changed since the commit it last looked at.
 | Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [libnfsd's guide](src/libnfsd/README.md), and this file against current behavior and [AGENTS.md](AGENTS.md) | Never | |
 | Interoperability | Connectathon (`cthon04`) and lock recovery (server restart, client crash) from current macOS, Linux, and Windows clients, per [Test tiers](#test-tiers) | Never | |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
+| Crash consistency | Kill the daemon at many points (mid-batch, mid-migration, during restart notices); check the database, the NSM state number, stored paths, and lock recovery afterward | Never | |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | Never | |
+| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
+| libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | Never | |
 
 ## Layout
 
