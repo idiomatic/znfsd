@@ -99,7 +99,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 ### High
 
-* **Acting as a caller keeps root's other capabilities (Linux):** `setfsuid` drops only file-system capabilities ([sys.zig:462](src/libnfsd/sys.zig:462)); `CAP_SYS_RESOURCE` lets `nobody` write past quotas and root's reserved blocks (14 MB where `nobody` stops at 5.6). Clear the thread's effective capabilities while acting.
 * **Header-only records starve every client:** a host outside every export opens ~128 connections, each announcing a 1 MiB fragment and sending nothing more; each reserves ~2 MiB of the 256 MiB pool at once ([server.zig:353](src/libnfsd/server.zig:353)) and holds it until the 6-minute idle timeout; 1024 silent connections take the connection cap the same way. Reserve as bytes arrive, give partial records a short deadline, and cap connections and bytes per address (per /64).
 * **SM_NOTIFY from a shared address drops every lock held from it:** the notice's name is ignored ([nsm.zig:210](src/libnfsd/nsm.zig:210)), so one client behind a NAT, rebooting or lying, frees its neighbors' locks while they think they hold them; FREE_ALL likewise for a guessed name. Release only the names the notice gives, unless the address has one.
 

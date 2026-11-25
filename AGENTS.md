@@ -52,6 +52,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts and grant only lock reclaims during a ~90 s grace period
 * `mount del` and `lock del`: also drop the host from the statd monitor list
 * File handles: ≤64 bytes: format version, export ID, filesystem ID (the device number), inode, and generation (0 when unreadable)
+* Acting as callers: as root, each NFS request's thread acts as its caller (after squash and maps); on Linux, with none of root's effective capabilities unless the caller is root, and the request fails if they can't be dropped
 * Paths from clients or handles: opened, stated, read as links, and queried for capacity through descriptors that follow no symbolic link in any component, so none reaches outside its export
 * Handle resolution: the stored last-known path if its device and inode match; else `NFS3ERR_STALE`; NFS renames update stored paths
 * Control: Unix socket at `--socket`, mode 0600; `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else; a peer has 5 s to send its request, and 5 s to take the reply

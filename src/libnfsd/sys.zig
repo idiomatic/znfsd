@@ -463,6 +463,9 @@ pub fn become(id: Identity) E {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         saveServerGroups();
+        // From another identity, regain the capabilities setgroups needs.
+        const re = raiseCapabilities();
+        if (re != .SUCCESS) return restoreLinux(re);
         const n = @min(id.gids.len, max_groups);
         const rc = linux.syscall2(.setgroups, n, @intFromPtr(id.gids.ptr));
         if (linux.errno(rc) != .SUCCESS) return restoreLinux(linux.errno(rc));
@@ -474,6 +477,13 @@ pub fn become(id: Identity) E {
         if (linux.syscall1(.setfsgid, id.gid) != id.gid) return restoreLinux(.PERM);
         _ = linux.syscall1(.setfsuid, id.uid);
         if (linux.syscall1(.setfsuid, id.uid) != id.uid) return restoreLinux(.PERM);
+        // setfsuid drops only the file-system capabilities; the rest (quota
+        // and reserved blocks, among others) go too, last, as setgroups
+        // needs CAP_SETGID. Acting as root keeps them, as root on the host.
+        if (id.uid != 0) {
+            const e = dropCapabilities();
+            if (e != .SUCCESS) return restoreLinux(e);
+        }
     } else if (builtin.os.tag.isDarwin()) {
         // From another identity, return to the process's first.
         if (acting != null) _ = pthread_setugid_np(kauth_none, kauth_none);
@@ -486,13 +496,58 @@ pub fn become(id: Identity) E {
 }
 
 /// Puts this thread's Linux identity back to the server's, returning `e`:
-/// its file-system IDs follow its effective ones again.
+/// its capabilities come back first, and its file-system IDs follow its
+/// effective ones again.
 fn restoreLinux(e: E) E {
     const linux = std.os.linux;
+    _ = raiseCapabilities();
     _ = linux.syscall1(.setfsuid, linux.geteuid());
     _ = linux.syscall1(.setfsgid, linux.getegid());
     _ = linux.syscall2(.setgroups, server_groups_len, @intFromPtr(&server_groups));
     return e;
+}
+
+/// Linux's capability sets, in version 3's two 32-bit words.
+const CapHeader = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
+const CapData = [2]extern struct { effective: u32, permitted: u32, inheritable: u32 };
+
+/// This thread's capabilities; pid 0 names the calling thread.
+fn capabilities(data: *CapData) E {
+    var header: CapHeader = .{};
+    return std.os.linux.errno(std.os.linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(data)));
+}
+
+fn setCapabilities(data: *const CapData) E {
+    var header: CapHeader = .{};
+    return std.os.linux.errno(std.os.linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(data)));
+}
+
+/// This thread's effective capabilities before `dropCapabilities`, until
+/// `raiseCapabilities` restores them.
+threadlocal var dropped_effective: ?[2]u32 = null;
+
+/// Clears this thread's effective capabilities, keeping them permitted.
+fn dropCapabilities() E {
+    var data: CapData = undefined;
+    const e = capabilities(&data);
+    if (e != .SUCCESS) return e;
+    const effective: [2]u32 = .{ data[0].effective, data[1].effective };
+    for (&data) |*d| d.effective = 0;
+    const se = setCapabilities(&data);
+    if (se == .SUCCESS) dropped_effective = effective;
+    return se;
+}
+
+/// Restores the effective capabilities `dropCapabilities` cleared, if any.
+fn raiseCapabilities() E {
+    const effective = dropped_effective orelse return .SUCCESS;
+    var data: CapData = undefined;
+    const e = capabilities(&data);
+    if (e != .SUCCESS) return e;
+    for (&data, effective) |*d, eff| d.effective = eff;
+    const se = setCapabilities(&data);
+    if (se == .SUCCESS) dropped_effective = null;
+    return se;
 }
 
 /// Returns this thread to the server's own identity.
@@ -854,6 +909,44 @@ test "reverting restores all the server's groups and its own IDs" {
     // An invalid ID changes nothing, reporting the current one.
     try testing.expectEqual(4243, linux.syscall1(.setfsgid, none));
     try testing.expectEqual(linux.geteuid(), linux.syscall1(.setfsuid, none));
+}
+
+/// This thread's effective capabilities, from `/proc`.
+fn effectiveCapabilities() !u64 {
+    const linux = std.os.linux;
+    const rc = linux.open("/proc/thread-self/status", .{}, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    const fd: Fd = @intCast(rc);
+    defer closeFd(fd);
+    var buf: [4096]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return error.Unexpected;
+    const key = "\nCapEff:\t";
+    const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
+    const start = i + key.len;
+    const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
+    return std.fmt.parseInt(u64, buf[start..end], 16);
+}
+
+test "acting as a caller drops root's capabilities, and reverting restores them" {
+    if (builtin.os.tag != .linux or !isRoot()) return error.SkipZigTest;
+    const server = try effectiveCapabilities();
+
+    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
+    try testing.expectEqual(0, try effectiveCapabilities());
+    // Another identity, then a pause, leave none, and need some to change.
+    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4243, .gid = 4243 }));
+    try testing.expectEqual(0, try effectiveCapabilities());
+    const paused = pause();
+    try testing.expectEqual(server, try effectiveCapabilities());
+    try @"resume"(paused);
+    try testing.expectEqual(0, try effectiveCapabilities());
+    // Acting as root keeps them, as root on the host.
+    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 0, .gid = 0 }));
+    try testing.expectEqual(server, try effectiveCapabilities());
+    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
+    revert();
+    try testing.expectEqual(server, try effectiveCapabilities());
 }
 
 test "a failed resume is an error" {
