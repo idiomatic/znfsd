@@ -79,10 +79,12 @@ pub fn main(init: std.process.Init) !void {
 | `binds` | | addresses to listen on; ports are ignored |
 | `ports` | nfs 2049, mount 20048, stat 32765, lock 32803 | per service |
 | `portmap` | `.auto` | `.auto`: register with a portmapper that answers, else start one when root, else fail with `error.NoPortmapper`; `.off`: neither |
+| `portmap_address` | `127.0.0.1:111` | where to look for an existing portmapper |
+| `portmap_port` | 111 | the port for a portmapper of its own |
 | `max_record` | 1 MiB + 4 KiB | largest TCP record |
 | `max_calls` | 16 | calls answered at once on one TCP connection |
 | `after_bind` | | runs once every port is bound and registered, before any request; return false (with `diag` set) to stop |
-| `observer` | | told of every call answered, for activity monitoring |
+| `observer` | | a `server.Observer`, told of every call answered (`server.Observed`: peer, protocol, program, version, procedure, outcome, result bytes, and time), for activity monitoring; it runs in the call's task, so keep it quick |
 
 Each `Registration` pairs a program with the service whose port it uses: `mount.program()` with `.mount`, `nfs.program()` with `.nfs`, `nlm.program()` with `.lock`, and `nsm.program()` with `.stat`. A taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; `diag` says which.
 
@@ -117,7 +119,7 @@ connections.concurrent(io, libnfsd.server.serveConnection, .{
 * **Caps:** adopted connections count in their pool's connection caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
 * **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Concurrency and identity](#concurrency-and-identity)).
 
-The test "a connection the embedder accepted carries MOUNT and NFS" in `server.zig` does this over a `socketpair`.
+The test "a connection the embedder accepted carries MOUNT and NFS" in [server.zig](server.zig) does this over a `socketpair`.
 
 ## Concurrency and identity
 
@@ -181,7 +183,31 @@ File handles are 36 bytes: format version, export ID (a hash of the export path)
 
 ## Other transports
 
-`server.dispatch(programs, ctx, message, out)` answers one RPC message, writing into `out` (at least `server.max_status_reply` bytes), or returns null when none is due; `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets.
+`server.dispatch(programs, ctx, message, out)` answers one RPC message, writing into `out`, or returns null when none is due; `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need; `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets. `server.serveUdp` and `server.serveTcp` serve one bound socket or listener, as `service.run` does for each, without a portmapper.
+
+A program of your own is a `server.Program`: its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`.
+
+## Modules
+
+| Module | Holds |
+| --- | --- |
+| `service` | `run`, `Config`, `Registration`, `Ports`, `Diagnostic`: listening, registering, serving |
+| `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, `Observer` |
+| `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Map`, `Ids`: the export table and its matching |
+| `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record`, `exportId` |
+| `nfs` | `Nfs` (NFS v3), `Creds`, `Status`, and protocol constants |
+| `files` | `Files`, the path cache, and its `Store`, `Key`, and `Entry` |
+| `fh` | `Handle`: encoding and decoding file handles |
+| `nlm` | `Nlm` (NLM v4), its grace period and limits |
+| `nsm` | `Nsm` (NSM v1), `Host`, `Store`, `Rebooted`, `notify`, `nextState` |
+| `locks` | `Locks`, the byte-range lock table: `File`, `Owner`, `Range`, `Lock` |
+| `quota` | `Limits`, and `peerOf`, how addresses count against them |
+| `callback` | `Caller`: calls to clients, through their portmappers |
+| `portmap` | a portmapper v2 server and client |
+| `rpc`, `xdr` | ONC RPC messages, AUTH_SYS, record marking, and XDR |
+| `sys` | the file-system calls, identity switching (`become`, `revert`, `pause`, `resume`), and `canonical` |
+
+Everything public is reachable, but the types and calls this guide names are the ones meant for embedders; the rest serve the protocols and tests, and may change.
 
 ## Limits
 
@@ -199,4 +225,4 @@ File handles are 36 bytes: format version, export ID (a hash of the export path)
 
 ## Testing
 
-`zig build test` runs libnfsd's unit and loopback tests; `src/libnfsd/fuzz.zig` fuzzes record marking, connections, and dispatch. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
+`zig build test` runs libnfsd's unit and loopback tests; [fuzz.zig](fuzz.zig) fuzzes record marking, connections, and dispatch. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
