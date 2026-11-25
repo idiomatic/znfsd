@@ -98,7 +98,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 ### Medium
 
-* **CREATE UNCHECKED truncates unwritable files when not root:** `truncateExisting` checks no permission ([nfs.zig:1103](src/libnfsd/nfs.zig:1103)), and unprivileged or `--run-as` libnfsd is the only gate. Require write permission or ownership, as WRITE does.
 * **Restart notices can outlast the grace period:** hosts are told one at a time, ~4 s each when silent, in name order ([daemon.zig:588](src/znfsd/daemon.zig:588)), so a few silent addresses with early names delay real clients past 90 s. Notify concurrently; start the grace period after the first round.
 * **Eight addresses fill the lock table:** 4096 per address of 32768 in all ([locks.zig:182](src/libnfsd/locks.zig:182)); waiters and monitored names likewise, and IPv6 gives unlimited addresses. Count IPv6 per /64; keep room for addresses holding nothing.
 * **Activity tables grow without bound:** every call, admitted or not, adds a permanent entry per procedure number and source address ([activity.zig:74](src/znfsd/activity.zig:74); read), and snapshots sort them under the lock every call takes. Fold unknown procedures into one row; bound clients.

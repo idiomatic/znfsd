@@ -1096,7 +1096,7 @@ const Request = struct {
             .unchecked => |*s| {
                 r.inward(s);
                 const e = r.createNew(&w, s.*);
-                return r.made(&w, if (e == .EXIST) truncateExisting(&w, s.size) else e);
+                return r.made(&w, if (e == .EXIST) r.truncateExisting(&w, s.size) else e);
             },
             .guarded => |*s| {
                 r.inward(s);
@@ -1109,7 +1109,9 @@ const Request = struct {
     /// Truncates the existing regular file UNCHECKED names to `size`, if
     /// given; the rest of its attributes stay, as with Linux's server, so
     /// a non-owner's CREATE isn't refused for want of changing them.
-    fn truncateExisting(w: *const Where, size: ?u64) sys.E {
+    /// Truncating needs write permission or ownership, as WRITE does;
+    /// unprivileged, nothing else checks it.
+    fn truncateExisting(r: *Request, w: *const Where, size: ?u64) sys.E {
         var existing: sys.Attr = undefined;
         var e = sys.statAt(w.fd, w.name, &existing);
         if (e != .SUCCESS) return e;
@@ -1120,6 +1122,8 @@ const Request = struct {
             else => return .INVAL,
         }
         const to = size orelse return .SUCCESS;
+        const c = r.creds(w.dir.match.rule);
+        if (!c.allows(existing, 2) and c.uid != existing.uid) return .ACCES;
         var buf: [sys.max_path + 1]u8 = undefined;
         const path = w.path(&buf) orelse return .NAMETOOLONG;
         var fd: sys.Fd = undefined;
@@ -2066,6 +2070,51 @@ test "CREATE UNCHECKED over an existing file applies only the size" {
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &attr));
     try testing.expectEqual(0o640, attr.mode & 0o7777);
     try testing.expectEqual(3, attr.size);
+}
+
+test "CREATE UNCHECKED truncates only what the caller may write" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    // A file only its owner may change, in a directory anyone may change.
+    const root_path = try testing.allocator.dupeSentinel(u8, f.root, 0);
+    defer testing.allocator.free(root_path);
+    const hal_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{f.root}, 0);
+    defer testing.allocator.free(hal_path);
+    for ([_]struct { [:0]const u8, u32 }{ .{ root_path, 0o777 }, .{ hal_path, 0o444 } }) |p| {
+        var fd: sys.Fd = undefined;
+        try testing.expectEqual(sys.E.SUCCESS, sys.openSafe(p[0], .{}, 0, &fd));
+        try testing.expectEqual(sys.E.SUCCESS, sys.chmodFd(fd, p[1]));
+        sys.closeFd(fd);
+    }
+    const hal = (try f.lookup(root, "hal")).ok;
+    // Another user; unprivileged, the server is the owner, so only
+    // libnfsd's own checks stand in the way.
+    f.uid = 4242;
+    f.gid = 4242;
+
+    var e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(1);
+    try e.u32_(2); // FILE_SYNC
+    try e.opaque_("x");
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+
+    e = a.start(root);
+    try e.string("hal");
+    try e.u32_(0); // UNCHECKED
+    for (0..3) |_| try e.boolean(false); // mode, uid, gid
+    try e.boolean(true);
+    try e.u64_(0);
+    try e.u32_(0); // atime: don't change
+    try e.u32_(0); // mtime: don't change
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
+
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &attr));
+    try testing.expectEqual(16, attr.size);
 }
 
 test "link targets as long as the host allows, and no longer" {
