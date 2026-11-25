@@ -18,7 +18,7 @@ Each covers only what changed since the commit it last looked at.
 | Task | Scope | Last done | Commit |
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
-| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, the control socket, and the web monitor | Never | |
+| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, NLM and NSM, resource limits, the control socket, and the web monitor | 2026-11-24 | `10ea5df` |
 
 ## Layout
 
@@ -92,6 +92,45 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 * **`control.listen`** checks the file type, then unlinks, so the file can be swapped between.
 * **Anti-patterns:** nullable-means-all in [db.zig](src/znfsd/db.zig)'s `mounts(?path)` and `deleteMapEntries(?remote)`.
 * **Tests:** nothing covers a failed `resume` through `Files` and a request (needs fault injection); the control socket's silent-peer test adds 5 s to `zig build test`.
+
+## Security findings
+
+From the security review of `10ea5df`, each shown by an attack (a scratch test unless marked read); each leaves this list when fixed or accepted as a limit.
+
+### High
+
+* **Renaming a nested export's root moves it under the parent's rule:** RENAME checks only that both directories share an export ([nfs.zig:1303](src/libnfsd/nfs.zig:1303)), and rules follow the current path, so a client renames `/srv/secret` and reaches it through `/srv`'s rule. Refuse RENAME and RMDIR of a path that is or holds an export root.
+* **Case-variant names get around nested exports:** on case-insensitive file systems, LOOKUP `SECRET` reaches `/srv/secret` under `/srv`'s rule ([nfs.zig:441](src/libnfsd/nfs.zig:441), [exports.zig:310](src/libnfsd/exports.zig:310)), and RENAME's and LINK's same-export checks and NLM's `locate` compare the same strings. Identify export roots by device and inode, or match on the name on disk.
+* **Acting as a caller keeps root's other capabilities (Linux):** `setfsuid` drops only file-system capabilities ([sys.zig:462](src/libnfsd/sys.zig:462)); `CAP_SYS_RESOURCE` lets `nobody` write past quotas and root's reserved blocks (14 MB where `nobody` stops at 5.6). Clear the thread's effective capabilities while acting.
+* **Header-only records starve every client:** a host outside every export opens ~128 connections, each announcing a 1 MiB fragment and sending nothing more; each reserves ~2 MiB of the 256 MiB pool at once ([server.zig:353](src/libnfsd/server.zig:353)) and holds it until the 6-minute idle timeout; 1024 silent connections take the connection cap the same way. Reserve as bytes arrive, give partial records a short deadline, and cap connections and bytes per address (per /64).
+* **SM_NOTIFY from a shared address drops every lock held from it:** the notice's name is ignored ([nsm.zig:210](src/libnfsd/nsm.zig:210)), so one client behind a NAT, rebooting or lying, frees its neighbors' locks while they think they hold them; FREE_ALL likewise for a guessed name. Release only the names the notice gives, unless the address has one.
+
+### Medium
+
+* **CREATE UNCHECKED truncates unwritable files when not root:** `truncateExisting` checks no permission ([nfs.zig:1103](src/libnfsd/nfs.zig:1103)), and unprivileged or `--run-as` libnfsd is the only gate. Require write permission or ownership, as WRITE does.
+* **Squatting a name keeps a host from being monitored:** monitors are keyed by name, and a held name doesn't move ([nlm.zig:306](src/libnfsd/nlm.zig:306), [nsm.zig:93](src/libnfsd/nsm.zig:93)), so locking first as `art` sends art's restart notices to the squatter, and art's own SM_NOTIFY frees nothing. Key monitors by name and address.
+* **Restart notices can outlast the grace period:** hosts are told one at a time, ~4 s each when silent, in name order ([daemon.zig:588](src/znfsd/daemon.zig:588)), so a few silent addresses with early names delay real clients past 90 s. Notify concurrently; start the grace period after the first round.
+* **Eight addresses fill the lock table:** 4096 per address of 32768 in all ([locks.zig:182](src/libnfsd/locks.zig:182)); waiters and monitored names likewise, and IPv6 gives unlimited addresses. Count IPv6 per /64; keep room for addresses holding nothing.
+* **GRANTED_RES matches by cookie and address only** ([nlm.zig:552](src/libnfsd/nlm.zig:552); read): a client sharing the address guesses the cookie and releases another's grant. Send each grant a random cookie of the server's own.
+* **Activity tables grow without bound:** every call, admitted or not, adds a permanent entry per procedure number and source address ([activity.zig:74](src/znfsd/activity.zig:74); read), and snapshots sort them under the lock every call takes. Fold unknown procedures into one row; bound clients.
+* **Identity belongs to the OS thread** (latent; read): an embedder's `Io` that moves tasks between threads could run part of a request as root or as another caller ([sys.zig:434](src/libnfsd/sys.zig:434), waits at [files.zig:58](src/libnfsd/files.zig:58)). Document that `Nfs` needs one thread per task, or hold no `Io` wait while acting.
+
+### Low
+
+* **MNT tells whether a server path exists:** through a symbolic link in a writable export, ACCES means it exists and IO means it doesn't ([mount.zig:218](src/libnfsd/mount.zig:218)). Answer ACCES both ways.
+* **Strangers' MNT and handles cost work before refusal:** `realpath` runs as root on any path, possibly blocking on a dead network mount and stalling MOUNT over UDP ([mount.zig:218](src/libnfsd/mount.zig:218)); `find` resolves handles, telling STALE from ACCES, before matching ([nfs.zig:385](src/libnfsd/nfs.zig:385)). Check `admits` first.
+* **MOUNT EXPORT and DUMP answer any host** ([mount.zig:164](src/libnfsd/mount.zig:164), [mount.zig:186](src/libnfsd/mount.zig:186)): every export, rule, and mounted client. Answer only admitted hosts.
+* **Mount records grow without bound:** one host MNTs every subdirectory; past the reply buffer, DUMP fails for everyone ([mount.zig:249](src/libnfsd/mount.zig:249); read). Cap per address and in all.
+* **One client changes the rule another's handle gets:** the path cache keeps one path per inode ([files.zig:34](src/libnfsd/files.zig:34)), so a file reached by two paths takes the last one's rule. Key paths by export too.
+* **NLM locks ignore ro exports and permissions** ([nlm.zig:392](src/libnfsd/nlm.zig:392); read): a squashed or ro client takes exclusive locks on anything. Require write access for exclusive locks, read for shared.
+* **ro exports get modes changed briefly:** READ's owner override and COMMIT (no `read_only` check) chmod caller-owned files ([nfs.zig:537](src/libnfsd/nfs.zig:537), [nfs.zig:965](src/libnfsd/nfs.zig:965); read). Skip both on ro rules.
+* **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
+* **`notifyRestart` deletes monitors by name** after telling them ([daemon.zig:600](src/znfsd/daemon.zig:600)), removing one a host just re-created. Delete the exact row.
+* **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
+* **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
+* **Threads started while acting inherit the caller's credentials** (latent): none is started today. Assert `acting == null` around spawns.
+* **Fuzzing skips the connection code:** nothing exercises `readRecord`, slots, or the pool. Fuzz `serveConnection` with random fragments, asserting the pool empties.
+* **UDP source spoofing defeats owner addresses** (SM_NOTIFY, UNLOCK after TEST, quotas): inherent to AUTH_SYS over UDP; accept as a limit, noted beside [AGENTS.md](AGENTS.md)'s lock-owner line.
 
 ## To do
 
