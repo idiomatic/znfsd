@@ -18,9 +18,14 @@ pub const vers: u32 = 3;
 
 /// Largest READ or WRITE, and the preferred size.
 pub const max_transfer: u32 = 1024 * 1024;
+/// The longest name a component may have: `NAME_MAX` on Linux and macOS.
+/// Names (filename3) decode at any length the record holds, so a longer
+/// one is NAMETOOLONG, not garbage.
 pub const max_name = 255;
-pub const max_path = 1024;
 pub const max_handle = 64;
+
+/// Strings bounded only by the record holding them.
+const any_length = std.math.maxInt(u32);
 
 pub const Proc = enum(u32) {
     null = 0,
@@ -450,12 +455,12 @@ const Request = struct {
         const dir = switch (try r.find(&r.path_buf)) {
             .found => |f| f,
             .failed => |s| {
-                _ = try r.d.string(max_path);
+                _ = try r.d.string(any_length);
                 try r.status(s);
                 return r.postOp(null);
             },
         };
-        const name = try r.d.string(max_path);
+        const name = try r.d.string(any_length);
         const fail = struct {
             fn f(req: *Request, s: Status, attr: sys.Attr) Error!void {
                 try req.status(s);
@@ -1062,7 +1067,7 @@ const Request = struct {
     /// Decodes diropargs3 and opens its directory for changing an entry.
     fn where(r: *Request, w: *Where) Error!WhereResult {
         const found = try r.find(&w.path_buf);
-        const name = try r.d.string(max_path);
+        const name = try r.d.string(any_length);
         const dir = switch (found) {
             .found => |f| f,
             .failed => |st| return .{ .failed = .{ .status = st, .attr = null } },
@@ -1243,7 +1248,7 @@ const Request = struct {
         var s = try decodeSattr(&r.d);
         // Any length decodes, so a target too long for the host is
         // NAMETOOLONG, not garbage.
-        const t = try r.d.string(std.math.maxInt(u32));
+        const t = try r.d.string(any_length);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
@@ -1752,7 +1757,7 @@ test "look up, get attributes, read, and read links" {
     d = .init(try f.call(f.nfs.program(), @backingInt(Proc.readlink), handleArgs(&args, link, "")));
     try testing.expectEqual(Status.ok, try d.enumeration(Status));
     _ = try d.fixedOpaque(4 + 84);
-    try testing.expectEqualStrings("hal", try d.string(max_path));
+    try testing.expectEqualStrings("hal", try d.string(any_length));
 
     // Garbage handles are bad; well-formed ones nobody handed out are stale.
     var bogus = hal;
@@ -2022,6 +2027,58 @@ fn createdHandle(results: []const u8) ![fh.size]u8 {
     var d = try expectStatus(.ok, results);
     try testing.expect(try d.boolean());
     return (try d.opaque_(64))[0..fh.size].*;
+}
+
+test "names too long for the host are NAMETOOLONG, whatever their length" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    const root = try f.rootHandle();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "share/hal", .data = "" });
+    const hal = (try f.lookup(root, "hal")).ok;
+    var a: Args = .{};
+    for ([_]usize{ max_name + 1, 2000 }) |len| {
+        const long: []const u8 = &@as([2000]u8, @splat('a'));
+        const name = long[0..len];
+
+        var e = a.start(root);
+        try e.string(name);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.lookup), a.bytes()));
+        for ([_]Proc{ .remove, .rmdir }) |proc| {
+            e = a.start(root);
+            try e.string(name);
+            _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(proc), a.bytes()));
+        }
+        e = a.start(root);
+        try e.string(name);
+        try e.u32_(0);
+        try sattrMode(e, 0o640);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+        e = a.start(root);
+        try e.string(name);
+        try sattrMode(e, 0o750);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+        e = a.start(root);
+        try e.string(name);
+        try sattrMode(e, null);
+        try e.string("hal");
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.symlink), a.bytes()));
+        e = a.start(root);
+        try e.string(name);
+        try e.u32_(@backingInt(Ftype.fifo));
+        try sattrMode(e, 0o640);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.mknod), a.bytes()));
+        e = a.start(root);
+        try e.string("hal");
+        try e.opaque_(&root);
+        try e.string(name);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
+        e = a.start(hal);
+        try e.opaque_(&root);
+        try e.string(name);
+        _ = try expectStatus(.nametoolong, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+    }
 }
 
 test "create, write, set attributes, rename, link, and remove" {

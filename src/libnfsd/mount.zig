@@ -16,6 +16,8 @@ const sys = @import("sys.zig");
 const quota = @import("quota.zig");
 
 pub const prog: u32 = 100005;
+/// MNTPATHLEN: the protocol's own bound on dirpath, so a longer one is
+/// garbage, unlike NFS names, which are unbounded.
 pub const max_path = 1024;
 pub const max_name = 255;
 

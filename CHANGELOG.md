@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Names past 1024 bytes in LOOKUP, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK answer NAMETOOLONG, as shorter ones past 255 bytes do, rather than GARBAGE_ARGS; libnfsd's `nfs.max_path` is gone
 * `mount del HOST PATH` forgets the host's statd monitor only once it has no mount records left and holds no locks, so a host still using other mounts or locks still hears of a restart
 * At exit, the daemon removes its control socket through the directory it was bound in, and only if it's still the file bound, by device and inode, so a file swapped in at the path meanwhile is left alone
 * `serve` binds its control socket first, and only if the path is taken checks and removes a stale socket there through its directory, opened once, so swapping the path's directories between the check and the removal can no longer make it remove another file

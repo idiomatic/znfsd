@@ -27,6 +27,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Owner override (opening an owner's file whatever its mode, by briefly granting the owner read and write): read-write exports only, so nothing changes a read-only export's modes
 * CREATE UNCHECKED of an existing file: applies only the size, as Linux does, if the caller may write the file or owns it, as for WRITE; else ACCES
 * Link targets: up to the host's `PATH_MAX`; READLINK and SYMLINK answer NAMETOOLONG past it
+* Names (filename3): decoded at any length; past `NAME_MAX` (255), NAMETOOLONG; MOUNT's dirpaths past MNTPATHLEN (1024), GARBAGE_ARGS, as its protocol bounds them
 * fileid: the inode on the export root's file system; elsewhere, the inode with the filesystem ID folded in
 * Commands: `add` is idempotent and merges options into an existing rule, `set` replaces a rule's options, and changes apply immediately; they go through the control socket when the daemon runs, else operate on the database directly
 * Database: WAL mode with a busy timeout
