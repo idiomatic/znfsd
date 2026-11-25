@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Restart notices go to up to 64 hosts at once, rather than one at a time, and the grace period lasts until 90 seconds after their first round ends (150 seconds at most), so a few silent hosts can no longer hold up real clients' notices past its end; libnfsd's `nsm.notify` takes a `callback.Caller` and marks which hosts answered, and `Nlm.noticesSent` starts the last 90 seconds
 * CREATE UNCHECKED of an existing file truncates it only if the caller may write it or owns it, as WRITE requires, and answers ACCES otherwise, so when znfsd runs unprivileged or with `--run-as`, a client can no longer empty another user's read-only file in a shared directory
 * GRANTED_MSG carries a random cookie of the server's own, not the request's, and GRANTED_RES must return it, so another client sharing the address can't guess the cookie and confirm or refuse the grant
 * After telling a host of a restart, the daemon drops its stored monitor only if the host hasn't locked again meanwhile, rather than every monitor of its name, so a host that reclaims quickly is still told of the next restart

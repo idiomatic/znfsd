@@ -219,7 +219,7 @@ pub fn serve(
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
     var controller = try io.concurrent(control.serve, .{ io, gpa, &socket, d.handler() });
-    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, if (locking) previous else &.{}, state, &started.registered });
+    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, started.recovering, if (locking) previous else &.{}, state, &started.registered });
     var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
     else
@@ -582,27 +582,30 @@ fn fileOf(path: []const u8) ?libnfsd.locks.File {
 }
 
 /// After a restart, tells the hosts that held locks, once our services are
-/// `registered`, retrying those that don't answer.
+/// `registered`, retrying those that don't answer; the grace period runs
+/// on from the end of the first round.
 /// A host stays in the database until told, or until retries run out, so
 /// a crash meanwhile doesn't lose it; one that locked again meanwhile stays.
-fn notifyRestart(io: Io, gpa: std.mem.Allocator, status: *libnfsd.nsm.Nsm, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
-    const pending = gpa.alloc(bool, hosts.len) catch return;
-    defer gpa.free(pending);
-    @memset(pending, true);
+fn notifyRestart(io: Io, gpa: std.mem.Allocator, status: *libnfsd.nsm.Nsm, recovering: ?*libnfsd.nlm.Nlm, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
+    const told = gpa.alloc(bool, hosts.len * 2) catch return;
+    defer gpa.free(told);
+    @memset(told, false);
+    // Whether each host is dropped from the database yet.
+    const dropped = told[hosts.len..];
+    var caller: libnfsd.callback.Caller = .{};
     registered.wait(io) catch return;
+    var answered: usize = 0;
     for (0..5) |attempt| {
         if (attempt > 0) io.sleep(.fromSeconds(2), .awake) catch return;
-        var left: usize = 0;
-        for (hosts, pending) |h, *p| {
-            if (!p.*) continue;
-            if (libnfsd.nsm.notify(io, &.{h}, state) == 1) {
-                p.* = false;
-                status.dropRecorded(io, h) catch {};
-            } else left += 1;
-        }
-        if (left == 0) return;
+        answered += libnfsd.nsm.notify(io, &caller, hosts, state, told[0..hosts.len]);
+        if (attempt == 0) if (recovering) |n| n.noticesSent(io);
+        for (hosts, told[0..hosts.len], dropped) |h, t, *d| if (t and !d.*) {
+            status.dropRecorded(io, h) catch {};
+            d.* = true;
+        };
+        if (answered == hosts.len) return;
     }
-    for (hosts, pending) |h, p| if (p) status.dropRecorded(io, h) catch {};
+    for (hosts, dropped) |h, d| if (!d) status.dropRecorded(io, h) catch {};
 }
 
 fn sameClient(a: exports.Client, b: exports.Client) bool {

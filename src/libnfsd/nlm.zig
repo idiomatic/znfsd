@@ -26,8 +26,13 @@ pub const vers: u32 = 4;
 pub const max_string = 1024;
 pub const max_netobj = 1024;
 
-/// How long after a restart only reclaims are granted.
+/// How long after a restart's first round of notices only reclaims are
+/// granted.
 pub const grace_seconds = 90;
+
+/// The longest the first round of restart notices holds the grace period
+/// open before its `grace_seconds` begin.
+pub const notice_seconds = 60;
 
 /// Callbacks sent at once; more are dropped, as lost datagrams would be.
 pub const max_callbacks = 64;
@@ -156,8 +161,9 @@ pub const Nlm = struct {
     locks: *Locks,
     nsm: *nsm_.Nsm,
     limits: Limits = .{},
-    /// While set and not yet reached, only reclaims are granted.
-    grace_end: ?Io.Clock.Timestamp = null,
+    /// Until this time on the awake clock, in nanoseconds, only reclaims
+    /// are granted; 0 before any restart.
+    grace_end: std.atomic.Value(i64) = .init(0),
     /// Held while taking locks and monitoring their hosts, and while
     /// unmonitoring hosts that hold none, so no host holding a lock goes
     /// unmonitored. Taken before `mutex`.
@@ -193,14 +199,26 @@ pub const Nlm = struct {
         return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle };
     }
 
-    /// Starts the grace period after a restart, for clients to reclaim.
+    /// Starts the grace period after a restart, for clients to reclaim. It
+    /// stays open while the first round of restart notices goes out, at
+    /// most `notice_seconds`, then lasts `grace_seconds` (see `noticesSent`).
     pub fn startGrace(n: *Nlm, io: Io) void {
-        n.grace_end = .fromNow(io, .{ .raw = .fromSeconds(grace_seconds), .clock = .awake });
+        n.grace_end.store(awakeIn(io, notice_seconds + grace_seconds), .monotonic);
+    }
+
+    /// Ends the grace period `grace_seconds` from now, once the first round
+    /// of restart notices has finished, unless it ends sooner.
+    pub fn noticesSent(n: *Nlm, io: Io) void {
+        _ = n.grace_end.fetchMin(awakeIn(io, grace_seconds), .monotonic);
+    }
+
+    fn awakeIn(io: Io, seconds: i64) i64 {
+        const now = Io.Clock.awake.now(io).nanoseconds;
+        return @intCast(now + seconds * std.time.ns_per_s);
     }
 
     fn inGrace(n: *Nlm, io: Io) bool {
-        const end = n.grace_end orelse return false;
-        return end.durationFromNow(io).raw.nanoseconds > 0;
+        return n.grace_end.load(.monotonic) > Io.Clock.awake.now(io).nanoseconds;
     }
 
     /// For NSM: a client host restarted, so its locks and waits go.
@@ -908,6 +926,24 @@ test "lock, test, block, unlock, and grace" {
     f.nlm.startGrace(io);
     try testing.expectEqual(Stat.denied_grace_period, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, h)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .reclaim = true }).lockArgs(&a, h)));
+}
+
+test "the grace period lasts past the first round of notices, but only so long" {
+    const io = testing.io;
+    var n: Nlm = .init(testing.allocator, undefined, undefined, undefined);
+    // Notices sent before any restart start nothing.
+    n.noticesSent(io);
+    try testing.expect(!n.inGrace(io));
+    n.startGrace(io);
+    const most = n.grace_end.load(.monotonic);
+    try testing.expect(most - Nlm.awakeIn(io, grace_seconds) > (notice_seconds - 1) * std.time.ns_per_s);
+    n.noticesSent(io);
+    try testing.expect(n.inGrace(io));
+    const end = n.grace_end.load(.monotonic);
+    try testing.expect(end < most);
+    // Later rounds don't extend it.
+    n.noticesSent(io);
+    try testing.expectEqual(end, n.grace_end.load(.monotonic));
 }
 
 /// A client's lock manager on loopback, whose port NLM remembers.

@@ -281,9 +281,16 @@ fn isAddress(name: []const u8) bool {
     return true;
 }
 
-/// Tells each host this server restarted, with SM_NOTIFY to its statd, so
-/// it reclaims its locks. Returns how many were told.
-pub fn notify(io: Io, hosts: []const Host, state: u32) usize {
+/// Restart notices sent at once, so silent hosts delay the rest by about
+/// one call's timeout per `max_notices` of them, not each.
+pub const max_notices = 64;
+
+/// Tells each host not yet `told` that this server restarted, with
+/// SM_NOTIFY to its statd, so it reclaims its locks; up to `max_notices`
+/// at once. Marks in `told`, which parallels `hosts`, each that answered,
+/// and returns how many did.
+pub fn notify(io: Io, caller: *callback.Caller, hosts: []const Host, state: u32, told: []bool) usize {
+    std.debug.assert(told.len == hosts.len);
     var name_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const me = std.posix.gethostname(&name_buf) catch "znfsd";
     var args_buf: [max_name + 16]u8 = undefined;
@@ -291,16 +298,45 @@ pub fn notify(io: Io, hosts: []const Host, state: u32) usize {
     const e: xdr.Encoder = .init(&w);
     e.string(me) catch return 0;
     e.u32_(state) catch return 0;
-    var caller: callback.Caller = .{};
-    var told: usize = 0;
-    for (hosts) |h| {
-        const address = net.IpAddress.parse(h.address, 0) catch continue;
-        var reply: [64]u8 = undefined;
-        _ = caller.call(io, address, prog, vers, @backingInt(Proc.notify), w.buffered(), &reply) catch continue;
-        told += 1;
+    var round: Round = .{ .caller = caller, .hosts = hosts, .told = told, .args = w.buffered() };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    // This task is one of the senders; without concurrency to spare, it
+    // tells the hosts left.
+    for (0..@min(hosts.len, max_notices) -| 1) |_| {
+        group.concurrent(io, Round.work, .{ &round, io }) catch break;
     }
-    return told;
+    round.work(io);
+    group.await(io) catch {};
+    return round.answered.load(.monotonic);
 }
+
+/// One round of restart notices, shared by the tasks sending them.
+const Round = struct {
+    caller: *callback.Caller,
+    hosts: []const Host,
+    told: []bool,
+    args: []const u8,
+    /// The next host to tell.
+    next: std.atomic.Value(usize) = .init(0),
+    answered: std.atomic.Value(usize) = .init(0),
+
+    fn work(r: *Round, io: Io) void {
+        while (true) {
+            const i = r.next.fetchAdd(1, .monotonic);
+            if (i >= r.hosts.len) return;
+            if (r.told[i]) continue;
+            const address = net.IpAddress.parse(r.hosts[i].address, 0) catch continue;
+            var reply: [64]u8 = undefined;
+            _ = r.caller.call(io, address, prog, vers, @backingInt(Proc.notify), r.args, &reply) catch |err| switch (err) {
+                error.Canceled => return,
+                else => continue,
+            };
+            r.told[i] = true;
+            _ = r.answered.fetchAdd(1, .monotonic);
+        }
+    }
+};
 
 /// The next state number after `previous`: odd, as statd's are while up.
 pub fn nextState(previous: u32) u32 {
@@ -460,6 +496,27 @@ test "monitor only so many hosts" {
     try testing.expectError(error.TooManyHosts, n.monitor(io, "art", try .parse("192.168.213.11", 0)));
     try n.unmonitor(io, .{ .name = "skynet1", .address = "192.168.213.66" });
     try n.monitor(io, "art", try .parse("192.168.213.11", 0));
+}
+
+test "silent hosts are told of a restart at once, not one after another" {
+    const io = testing.io;
+    // Every host's statd at one silent socket, whose port is remembered.
+    const silent = try net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent.close(io);
+    var caller: callback.Caller = .{};
+    caller.remember(io, .{ .ip4 = .loopback(0) }, prog, vers, silent.address.getPort());
+    var hosts: [16]Host = undefined;
+    var names: [16][8]u8 = undefined;
+    for (&hosts, &names, 0..) |*h, *name, i| {
+        h.* = .{ .name = try std.fmt.bufPrint(name, "skynet{d}", .{i}), .address = "127.0.0.1" };
+    }
+    var told: [16]bool = @splat(false);
+    const start = Io.Clock.awake.now(io);
+    try testing.expectEqual(0, notify(io, &caller, &hosts, 3, &told));
+    // One call's timeout (3 s) for all, not one for each.
+    const took = start.durationTo(Io.Clock.awake.now(io));
+    try testing.expect(took.nanoseconds < 10 * std.time.ns_per_s);
+    for (told) |t| try testing.expect(!t);
 }
 
 test "forget hosts by name or by address" {
