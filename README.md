@@ -34,7 +34,7 @@ sudo znfsd export add /srv/projects hal.example.com rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, they edit the database directly.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, they edit the database directly. Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
 
 ## Mounting
 

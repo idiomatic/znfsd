@@ -65,7 +65,18 @@ fn run(
     }
 
     // Other commands go to a running daemon, so changes apply at once.
-    if (try control.send(io, arena, socket, invocation.words)) |reply| {
+    const sent = control.send(io, arena, socket, invocation.words) catch |err| switch (err) {
+        error.UntrustedSocket => {
+            try stderr.print("znfsd: control socket {s} belongs to neither you nor root, and others could have put it there; refusing to use it\n", .{socket});
+            return 1;
+        },
+        error.UntrustedPeer => {
+            try stderr.print("znfsd: control socket {s} is served by neither you, root, nor its owner; refusing to use it\n", .{socket});
+            return 1;
+        },
+        else => return err,
+    };
+    if (sent) |reply| {
         try stdout.writeAll(reply.out);
         try stderr.writeAll(reply.err);
         return reply.status;

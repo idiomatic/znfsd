@@ -91,14 +91,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 * **Anti-patterns:** nullable-means-all in [db.zig](src/znfsd/db.zig)'s `mounts(?path)` and `deleteMapEntries(?remote)`.
 * **Tests:** nothing covers a failed `resume` through `Files` and a request (needs fault injection); the control socket's silent-peer test adds 5 s to `zig build test`.
 
-## Security findings
-
-From the security review of `10ea5df`, each shown by an attack (a scratch test unless marked read); each leaves this list when fixed or accepted as a limit.
-
-### Low
-
-* **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
-
 ## To do
 
 * Host-name matching: forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients

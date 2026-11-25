@@ -62,12 +62,18 @@ pub const Reply = struct {
 };
 
 /// Sends `words` to the daemon at `path`; null when no daemon answers.
-/// Refuses a path past `max_path` with `error.PathTooLong`.
+/// Refuses a path past `max_path` with `error.PathTooLong`, a socket
+/// someone else could have put there with `error.UntrustedSocket`, and a
+/// peer the socket doesn't vouch for with `error.UntrustedPeer`.
 pub fn send(io: Io, arena: std.mem.Allocator, path: []const u8, words: []const []const u8) !?Reply {
     const p: Path = try .init(path);
-    if (kindAt(p.z()) != .socket) return null;
+    var socket: sys.Attr = undefined;
+    if (sys.lstat(p.z(), &socket) != .SUCCESS or socket.mode & std.c.S.IFMT != std.c.S.IFSOCK) return null;
+    const trust: Trust = .of(std.c.geteuid(), socket, dirAttr(path));
+    if (!trust.admits(socket.uid)) return error.UntrustedSocket;
     const stream = p.address().connect(io) catch return null;
     defer stream.close(io);
+    if (!trust.admits(peerUid(stream) orelse return error.UntrustedPeer)) return error.UntrustedPeer;
 
     var write_buf: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
@@ -85,6 +91,61 @@ pub fn send(io: Io, arena: std.mem.Allocator, path: []const u8, words: []const [
     const status = try r.takeInt(u32, .big);
     return .{ .status = @intCast(@min(status, 255)), .out = try readPart(r, arena), .err = try readPart(r, arena) };
 }
+
+/// Whom a command trusts to be the daemon: itself, root, and the socket's
+/// owner if the socket's directory is its own or root's and others can't
+/// write it (its group trusted, as its owner chose), so only they could
+/// have put it there: a daemon run with --run-as hands the socket to its
+/// user. Anything else could be a socket planted to pass for the daemon.
+const Trust = struct {
+    self: u32,
+    owner: ?u32,
+
+    fn of(self: u32, socket: sys.Attr, dir: ?sys.Attr) Trust {
+        const d = dir orelse return .{ .self = self, .owner = null };
+        const safe = (d.uid == self or d.uid == 0) and d.mode & 0o002 == 0;
+        return .{ .self = self, .owner = if (safe) socket.uid else null };
+    }
+
+    fn admits(t: Trust, uid: u32) bool {
+        return uid == t.self or uid == 0 or uid == t.owner;
+    }
+};
+
+/// The attributes of the directory holding `path`, following links to it.
+fn dirAttr(path: []const u8) ?sys.Attr {
+    var buf: [max_path + 1]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return null;
+    const fd = std.c.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer sys.closeFd(fd);
+    var attr: sys.Attr = undefined;
+    return if (sys.fstat(fd, &attr) == .SUCCESS) attr else null;
+}
+
+/// The effective UID of the process at the other end of `stream`, as of
+/// its `connect` or `listen`: `getpeereid` on macOS, `SO_PEERCRED` on Linux.
+fn peerUid(stream: net.Stream) ?u32 {
+    const fd = stream.socket.handle;
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+            var cred: Ucred = undefined;
+            var len: std.c.socklen_t = @sizeOf(Ucred);
+            if (std.c.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, &cred, &len) != 0) return null;
+            return cred.uid;
+        },
+        else => {
+            var uid: std.c.uid_t = undefined;
+            var gid: std.c.gid_t = undefined;
+            if (getpeereid(fd, &uid, &gid) != 0) return null;
+            return uid;
+        },
+    }
+}
+
+extern "c" fn getpeereid(fd: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
 
 /// What is at a socket path. Connecting to anything but a socket is
 /// refused, and on macOS fails as a bug in `std.Io.Threaded`.
@@ -149,6 +210,13 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handl
             },
         };
         defer stream.close(io);
+        // Only the daemon's own user, or root, may command it, whatever
+        // the socket's mode has become.
+        const peer = peerUid(stream);
+        if (peer == null or (peer.? != 0 and peer.? != std.c.geteuid())) {
+            log.warn("control: refused a peer running as uid {?d}", .{peer});
+            continue;
+        }
         // A connection closed without a request is another daemon's
         // check for this one, not an error.
         answer(io, gpa, stream, handler) catch |err| if (err != error.EndOfStream) log.warn("control request: {t}", .{err});
@@ -252,6 +320,50 @@ test "paths too long for a socket address are refused" {
         try testing.expectError(error.PathTooLong, listen(io, buf[0..len]));
         try testing.expectError(error.PathTooLong, send(io, arena_state.allocator(), buf[0..len], &.{"stop"}));
     }
+}
+
+test "commands trust only themselves, root, and sockets only they could have put there" {
+    var socket = std.mem.zeroes(sys.Attr);
+    socket.uid = 666;
+    var dir = std.mem.zeroes(sys.Attr);
+    dir.uid = 0;
+    dir.mode = std.c.S.IFDIR | 0o775;
+    // A --run-as daemon's socket in /var/run.
+    const run_as: Trust = .of(0, socket, dir);
+    try testing.expect(run_as.admits(666));
+    try testing.expect(run_as.admits(0));
+    try testing.expect(!run_as.admits(667));
+    // A socket planted in /tmp, or in a directory others can write.
+    dir.mode = std.c.S.IFDIR | 0o1777;
+    const planted: Trust = .of(501, socket, dir);
+    try testing.expect(!planted.admits(666));
+    try testing.expect(planted.admits(501));
+    try testing.expect(planted.admits(0));
+    // In someone else's directory.
+    dir.uid = 666;
+    dir.mode = std.c.S.IFDIR | 0o755;
+    try testing.expect(!Trust.of(501, socket, dir).admits(666));
+    try testing.expect(!Trust.of(501, socket, null).admits(666));
+}
+
+test "each end of the control socket knows the other's user" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
+    var server = try listen(io, path);
+    defer server.deinit(io);
+    const p: Path = try .init(path);
+    const client = try p.address().connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+    try testing.expectEqual(std.c.geteuid(), peerUid(client));
+    try testing.expectEqual(std.c.geteuid(), peerUid(accepted));
+    try testing.expectEqual(std.c.geteuid(), dirAttr(path).?.uid);
 }
 
 test "listen replaces only a socket" {
