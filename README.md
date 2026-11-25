@@ -10,7 +10,7 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[AGENTS.md](AGENTS.md) is the authoritative specification; this page explains and illustrates it. The protocol specifications znfsd relies on are collected in [docs/specifications](docs/specifications/README.md). znfsd is under construction. So far, `serve` runs the portmapper logic, MOUNT, all of NFS v3, and locking (NLM and NSM, with restart recovery), with stored and ephemeral exports and groups; Linux 6.18 has mounted it read-write and locked, blocked, and reclaimed after a restart. Maps and `--run-as` work too. The `export`, `group`, `map`, `mount`, `lock`, and `stop` commands work, through the control socket when the daemon runs, so changes apply at once. Running as root, each request acts as its caller. macOS 27.2 and Windows 11 have mounted it too, read-write and locking. The activity monitor serves at `127.0.0.1:8049`.
+[AGENTS.md](AGENTS.md) is the authoritative specification; this page explains and illustrates it. The protocol specifications znfsd relies on are collected in [docs/specifications](docs/specifications/README.md). znfsd is under construction. Everything [AGENTS.md](AGENTS.md) specifies works, save two things planned in [DEVELOPMENT.md](DEVELOPMENT.md): matching clients by host name, and opening files by handle. Linux 6.18 has mounted it read-write and locked, blocked, and reclaimed after a restart; macOS 27.2 and Windows 11 have mounted it read-write and locked too.
 
 ## Why
 
@@ -30,11 +30,22 @@ Store exports so they persist, then serve them:
 
 ```sh
 sudo znfsd export add /srv/projects 10.0.0.0/8
-sudo znfsd export add /srv/projects hal.example.com rw squash=none
+sudo znfsd export add /srv/projects 10.0.0.9 rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, they edit the database directly. Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, they edit the database directly, except `lock del`, which needs the daemon (and `lock list` prints nothing, as no locks are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
+
+Where things live, unless `--db` and `--socket` say otherwise:
+
+| | Root | Others |
+| --- | --- | --- |
+| Database, Linux | `/var/lib/znfsd/znfsd.db` | `$XDG_STATE_HOME/znfsd/znfsd.db` (`~/.local/state` by default) |
+| Database, macOS | `/var/db/znfsd/znfsd.db` | `~/Library/Application Support/znfsd/znfsd.db` |
+| Socket, Linux | `/var/run/znfsd.sock` | `$XDG_RUNTIME_DIR/znfsd.sock` |
+| Socket, macOS | `/var/run/znfsd.sock` | `$TMPDIR/znfsd.sock` |
+
+A socket path must fit a Unix socket address (103 bytes on macOS, 107 on Linux). znfsd listens on every address (`0.0.0.0` and `::`) unless given `--bind`, which repeats.
 
 ## Mounting
 
@@ -69,7 +80,9 @@ An export rule pairs a path with a client and options:
 
 Every export is synchronous, crosses mount points, and skips subtree checking; clients authenticate with AUTH_SYS. These aren't options because the alternatives trade safety or correctness for little benefit.
 
-`export add` is idempotent and merges new options into an existing rule; `export set` replaces them.
+`export add` is idempotent and merges new options into an existing rule; `export set` replaces them. Clients are stored in one canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule, as do `10.0.0.1/8` and `10.0.0.0/8`.
+
+Clients learn nothing of what they can't mount. A host no rule covers gets ACCES from MOUNT and for any file handle, before znfsd looks anything up; MNT answers ACCES for any path that isn't inside an export admitting the caller, reached without symbolic links, so its errors can't reveal what exists elsewhere; and `showmount` shows a host only the exports it may mount (each with the client of the rule it gets) and its own mounts.
 
 Exports can nest: a file belongs to the deepest export holding it, so `/srv/home/art` can admit fewer clients than `/srv`. znfsd recognizes export roots by device and inode, not by spelling, so on a case-insensitive file system (macOS's default, or a Linux casefold directory) a client of `/srv` that asks for `HOME` still gets `/srv/home`'s rules. Clients of the outer export can't rename or remove an inner one's root, or a directory holding it, or put another file in its place; they get ACCES, as Linux's server answers for an export root that's a mount point.
 
@@ -78,7 +91,7 @@ Exports can nest: a file belongs to the deepest export holding it, so `/srv/home
 Groups name a set of clients for reuse across rules:
 
 ```sh
-znfsd group add lab 10.1.0.0/16 perihelion.example.com
+znfsd group add lab 10.1.0.0/16 fd00:1::/64
 znfsd export add /srv/scratch @lab
 ```
 
@@ -90,7 +103,7 @@ Maps translate client IDs to host IDs, which helps when the same person has diff
 znfsd map add art art 501 1000     # client UIDs 501 and 1000 act as host user art
 znfsd map add art :staff :20       # client GID 20 acts as host group staff
 znfsd map add art nobody           # anon: everything else acts as nobody
-znfsd export add /srv/home/art perihelion.example.com map=art
+znfsd export add /srv/home/art 10.1.2.3 map=art
 ```
 
 Replies translate back: files owned by `art` appear to the client as owned by UID 501, the first listed. Without an anon entry, unmapped IDs pass through unchanged, and squashed users become the host's `nobody`. Add a map before the rules that name it: `export add` refuses `map=` for a map that isn't stored (even one a running `serve --map` provides, which a later start might not, and then couldn't serve the rule), and `map del` refuses to delete a map, or its last entry, while rules name it.
@@ -111,7 +124,9 @@ An export argument is `PATH[:OPTIONS[:CLIENTS]]`. Clients come last so IPv6 addr
 
 ## Running unprivileged
 
-As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the database's files first, and its directory if that holds nothing else (the default does), so give `--db` a directory of its own. znfsd refuses database files that are symbolic or hard links, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its fixed ports (nfs 2049, mount 20048, stat 32765, lock 32803) are all unprivileged, which also keeps firewall rules stable.
+As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the database's files first, and its directory if that holds nothing else (the default does), so give `--db` a directory of its own. znfsd refuses database files that are symbolic or hard links, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
+
+As root, each request acts as its caller, after squashing and maps, so the OS checks access and new files belong to the caller; on Linux, a caller other than root gets none of root's capabilities, so squashed users can't write past quotas or into root's reserved blocks. Unprivileged (or with `--run-as`), files are reached as znfsd's own user, and clients can't set owners, so a root client's `cp -a` loses ownership. Either way, as Linux's server does, a file's owner may open it whatever its mode (a program keeps writing a file it made read-only), on read-write exports only, since this briefly changes the mode.
 
 On hosts with no portmapper at all, `--no-portmap` skips registration altogether. Clients must then name the ports, and file locking is off:
 
@@ -124,11 +139,30 @@ If the host's own NFS server or kernel lock manager already holds a port or RPC 
 
 ## State and recovery
 
-znfsd keeps exports, groups, maps, file handles, mount records, and statd's monitor list in SQLite. Locks live only in memory: after a restart, znfsd notifies its clients, which reclaim their locks during a grace period lasting about 90 seconds past the first round of notices. Locks coordinate NFS clients with each other; processes on the server itself don't see them.
+znfsd keeps exports, groups, maps, file handles, mount records, and statd's monitor list in SQLite. Locks live only in memory: after a restart, once every service is up, znfsd notifies its clients, 64 at once, retrying those that don't answer, and they reclaim their locks during a grace period lasting about 90 seconds past the first round of notices (150 seconds at most). Locks coordinate NFS clients with each other; processes on the server itself don't see them.
+
+A lock needs the access Linux's server opens the file with: an exclusive lock, write permission on a read-write export; a shared one, read permission; owners may lock their files whatever the mode. Clients are monitored by the name they give and the address they call from together, so when one restarts and says so, only its own locks go, not those of a neighbor behind the same NAT. `znfsd lock del HOST` releases a host's locks by hand, and `znfsd mount del HOST` forgets its mount records; each, given no path, also drops it from the monitor list, as does `mount del HOST PATH` once the host has no mounts or locks left.
 
 File handles identify a file by filesystem and inode rather than path, so they survive renames made through NFS. They find the file through its last-known path, so one renamed directly on the host goes stale until opening by handle, planned in [DEVELOPMENT.md](DEVELOPMENT.md), is built. Exports cross into file systems mounted inside them; since a client sees the whole mount as one device, files there get inode numbers with their file system's ID folded in, so tools that spot hard links by device and inode (`tar`, `rsync -H`, backups) don't mistake files in two file systems for one.
 
 Writes reach storage before the reply, except those a client sends as unstable, which reach it by the client's next COMMIT (on `fsync` or close), as Linux's kernel server does for `sync` exports. If znfsd restarts in between, clients see that and send those writes again.
+
+## Limits
+
+Whatever clients send, znfsd's memory and database stay bounded. Each limit applies per address (IPv6 by /64, which one subscriber typically holds) and in all; the lock and mount limits keep the last part of their total for addresses holding little, so a few busy hosts can't shut out the rest.
+
+| What | Per address | In all |
+| --- | --- | --- |
+| TCP connections | 128 | 1024, and half the descriptor limit (raised to its hard limit at start) |
+| Call and reply buffers | 64 MiB | 256 MiB; calls wait for room |
+| Locks | 2048 | 32768, the last 8192 for addresses with under 32 |
+| Blocked lock requests | 64 | 1024, the last 256 for addresses with under 4 |
+| Monitored host names | 16 | 16384, the last 2048 for addresses with none |
+| Mount records | 256 | 16384, the last 2048 for addresses with under 16 |
+
+Past a lock limit, the request is refused (`denied_nolocks`); past a mount limit, MNT of a path not already recorded answers SERVERFAULT. Each connection answers up to 16 calls at once, replying as each finishes, and closes after 6 minutes idle, 30 seconds stalled partway through a request, or 2 minutes failing to take a reply.
+
+Two limits remain. Over UDP, a source address can be forged, so whatever is keyed by address (lock owners, releases, and these limits) holds only as far as the network stops spoofing, as for any NFS v3 server using AUTH_SYS. And many addresses together (eight IPv6 /64s, of which one /48 holds 65536) can still fill the connection caps.
 
 ## Activity monitor
 
