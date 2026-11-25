@@ -198,4 +198,4 @@ File handles are 36 bytes: format version, export ID (a hash of the export path)
 
 ## Testing
 
-`zig build test` runs libnfsd's unit and loopback tests; `src/libnfsd/fuzz.zig` fuzzes record marking and dispatch. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
+`zig build test` runs libnfsd's unit and loopback tests; `src/libnfsd/fuzz.zig` fuzzes record marking, connections, and dispatch. See [DEVELOPMENT.md](../../DEVELOPMENT.md).

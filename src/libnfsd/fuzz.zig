@@ -1,7 +1,8 @@
-//! Fuzz tests: untrusted bytes through TCP record marking and through
-//! `server.dispatch` to every program, each message to be answered or
-//! dropped without crashing, leaking, or logging an error. `zig build test`
-//! runs fixed pseudorandom inputs; `zig build test --fuzz` searches.
+//! Fuzz tests: untrusted bytes through TCP record marking, through
+//! `server.serveConnection`, and through `server.dispatch` to every
+//! program, each message to be answered or dropped without crashing,
+//! leaking, or logging an error. `zig build test` runs fixed pseudorandom
+//! inputs; `zig build test --fuzz` searches.
 
 const std = @import("std");
 const Io = std.Io;
@@ -52,6 +53,97 @@ fn recordOne(_: void, smith: *Smith) anyerror!void {
         rpc.record.read(&reader, testing.allocator, &message, max) catch break;
         try testing.expect(message.items.len <= max);
     }
+}
+
+test "fuzz connection" {
+    testing.log_level = .err; // refused records are logged as warnings
+    try fuzz({}, connectionOne);
+}
+
+/// Echoes procedure 1's arguments; answers others empty.
+fn echo(_: *anyopaque, _: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
+    if (call.proc == 1) results.writeAll(call.args) catch return .system_err;
+    return .success;
+}
+
+/// Serves one connection a stream of records split into fragments at
+/// random, some lying about their lengths, some cut short, from a peer
+/// that may share an address with no other; once it closes, the pool must
+/// hold nothing.
+fn connectionOne(_: void, smith: *Smith) anyerror!void {
+    const io = testing.io;
+    var ptr: u8 = 0;
+    const programs = [_]server.Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &ptr, .handle = echo }};
+    // Records past the kept buffers' 4 KiB, and a pool that makes calls
+    // wait for each other.
+    var pool: server.Pool = .{ .max_bytes = 8 * 1024, .max_bytes_per_address = 4 * 1024 };
+    const options: server.ConnectionOptions = .{ .max_record = 16 * 1024, .max_calls = 1 + pick(smith, 4), .pool = &pool };
+    const addresses = [_]net.IpAddress{ .{ .ip4 = .unspecified(0) }, from, .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([12]u8, @splat(1)), .port = 9 } } };
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
+    var pair: [2]net.Stream = undefined;
+    for (&pair, fds) |*s, fd| s.* = .{ .socket = .{ .handle = fd, .address = addresses[pick(smith, addresses.len)] } };
+    defer pair[1].close(io);
+
+    var served = try io.concurrent(server.serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
+    defer served.cancel(io) catch {};
+    var drained = try io.concurrent(drain, .{pair[1]});
+    defer drained.cancel(io);
+
+    var write_buf: [1024]u8 = undefined;
+    var writer = pair[1].writer(io, &write_buf);
+    var stream_buf: [96 * 1024]u8 = undefined;
+    var sw: Io.Writer = .fixed(&stream_buf);
+    for (0..pick(smith, 6) + 1) |_| writeRecord(smith, &sw) catch break;
+    // At times, the peer stops mid-record.
+    const sent = if (rarely(smith, 4)) pick(smith, sw.end + 1) else sw.end;
+    writer.interface.writeAll(stream_buf[0..sent]) catch {};
+    writer.interface.flush() catch {};
+    pair[1].shutdown(io, .send) catch {};
+
+    try served.await(io);
+    drained.await(io);
+    try testing.expectEqual(0, pool.held);
+    try testing.expectEqual(0, pool.waiting);
+    try testing.expectEqual(0, pool.open);
+    try testing.expectEqual(0, pool.peers.count());
+}
+
+/// A call, or bytes, as one record of up to four fragments, their lengths
+/// at times wrong.
+fn writeRecord(smith: *Smith, w: *Io.Writer) !void {
+    var args: [20 * 1024]u8 = undefined;
+    const arg_len = switch (pick(smith, 3)) {
+        0 => pick(smith, 64),
+        1 => pick(smith, 8 * 1024),
+        else => pick(smith, args.len),
+    };
+    smith.bytes(args[0..arg_len]);
+    var message_buf: [21 * 1024]u8 = undefined;
+    var mw: Io.Writer = .fixed(&message_buf);
+    const message = if (rarely(smith, 4)) args[0..arg_len] else message: {
+        const call: rpc.Call = .{ .xid = word(smith), .prog = 400000, .vers = 1, .proc = @intCast(pick(smith, 3)), .cred = .none, .verf = .none, .args = args[0..arg_len] };
+        try call.encode(.init(&mw));
+        break :message mw.buffered();
+    };
+    const fragments = pick(smith, 4) + 1;
+    var at: usize = 0;
+    for (0..fragments) |i| {
+        const last = i + 1 == fragments;
+        const len = if (last) message.len - at else pick(smith, message.len - at + 1);
+        const told: u32 = if (rarely(smith, 16)) word(smith) & ~rpc.record.last_fragment else @intCast(len);
+        const flag: u32 = if (last != rarely(smith, 16)) rpc.record.last_fragment else 0;
+        try w.writeInt(u32, told | flag, .big);
+        try w.writeAll(message[at..][0..len]);
+        at += len;
+    }
+}
+
+/// Reads replies until the server closes the connection.
+fn drain(stream: net.Stream) void {
+    var buf: [4096]u8 = undefined;
+    var reader = stream.reader(testing.io, &buf);
+    _ = reader.interface.discardRemaining() catch {};
 }
 
 test "fuzz dispatch" {

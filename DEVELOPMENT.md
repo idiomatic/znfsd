@@ -48,10 +48,10 @@ zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd
 
 ## Fuzzing
 
-`src/libnfsd/fuzz.zig` feeds untrusted bytes to TCP record marking and to `server.dispatch`, with all five programs over a scratch export whose options (read-only, squash, map) vary per input. Each input makes up to eight calls, raw or built from parts: file handles taken from earlier replies, likely names, numbers, and bytes. An input fails on a panic, a leak, or an error log. NLM's `_MSG` procedures are skipped, since their callbacks wait on the caller's portmapper. `zig build test` replays 300 fixed pseudorandom inputs per target; to search:
+`src/libnfsd/fuzz.zig` feeds untrusted bytes to TCP record marking, to `server.serveConnection`, and to `server.dispatch`. Connections get records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing. Dispatch runs with all five programs over a scratch export whose options (read-only, squash, map) vary per input; each of its inputs makes up to eight calls, raw or built from parts: file handles taken from earlier replies, likely names, numbers, and bytes. An input fails on a panic, a leak, or an error log. NLM's `_MSG` procedures are skipped, since their callbacks wait on the caller's portmapper. `zig build test` replays 300 fixed pseudorandom inputs per target; to search:
 
 ```sh
-zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"
+zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"   # or "fuzz connection"
 ```
 
 Run it on Linux as root too (a throwaway VM), where acting as callers, `openat2`, and `fchmodat2` come into play. Smith replays inputs eight bytes per value and maps out-of-range values to the minimum, so the harness draws whole `u64`s and reduces them itself, with zero (exhausted input) meaning the common choice.
@@ -125,7 +125,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
 * **Threads started while acting inherit the caller's credentials** (latent): none is started today. Assert `acting == null` around spawns.
 * **Many addresses still fill the caps:** per-address caps ([server.zig](src/libnfsd/server.zig)'s `Pool`) bound one host, but 8 addresses (or /64s, which one IPv6 /48 has 65536 of) fill the 1024 connections, each sending one call and then idling 6 minutes, and data actually sent still holds the budget while a record's bytes trickle in under 30 s apart. Consider admitting by export before the idle timeout applies, or a shorter idle for hosts no export admits.
-* **Fuzzing skips the connection code:** nothing exercises `readRecord`, slots, or the pool. Fuzz `serveConnection` with random fragments, asserting the pool empties.
 * **UDP source spoofing defeats owner addresses** (SM_NOTIFY, UNLOCK after TEST, quotas): inherent to AUTH_SYS over UDP; accept as a limit, noted beside [AGENTS.md](AGENTS.md)'s lock-owner line.
 
 ## To do
