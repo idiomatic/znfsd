@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Portmapper queries and callbacks use random XIDs, and the portmapper client takes replies only from the address it called, as callbacks already did, so another host can no longer forge a client's GETPORT reply and aim its callbacks elsewhere for 30 seconds
 * READ and COMMIT on read-only exports skip the owner override, and COMMIT there opens only for reading, so a client of a read-only export can no longer briefly change the modes of files its caller owns; ACCESS there no longer promises owners reads their modes deny
 * NLM locks need the access Linux's server opens a file with, judged by the call's AUTH_SYS credentials after squashing and maps: exclusive ones write permission on a read-write export, shared ones read permission, and TEST either, owners exempt, answering `NLM4_FAILED` otherwise, so a squashed or read-only client can no longer take exclusive locks on anything it can reach; libnfsd's `Nfs.locate` takes the credentials and an `Nfs.LockUse`
 * The path cache keeps a file's path per export, in memory and in the database (whose `file_handles` rows gain an export ID; older rows serve any export until replaced), and a handle resolves only to a path in its own export, so a file reached through two exports (hard links, say) keeps each one's rules rather than taking whichever was looked up last; libnfsd's `files.Store` takes a `files.Key`

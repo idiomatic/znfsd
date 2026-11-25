@@ -166,7 +166,6 @@ pub const Client = struct {
     socket: net.Socket,
     address: net.IpAddress,
     timeout: Io.Clock.Duration,
-    xid: u32 = 1,
 
     pub const Error = net.IpAddress.BindError || net.Socket.SendError || error{ NoPortmapper, BadReply };
 
@@ -215,15 +214,18 @@ pub const Client = struct {
     }
 
     /// Sends a call and returns its results, retrying once on timeout.
+    /// Only a reply from the portmapper's address, to a random XID,
+    /// counts, so another host can't forge one, as to aim callbacks.
     fn call(c: *Client, proc: Proc, args: ?Mapping, reply_buf: []u8) Error![]const u8 {
-        c.xid +%= 1;
+        var xid: u32 = undefined;
+        c.io.random(std.mem.asBytes(&xid));
         var args_buf: [16]u8 = undefined;
         var args_w: Io.Writer = .fixed(&args_buf);
         if (args) |m| m.encode(.init(&args_w)) catch unreachable;
         var call_buf: [64]u8 = undefined;
         var call_w: Io.Writer = .fixed(&call_buf);
         const message: rpc.Call = .{
-            .xid = c.xid,
+            .xid = xid,
             .prog = prog,
             .vers = vers,
             .proc = @backingInt(proc),
@@ -241,7 +243,8 @@ pub const Client = struct {
                     error.Canceled => return error.Canceled,
                     else => return error.NoPortmapper,
                 };
-                if (in.data.len < 24 or std.mem.readInt(u32, in.data[0..4], .big) != c.xid) continue;
+                if (!in.from.eql(&c.address)) continue;
+                if (in.data.len < 24 or std.mem.readInt(u32, in.data[0..4], .big) != xid) continue;
                 // REPLY, MSG_ACCEPTED, AUTH_NONE verifier, SUCCESS
                 const accepted_success: [20]u8 = .{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0));
                 if (!std.mem.eql(u8, in.data[4..24], &accepted_success)) return error.BadReply;
@@ -309,4 +312,33 @@ test "no portmapper times out" {
     var client: Client = try .init(io, silent.address, .{ .raw = .fromMilliseconds(50), .clock = .awake });
     defer client.deinit();
     try testing.expectError(error.NoPortmapper, client.ping());
+}
+
+test "GETPORT replies count only from the portmapper" {
+    const io = testing.io;
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const pmap = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer pmap.close(io);
+    const skynet = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer skynet.close(io);
+    const Peer = struct {
+        fn run(io_: Io, p: net.Socket, s: net.Socket) void {
+            var buf: [512]u8 = undefined;
+            const in = p.receive(io_, &buf) catch return;
+            var answer: [28]u8 = undefined;
+            @memcpy(answer[0..4], in.data[0..4]);
+            @memcpy(answer[4..24], &(.{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0))));
+            // A forged reply from elsewhere first, then the real one.
+            std.mem.writeInt(u32, answer[24..28], 6666, .big);
+            s.send(io_, &in.from, &answer) catch return;
+            std.mem.writeInt(u32, answer[24..28], 2049, .big);
+            p.send(io_, &in.from, &answer) catch return;
+        }
+    };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Peer.run, .{ io, pmap, skynet });
+    var client: Client = try .init(io, pmap.address, .{ .raw = .fromSeconds(2), .clock = .awake });
+    defer client.deinit();
+    try testing.expectEqual(2049, try client.getport(100021, 4, .udp));
 }

@@ -163,7 +163,9 @@ fn encode(io: Io, buf: []u8, prog: u32, vers: u32, proc: u32, args: []const u8) 
     const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "znfsd", .uid = 0, .gid = 0 };
     auth.encode(.init(&cw)) catch unreachable;
 
-    const xid: u32 = @truncate(@as(u64, @bitCast(@as(i64, @truncate(Io.Clock.real.now(io).nanoseconds)))));
+    // Random, so a reply can't be forged by guessing.
+    var xid: u32 = undefined;
+    io.random(std.mem.asBytes(&xid));
     var mw: Io.Writer = .fixed(buf);
     const message: rpc.Call = .{
         .xid = xid,

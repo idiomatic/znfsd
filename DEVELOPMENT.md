@@ -87,7 +87,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 * **Lock limits:** a host at its limit can't take a lock that would merge with its own; splitting a lock can exceed it by one.
 * **Maps:** a stored rule can name a map only the daemon's `--map` provides, so starting without it fails.
 * **CIDR keys** don't mask host bits, so `10.0.0.1/8` and `10.0.0.0/8` are separate rules.
-* **`portmap.Client.call`** accepts replies from any address, unlike callbacks.
 * **`control.listen`** checks the file type, then unlinks, so the file can be swapped between.
 * **Anti-patterns:** nullable-means-all in [db.zig](src/znfsd/db.zig)'s `mounts(?path)` and `deleteMapEntries(?remote)`.
 * **Tests:** nothing covers a failed `resume` through `Files` and a request (needs fault injection); the control socket's silent-peer test adds 5 s to `zig build test`.
@@ -100,7 +99,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 * **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
-* **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
 * **Many addresses still fill the caps:** per-address caps ([server.zig](src/libnfsd/server.zig)'s `Pool`) bound one host, but 8 addresses (or /64s, which one IPv6 /48 has 65536 of) fill the 1024 connections, each sending one call and then idling 6 minutes, and data actually sent still holds the budget while a record's bytes trickle in under 30 s apart. Consider admitting by export before the idle timeout applies, or a shorter idle for hosts no export admits.
