@@ -36,7 +36,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Nested exports: a path's export is the longest exported path holding it; export roots are known by device and inode, read fresh, so another spelling (case-insensitive file systems) reaches one only under its own rules
 * Export roots: RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * Rule matching: the most specific CLIENT wins, whole, without merging: host, longest CIDR, longest `*.domain`, `@GROUP`, `*`
-* Host and `*.domain` matching: forward-confirmed reverse DNS, cached, resolved asynchronously; until built, new rules and groups refuse such CLIENTs, since they'd match no one
+* Host and `*.domain` CLIENTs: no caller has a name until name matching is built (planned in [DEVELOPMENT.md](DEVELOPMENT.md)), so new rules and groups refuse them, since they'd match no one
 * `--bind`: repeatable; default `0.0.0.0` and `::`
 * Ports: fixed; nfs 2049, mount 20048, stat 32765, lock 32803
 * NLM callbacks: sent in the background, at most 64 at once; clients' ports remembered 30 s; GRANTED_MSG, with a random cookie of the server's own, resent at doubling intervals until GRANTED_RES returns it from where it went, or the request repeated; released after five sends, a refusal, or a CANCEL

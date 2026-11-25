@@ -80,7 +80,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 
 ### Low
 
-* **Spec ahead of code:** [AGENTS.md](AGENTS.md) states host and `*.domain` matching by forward-confirmed reverse DNS as built; it isn't (see To do).
 * **Names past 1024 bytes** in LOOKUP and other procedures answer GARBAGE_ARGS (`nfs.max_path`), not NAMETOOLONG.
 * **Reply buffers:** every call reserves a full `max_record` reply buffer, even GETATTR; size them per procedure.
 * **Lock limits:** a host at its limit can't take a lock that would merge with its own; splitting a lock can exceed it by one.
