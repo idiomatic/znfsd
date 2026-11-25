@@ -378,13 +378,14 @@ const Daemon = struct {
                     .out = out,
                     .err = err,
                     .ephemera = .{ .maps = d.ephemeral_maps.keys(), .rules = d.ephemeral_rules },
+                    .locks = .{ .ptr = d, .holds = holdsLocks },
                 };
                 const status = try commands.run(ctx, c.noun, c.verb.?, c.args);
                 if (status != 0 or c.verb.? == .list) return status;
                 switch (c.noun) {
                     .mount => {
                         if (c.args.len > 1) try d.mount.unmount(d.io, c.args[0], c.args[1]) else try d.mount.unmountAll(d.io, c.args[0]);
-                        try d.nsm.forget(d.io, c.args[0]);
+                        if (c.args.len == 1 or try commands.idle(ctx, c.args[0])) try d.nsm.forget(d.io, c.args[0]);
                     },
                     else => {
                         const table = d.build(err) catch return 1;
@@ -400,6 +401,12 @@ const Daemon = struct {
                 return 2;
             },
         }
+    }
+
+    /// Whether a host, by name or address, holds any live lock.
+    fn holdsLocks(ptr: *anyopaque, host: []const u8) anyerror!bool {
+        const d: *Daemon = @ptrCast(@alignCast(ptr));
+        return try d.nlm.locks.hostHolds(d.io, host) or try d.nlm.locks.addressHolds(d.io, host);
     }
 
     /// `lock list [PATH]` and `lock del HOST [PATH]`, on the live locks.

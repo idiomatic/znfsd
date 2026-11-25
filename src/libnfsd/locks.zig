@@ -418,6 +418,15 @@ pub const Locks = struct {
         return l.by_host.contains(.{ .host = host, .address = address });
     }
 
+    /// Whether any host holds a lock from `address`.
+    pub fn addressHolds(l: *Locks, io: Io, address: []const u8) !bool {
+        try l.mutex.lock(io);
+        defer l.mutex.unlock(io);
+        var keys = l.by_host.keyIterator();
+        while (keys.next()) |k| if (std.mem.eql(u8, k.address, address)) return true;
+        return false;
+    }
+
     /// How many locks are held.
     pub fn len(l: *Locks, io: Io) !usize {
         try l.mutex.lock(io);
@@ -508,6 +517,8 @@ test "only the owner's own address releases its locks" {
     try testing.expect(!try l.acquire(io, file_a, skynet, true, .fromLength(0, 10)));
     try testing.expectEqual(0, try l.releaseHostAt(io, "art", skynet.address));
     try testing.expect(try l.hostHoldsAt(io, "art", art.address));
+    try testing.expect(try l.addressHolds(io, art.address));
+    try testing.expect(!try l.addressHolds(io, skynet.address));
     try testing.expect(!try l.hostHoldsAt(io, "art", skynet.address));
     try testing.expectEqual(1, try l.releaseHostAt(io, "art", art.address));
     try testing.expectEqual(0, l.count);

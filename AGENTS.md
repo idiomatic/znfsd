@@ -60,7 +60,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Monitored hosts: keyed by name and address together, each pair notified and released on its own
 * SM_NOTIFY and FREE_ALL: release only what the names they give hold from their address, FREE_ALL whether monitored or not (NM_LOCK's locks never are); SM_NOTIFY's name matches ignoring case, and by first label unless an address literal, and an address with one monitored name releases it whatever's given; a neighbor at the address can still give another's name, which AUTH_SYS can't tell apart
 * Limit: over UDP, a source address can be forged, so what's keyed by address (lock owners, SM_NOTIFY and FREE_ALL releases, UNLOCK, quotas) holds only as far as the network stops spoofing; inherent to AUTH_SYS over UDP, as for any NFS v3 server
-* `mount del` and `lock del`: also drop the host, by name or address, from the statd monitor list
+* `mount del HOST` and `lock del HOST`: also drop the host, by name or address, from the statd monitor list; `mount del HOST PATH` only once the host has no mount records left and holds no locks
 * File handles: ≤64 bytes: format version, export ID, filesystem ID (the device number), inode, and generation (0 when unreadable)
 * Acting as callers: as root, each NFS request's thread acts as its caller (after squash and maps); on Linux, with none of root's effective capabilities unless the caller is root, and the request fails if they can't be dropped
 * Paths from clients or handles: opened, stated, read as links, and queried for capacity through descriptors that follow no symbolic link in any component, so none reaches outside its export

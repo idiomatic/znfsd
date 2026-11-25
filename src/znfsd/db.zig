@@ -375,6 +375,13 @@ pub const Db = struct {
         return db.run("DELETE FROM mounts WHERE host = ?1 AND path = ?2", &.{ host, path });
     }
 
+    /// Whether `host` has any mount record.
+    pub fn hostMounted(db: *Db, host: []const u8) Error!bool {
+        var stmt = try db.prepare("SELECT 1 FROM mounts WHERE host = ?1 LIMIT 1", &.{host});
+        defer stmt.finish();
+        return stmt.next();
+    }
+
     pub fn deleteHostMounts(db: *Db, host: []const u8) Error!usize {
         return db.run("DELETE FROM mounts WHERE host = ?1", &.{host});
     }

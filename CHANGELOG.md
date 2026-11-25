@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* `mount del HOST PATH` forgets the host's statd monitor only once it has no mount records left and holds no locks, so a host still using other mounts or locks still hears of a restart
 * At exit, the daemon removes its control socket through the directory it was bound in, and only if it's still the file bound, by device and inode, so a file swapped in at the path meanwhile is left alone
 * `serve` binds its control socket first, and only if the path is taken checks and removes a stale socket there through its directory, opened once, so swapping the path's directories between the check and the removal can no longer make it remove another file
 * The control socket checks peers' credentials both ways: the daemon answers only its own user and root, and a command refuses a socket owned by anyone else unless only its user or root could have put it there, and a peer that isn't its user, root, or the socket's owner, so a socket planted in a shared directory can no longer pass for the daemon

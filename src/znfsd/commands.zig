@@ -15,6 +15,14 @@ pub const Context = struct {
     err: *Io.Writer,
     /// What a running daemon serves beyond the database.
     ephemera: Ephemera = .{},
+    /// The running daemon's locks, which aren't stored; none without it.
+    locks: ?LockHolder = null,
+};
+
+/// Tells whether a host, by name or address, holds any lock.
+pub const LockHolder = struct {
+    ptr: *anyopaque,
+    holds: *const fn (ptr: *anyopaque, host: []const u8) anyerror!bool,
 };
 
 /// A running daemon's ephemeral maps and rules, which stored rules may
@@ -287,13 +295,21 @@ fn mountCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 try c.err.print("znfsd: no such mount record\n", .{});
                 return 1;
             }
-            // Its statd monitor goes too; a running daemon then forgets it
-            // in memory.
-            try c.db.forgetMonitors(args[0]);
+            // Its statd monitor goes too, once it's done with us; a running
+            // daemon then forgets it in memory.
+            if (args.len == 1 or try idle(c, args[0])) try c.db.forgetMonitors(args[0]);
         },
         .add, .set => unreachable,
     }
     return 0;
+}
+
+/// Whether `host` has no mount records left and holds no locks, so its
+/// statd monitor can go with its last mount record.
+pub fn idle(c: Context, host: []const u8) !bool {
+    if (try c.db.hostMounted(host)) return false;
+    const locks = c.locks orelse return true;
+    return !try locks.holds(locks.ptr, host);
 }
 
 /// Prints rows in columns separated by two spaces.
@@ -381,6 +397,34 @@ test "mount del forgets the host's monitor, by name or address" {
     try s.db.addMount("192.168.213.12", "/srv");
     try testing.expectEqual(0, try run(c, .mount, .del, &.{"art"}));
     try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/srv" }));
+    try testing.expectEqual(0, (try s.db.monitors(c.arena)).len);
+}
+
+test "mount del HOST PATH keeps the monitor while the host has mounts or locks" {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    var c = s.context();
+    const store = s.db.nsmStore();
+    store.monitor(store.ptr, .{ .name = "hal", .address = "192.168.213.12" });
+    try s.db.addMount("192.168.213.12", "/srv");
+    try s.db.addMount("192.168.213.12", "/home");
+    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/srv" }));
+    try testing.expectEqual(1, (try s.db.monitors(c.arena)).len);
+    // Its last mount, while it holds locks.
+    const Holding = struct {
+        fn holds(ptr: *anyopaque, host: []const u8) anyerror!bool {
+            _ = ptr;
+            return std.mem.eql(u8, host, "192.168.213.12");
+        }
+    };
+    var dummy: u8 = 0;
+    c.locks = .{ .ptr = &dummy, .holds = Holding.holds };
+    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/home" }));
+    try testing.expectEqual(1, (try s.db.monitors(c.arena)).len);
+    try s.db.addMount("192.168.213.12", "/home");
+    c.locks = null;
+    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/home" }));
     try testing.expectEqual(0, (try s.db.monitors(c.arena)).len);
 }
 
