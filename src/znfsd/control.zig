@@ -114,13 +114,18 @@ const Trust = struct {
 
 /// The attributes of the directory holding `path`, following links to it.
 fn dirAttr(path: []const u8) ?sys.Attr {
-    var buf: [max_path + 1]u8 = undefined;
-    const dir = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return null;
-    const fd = std.c.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
+    const fd = openDir(path) orelse return null;
     defer sys.closeFd(fd);
     var attr: sys.Attr = undefined;
     return if (sys.fstat(fd, &attr) == .SUCCESS) attr else null;
+}
+
+/// Opens the directory holding `path`, following links to it.
+fn openDir(path: []const u8) ?sys.Fd {
+    var buf: [max_path + 1]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return null;
+    const fd = std.c.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    return if (fd < 0) null else fd;
 }
 
 /// The effective UID of the process at the other end of `stream`, as of
@@ -147,14 +152,6 @@ fn peerUid(stream: net.Stream) ?u32 {
 
 extern "c" fn getpeereid(fd: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
 
-/// What is at a socket path. Connecting to anything but a socket is
-/// refused, and on macOS fails as a bug in `std.Io.Threaded`.
-fn kindAt(path: [:0]const u8) enum { absent, socket, other } {
-    var attr: sys.Attr = undefined;
-    if (sys.lstat(path, &attr) != .SUCCESS) return .absent;
-    return if (attr.mode & std.c.S.IFMT == std.c.S.IFSOCK) .socket else .other;
-}
-
 fn readPart(r: *Io.Reader, arena: std.mem.Allocator) ![]const u8 {
     const len = try r.takeInt(u32, .big);
     if (len > max_part) return error.TooLong;
@@ -173,24 +170,41 @@ pub const ListenError = error{ InUse, PathTooLong, NotSocket } || net.UnixAddres
 
 /// Listens at `path`, replacing a stale socket but not a live daemon's,
 /// nor anything else there, with mode 0600.
+///
+/// Binding comes first, so nothing is removed unless something is there.
+/// What is there is then checked and removed through its directory, opened
+/// once, so a path whose directories change between can't aim the removal
+/// elsewhere; within that directory, only someone who may write it can
+/// swap the entry, and they could remove what they swap in themselves.
 pub fn listen(io: Io, path: []const u8) ListenError!net.Server {
     const p: Path = try .init(path);
     const address = p.address();
-    switch (kindAt(p.z())) {
-        .absent => {},
-        .other => return error.NotSocket,
-        .socket => {
+    // Only the owner may connect, from the moment the socket exists.
+    const old = std.c.umask(0o177);
+    defer _ = std.c.umask(old);
+    if (address.listen(io, .{})) |server| return server else |err| if (err != error.AddressInUse) return err;
+
+    const dir = openDir(path) orelse return error.AccessDenied;
+    defer sys.closeFd(dir);
+    const z = p.z();
+    const name = z[if (std.mem.lastIndexOfScalar(u8, z, '/')) |slash| slash + 1 else 0.. :0];
+    var attr: sys.Attr = undefined;
+    switch (sys.statAt(dir, name, &attr)) {
+        .SUCCESS => {
+            // Connecting to anything but a socket is refused, and on macOS
+            // fails as a bug in `std.Io.Threaded`.
+            if (attr.mode & std.c.S.IFMT != std.c.S.IFSOCK) return error.NotSocket;
             if (address.connect(io)) |stream| {
                 stream.close(io);
                 return error.InUse;
             } else |_| {}
-            _ = std.c.unlink(p.z());
+            _ = sys.unlinkIn(dir, name);
         },
+        .NOENT => {},
+        else => return error.AccessDenied,
     }
-    // Only the owner may connect, from the moment the socket exists.
-    const old = std.c.umask(0o177);
-    defer _ = std.c.umask(old);
-    return address.listen(io, .{});
+    // Taken again meanwhile: another daemon starting.
+    return address.listen(io, .{}) catch |err| if (err == error.AddressInUse) error.InUse else err;
 }
 
 /// Removes the socket file when the daemon stops.
@@ -379,6 +393,15 @@ test "listen replaces only a socket" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqual(null, try send(io, arena_state.allocator(), path, &.{"stop"}));
+    try tmp.dir.deleteFile(io, "c.sock");
+
+    // Nor through a link, even to a stale socket.
+    try tmp.dir.symLink(io, "s.sock", "c.sock", .{});
+    var stale_buf: [300]u8 = undefined;
+    var target = try listen(io, try std.fmt.bufPrint(&stale_buf, "{s}/s.sock", .{dir}));
+    target.deinit(io);
+    try testing.expectError(error.NotSocket, listen(io, path));
+    _ = try tmp.dir.statFile(io, "s.sock", .{ .follow_symlinks = false });
     try tmp.dir.deleteFile(io, "c.sock");
 
     // A stale socket, nobody answering on it, is replaced.

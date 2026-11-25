@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* `serve` binds its control socket first, and only if the path is taken checks and removes a stale socket there through its directory, opened once, so swapping the path's directories between the check and the removal can no longer make it remove another file
 * The control socket checks peers' credentials both ways: the daemon answers only its own user and root, and a command refuses a socket owned by anyone else unless only its user or root could have put it there, and a peer that isn't its user, root, or the socket's owner, so a socket planted in a shared directory can no longer pass for the daemon
 * The web monitor answers only requests whose `Host` names its bound address and port, or `localhost` and the port where loopback reaches it, wherever it's bound, so off loopback a web page can no longer read the snapshot by DNS rebinding; on loopback, `localhost` with another port is refused too; bound beyond loopback, `serve` warns that it has no login
 * A `--socket` path too long for a Unix socket address (over 103 bytes on macOS, 107 on Linux) is refused with an error, by `serve` and every command, rather than panicking in std's address conversion
