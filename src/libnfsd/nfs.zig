@@ -506,8 +506,8 @@ const Request = struct {
         const wanted = try r.d.u32_();
         const c = r.creds(f.match.rule);
         // Owners may read and write their files whatever the mode, as READ
-        // and WRITE allow.
-        const owns_file = ftype(f.attr.mode) == .reg and c.uid == f.attr.uid;
+        // and WRITE allow, but for read-only exports, which don't override.
+        const owns_file = ftype(f.attr.mode) == .reg and c.uid == f.attr.uid and !f.match.rule.options.read_only;
         const can_read = owns_file or c.allows(f.attr, 4);
         const can_write = owns_file or c.allows(f.attr, 2);
         const can_exec = c.allows(f.attr, 1);
@@ -577,7 +577,12 @@ const Request = struct {
         var got: usize = 0;
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
-        var e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &now);
+        // The owner override changes the mode, briefly: not on read-only
+        // exports.
+        var e = if (f.match.rule.options.read_only)
+            sys.openVerified(f.path, .{}, f.handle.inode, &fd, &now)
+        else
+            sys.openOwned(f.path, .{}, f.handle.inode, &fd, &now);
         if (e == .SUCCESS) {
             e = sys.readFd(fd, offset, data, &got);
             sys.closeFd(fd);
@@ -1000,13 +1005,19 @@ const Request = struct {
             },
         };
         // The whole file, whatever the range: fsync has no finer grain.
-        // Writers may lack read permission, so open for writing first.
+        // Writers may lack read permission, so open for writing first; on
+        // read-only exports, only for reading, and without the owner
+        // override, which changes the mode.
         var e: sys.E = .SUCCESS;
         if (ftype(f.attr.mode) == .reg) {
             var fd: sys.Fd = undefined;
             var post: sys.Attr = undefined;
-            e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
-            if (e == .ACCES) e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &post);
+            if (f.match.rule.options.read_only) {
+                e = sys.openVerified(f.path, .{}, f.handle.inode, &fd, &post);
+            } else {
+                e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
+                if (e == .ACCES) e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &post);
+            }
             if (e == .SUCCESS) {
                 e = sys.sync(fd);
                 sys.closeFd(fd);
@@ -1786,6 +1797,41 @@ test "a file reached through two exports keeps each one's rules" {
     try e.enumeration(StableHow.file_sync);
     try e.opaque_("i");
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+}
+
+test "read-only exports change no modes to open for owners" {
+    // Root may open anything without changing modes.
+    if (sys.isRoot()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    f.rules[0].options.read_only = true;
+    const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
+    try f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o000), .{});
+    defer f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o644), .{}) catch {};
+    var a: Args = .{};
+    var e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(4);
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.read), a.bytes()));
+    e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(0);
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.commit), a.bytes()));
+    // ACCESS doesn't promise the owner a read either.
+    e = a.start(hal);
+    try e.u32_(Access.read);
+    var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.access), a.bytes()));
+    if (try d.boolean()) _ = try d.fixedOpaque(84);
+    try testing.expectEqual(0, try d.u32_());
+
+    // Read-write, the owner may.
+    f.rules[0].options.read_only = false;
+    e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(4);
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.read), a.bytes()));
 }
 
 test "hosts no rule covers get ACCES for any handle, stale or not" {

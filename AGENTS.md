@@ -24,6 +24,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address (IPv6 by /64) and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
 * READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed
 * Writes: UNSTABLE ones reach storage by COMMIT, others before the reply
+* Owner override (opening an owner's file whatever its mode, by briefly granting the owner read and write): read-write exports only, so nothing changes a read-only export's modes
 * CREATE UNCHECKED of an existing file: applies only the size, as Linux does, if the caller may write the file or owns it, as for WRITE; else ACCES
 * Link targets: up to the host's `PATH_MAX`; READLINK and SYMLINK answer NAMETOOLONG past it
 * fileid: the inode on the export root's file system; elsewhere, the inode with the filesystem ID folded in

@@ -100,7 +100,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 * **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
-* **ro exports get modes changed briefly:** READ's owner override and COMMIT (no `read_only` check) chmod caller-owned files ([nfs.zig:537](src/libnfsd/nfs.zig:537), [nfs.zig:965](src/libnfsd/nfs.zig:965); read). Skip both on ro rules.
 * **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.

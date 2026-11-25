@@ -126,7 +126,7 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in `server.z
 * **Acting as callers:** as root, each NFS request switches its thread's identity to the caller's (after squashing and maps), so the OS checks access and new files get the caller's owner. On Linux, a caller other than root has none of root's capabilities while acting. `Nfs.root` records this at `init`.
 * **Identity and the `Io`:** identity belongs to the OS thread, not the task, so the `Io` must run a task acting as a caller on one thread, with no other task interleaved on it, between waits; `std.Io.Threaded` does. libnfsd never waits while acting except as the server: a contended path-cache lock and the `files.Store` hooks run paused (`sys.pause`), the caller resumed after, on whatever thread the task is then. It starts no task while acting, which on Linux would inherit the caller's credentials; debug builds assert this, and that every handler returns as the server.
 * **Dropping root:** to bind low ports as root and then serve as a user, drop privileges in `after_bind` and set `nfs.root = false` there. Unprivileged, files are reached as that user, maps can't apply, and NFS clients can't set owners.
-* **Owner override:** a file's owner may open it whatever its mode, as the Linux kernel server allows.
+* **Owner override:** a file's owner may open it whatever its mode, as the Linux kernel server allows, on read-write exports; as it briefly changes the mode, read-only exports go without.
 
 ## The export table
 
