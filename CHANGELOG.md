@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* MNT of a symbolic link whose target is missing answers ACCES, as for one whose target exists, rather than IO, so a client that can make links in an export can no longer probe which server paths exist
 * A request acting as its caller waits for the path cache's lock as the server, and keeps the caller's groups with the task rather than the thread while paused, so an embedder's `Io` that switches tasks at waits can't run another request, or part of this one, under the wrong identity; debug builds assert that no task starts while acting and that handlers return as the server
 * The activity monitor's tables stay bounded: procedures past a program's share one "other" row, as do programs not served, and only the 1024 clients heard from latest are kept, so calls with made-up numbers or from sprayed addresses no longer grow the daemon's memory without end; snapshots sort after copying, so calls don't wait on them
 * Lock limits count IPv6 addresses by /64, as connection caps do, and keep the last of each total for addresses holding little (8192 locks for those with under 32, 256 blocked requests for those with under 4, and 2048 monitored names for those with none), so a few addresses can no longer fill the lock table for everyone; an address may hold 2048 locks, not 4096. libnfsd's limits are `quota.Limits`, its `per_host` now `per_address`

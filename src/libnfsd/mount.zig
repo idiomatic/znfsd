@@ -225,7 +225,9 @@ pub const Mount = struct {
             @memcpy(z[0..path.len], path);
             z[path.len] = 0;
             return switch (sys.lstatSafe(z[0..path.len :0], &attr)) {
-                .SUCCESS => .io, // there now: changed since resolving
+                // A link whose target is missing, or a path changed since
+                // resolving: ACCES, as for a link whose target exists.
+                .SUCCESS => .acces,
                 .NOENT => .noent,
                 .NOTDIR => .notdir,
                 .NAMETOOLONG => .nametoolong,
@@ -371,12 +373,16 @@ test "mount, list, and unmount" {
     // told, whether or not it exists.
     try tmp.dir.createDirPath(testing.io, "outside/present");
     try tmp.dir.symLink(testing.io, "../outside", "share/out", .{});
+    try tmp.dir.symLink(testing.io, "../outside/present", "share/to-present", .{});
+    try tmp.dir.symLink(testing.io, "../outside/missing", "share/to-missing", .{});
     for ([_]struct { []const u8, Status }{
         .{ "missing", .noent },
         .{ "file/sub", .notdir },
         .{ "out/present", .acces },
         .{ "out/missing", .acces },
         .{ "out/present/missing", .acces },
+        .{ "to-present", .acces },
+        .{ "to-missing", .acces },
     }) |c| {
         const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ share, c[0] });
         defer testing.allocator.free(p);
