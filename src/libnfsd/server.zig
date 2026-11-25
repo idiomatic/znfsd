@@ -150,35 +150,101 @@ pub const ConnectionOptions = struct {
     /// How long a reply may take to write before the connection is closed,
     /// as when the peer stops reading.
     write_timeout: Io.Duration = .fromSeconds(120),
+    /// How long a record part read, or a new connection's first, may wait
+    /// for its next bytes before the connection is closed, so that peers
+    /// can't hold connections or buffers by announcing records they don't
+    /// send.
+    record_timeout: Io.Duration = .fromSeconds(30),
     /// What the connection counts in, and its calls take buffers from.
     pool: *Pool = &Pool.process,
     /// Told of every call answered.
     observer: ?*const Observer = null,
 };
 
-/// What the connections naming it share, across listeners: a cap on those
-/// accepted, and a budget for their calls' buffers.
+/// What the connections naming it share, across listeners and adopted
+/// connections: caps on those open, and a budget for their calls'
+/// buffers, in all and per address.
 pub const Pool = struct {
-    /// Connections accepted and open at once; more are closed unserved.
-    /// At most half the soft descriptor limit, leaving the rest for files.
+    /// Connections open at once; more are closed unserved. At most half
+    /// the soft descriptor limit, leaving the rest for files.
     max_connections: usize = 1024,
-    open: std.atomic.Value(usize) = .init(0),
+    /// Connections open at once from one address.
+    max_connections_per_address: usize = 128,
     /// Bytes held at once by calls, beyond the small record buffers slots
-    /// keep; a call waits for room, though one alone may exceed it.
+    /// keep. A call waits for room while some call not waiting holds
+    /// bytes, so calls can't all wait on each other.
     max_bytes: usize = 256 * 1024 * 1024,
+    /// Bytes held at once by calls from one address, waited for likewise.
+    max_bytes_per_address: usize = 64 * 1024 * 1024,
     mutex: Io.Mutex = .init,
     room: Io.Condition = .init,
+    open: usize = 0,
     held: usize = 0,
+    /// Of `held`, what calls waiting for room hold.
+    waiting: usize = 0,
+    /// Each address's connections, by `Peer`.
+    peers: std.AutoHashMapUnmanaged(Peer, Share) = .empty,
+    /// What allocated `peers`, while it holds any.
+    peers_gpa: std.mem.Allocator = undefined,
 
     /// Shared by connections whose options name no other pool.
     pub var process: Pool = .{};
 
-    /// Counts in a connection, unless as many as allowed are open.
-    fn admit(p: *Pool) bool {
-        const cap = @min(p.max_connections, descriptorCap());
-        var n = p.open.load(.monotonic);
-        while (n < cap) n = p.open.cmpxchgWeak(n, n + 1, .monotonic, .monotonic) orelse return true;
-        return false;
+    /// One address's part of a pool.
+    const Share = struct {
+        open: usize = 0,
+        held: usize = 0,
+        waiting: usize = 0,
+    };
+
+    const Refusal = error{ TooManyConnections, TooManyFromAddress, OutOfMemory };
+
+    /// Counts in a connection from `peer`, unless as many as allowed are
+    /// open, in all or from it.
+    fn admit(p: *Pool, io: Io, gpa: std.mem.Allocator, peer: ?Peer) (Refusal || Io.Cancelable)!void {
+        try p.mutex.lock(io);
+        defer p.mutex.unlock(io);
+        if (p.open >= @min(p.max_connections, descriptorCap())) return error.TooManyConnections;
+        if (peer) |key| {
+            if (p.peers.count() == 0) p.peers_gpa = gpa;
+            const entry = entry: {
+                // See `Slot` on allocating with cancelation blocked.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                break :entry try p.peers.getOrPut(p.peers_gpa, key);
+            };
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            if (entry.value_ptr.open >= p.max_connections_per_address) {
+                p.forgetIdle(io, key);
+                return error.TooManyFromAddress;
+            }
+            entry.value_ptr.open += 1;
+        }
+        p.open += 1;
+    }
+
+    /// Counts out a connection `admit` counted in, which holds nothing.
+    fn leave(p: *Pool, io: Io, peer: ?Peer) void {
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        p.open -= 1;
+        const key = peer orelse return;
+        p.peers.getPtr(key).?.open -= 1;
+        p.forgetIdle(io, key);
+    }
+
+    /// Drops `key`'s share once it has no connections.
+    fn forgetIdle(p: *Pool, io: Io, key: Peer) void {
+        const s = p.peers.getPtr(key).?;
+        if (s.open != 0) return;
+        std.debug.assert(s.held == 0);
+        _ = p.peers.remove(key);
+        if (p.peers.count() == 0) {
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            p.peers.deinit(p.peers_gpa);
+            p.peers = .empty;
+        }
     }
 
     fn descriptorCap() usize {
@@ -186,31 +252,68 @@ pub const Pool = struct {
         return std.math.cast(usize, limit.cur / 2) orelse std.math.maxInt(usize);
     }
 
-    /// Waits for room for `bytes`, then holds them.
-    fn reserve(p: *Pool, io: Io, bytes: usize, timeout: Io.Timeout) (Io.Cancelable || Io.Timeout.Error)!void {
+    fn share(p: *Pool, peer: ?Peer) ?*Share {
+        return p.peers.getPtr(peer orelse return null).?;
+    }
+
+    /// Waits for room for `bytes`, then holds them, for a call from `peer`
+    /// already holding `holding`, which count as waiting meanwhile.
+    fn reserve(p: *Pool, io: Io, peer: ?Peer, bytes: usize, holding: usize, timeout: Io.Timeout) (Io.Cancelable || Io.Timeout.Error)!void {
         try p.mutex.lock(io);
         defer p.mutex.unlock(io);
+        // `peers` may grow while this waits, so its entries move.
+        p.waiting += holding;
+        if (p.share(peer)) |s| s.waiting += holding;
+        defer {
+            p.waiting -= holding;
+            if (p.share(peer)) |s| s.waiting -= holding;
+        }
         const deadline = timeout.toDeadline(io);
-        while (p.held != 0 and p.held + bytes > p.max_bytes) try p.room.waitTimeout(io, &p.mutex, deadline);
+        while (p.blocked(peer, bytes)) try p.room.waitTimeout(io, &p.mutex, deadline);
         p.held += bytes;
+        if (p.share(peer)) |s| s.held += bytes;
     }
 
-    /// Holds `bytes` without waiting, for a call already holding some, so
-    /// that calls part read can't wait on each other.
-    fn overdraw(p: *Pool, io: Io, bytes: usize) void {
-        p.mutex.lockUncancelable(io);
-        defer p.mutex.unlock(io);
-        p.held += bytes;
+    /// Whether `bytes` more would exceed a budget that a call not waiting
+    /// holds some of, and so may free.
+    fn blocked(p: *Pool, peer: ?Peer, bytes: usize) bool {
+        if (p.held + bytes > p.max_bytes and p.held > p.waiting) return true;
+        const s = p.share(peer) orelse return false;
+        return s.held + bytes > p.max_bytes_per_address and s.held > s.waiting;
     }
 
-    fn release(p: *Pool, io: Io, bytes: usize) void {
+    fn release(p: *Pool, io: Io, peer: ?Peer, bytes: usize) void {
         if (bytes == 0) return;
         p.mutex.lockUncancelable(io);
         defer p.mutex.unlock(io);
         p.held -= bytes;
+        if (p.share(peer)) |s| s.held -= bytes;
         p.room.broadcast(io);
     }
 };
+
+/// An address as pools count it: IPv4 (IPv4-mapped too) whole, IPv6 by its
+/// /64, which one subscriber typically holds.
+const Peer = [16]u8;
+
+/// The peer `address` counts as, or null for an unspecified one, as
+/// embedders give for other address families.
+fn peerOf(address: net.IpAddress) ?Peer {
+    var key: Peer = @splat(0);
+    switch (address) {
+        .ip4 => |a| {
+            if (std.mem.allEqual(u8, &a.bytes, 0)) return null;
+            key[10..12].* = .{ 0xff, 0xff };
+            key[12..].* = a.bytes;
+        },
+        .ip6 => |a| {
+            if (net.Ip4Address.fromIp6(a)) |v4| return peerOf(.{ .ip4 = v4 });
+            if (std.mem.allEqual(u8, &a.bytes, 0)) return null;
+            key[0..8].* = a.bytes[0..8].*;
+        },
+    }
+    return key;
+}
 
 /// Serves RPC over TCP on `listener` until canceled, one task per connection.
 pub fn serveTcp(
@@ -241,31 +344,30 @@ pub fn serveTcp(
             },
         };
         backoff = .zero;
-        if (!pool.admit()) {
-            log.warn("tcp: {d} connections open, refusing {f}", .{ pool.open.load(.monotonic), stream.socket.address });
+        // Admitted before its task starts, so a flood starts none.
+        const peer = peerOf(stream.socket.address);
+        pool.admit(io, gpa, peer) catch |err| {
             stream.close(io);
+            switch (err) {
+                error.Canceled => return error.Canceled,
+                else => |e| log.warn("tcp: refusing {f}: {t}", .{ stream.socket.address, e }),
+            }
             continue;
-        }
-        connections.concurrent(io, counted, .{ io, gpa, programs, stream, options }) catch |err| {
-            _ = pool.open.fetchSub(1, .monotonic);
+        };
+        connections.concurrent(io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
+            pool.leave(io, peer);
             log.warn("tcp connection: {t}", .{err});
             stream.close(io);
         };
     }
 }
 
-/// Serves a connection, counted among its pool's open ones until it ends.
-fn counted(io: Io, gpa: std.mem.Allocator, programs: []const Program, stream: net.Stream, options: ConnectionOptions) Io.Cancelable!void {
-    defer _ = options.pool.open.fetchSub(1, .monotonic);
-    return serveConnection(io, gpa, programs, stream, options);
-}
-
 /// Record buffers up to this size outlive their calls, for the next, and
 /// aren't counted against the pool.
 const kept_record = 4096;
 
-/// A call's buffers: its record, and room for its reply. Both are sized
-/// and reserved from the pool once the record's length is known, and
+/// A call's buffers: its record, grown and reserved from the pool as its
+/// bytes arrive, and room for its reply, reserved once it's read. Both are
 /// freed when the call ends, but a small record buffer is kept.
 const Slot = struct {
     busy: std.atomic.Value(bool) = .init(false),
@@ -295,13 +397,13 @@ const Slot = struct {
 
     /// Frees the call's buffers but a small record buffer, and returns
     /// what they held to the pool.
-    fn finish(slot: *Slot, io: Io, gpa: std.mem.Allocator, pool: *Pool) void {
+    fn finish(slot: *Slot, io: Io, gpa: std.mem.Allocator, pool: *Pool, peer: ?Peer) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         gpa.free(slot.out);
         slot.out = &.{};
         if (slot.message.capacity > kept_record) slot.message.clearAndFree(gpa);
-        pool.release(io, slot.held);
+        pool.release(io, peer, slot.held);
         slot.held = 0;
     }
 };
@@ -317,6 +419,18 @@ const Stale = error{
     ReplyStalled,
     /// No call was in flight, and no bytes came, for `idle_timeout`.
     Idle,
+    /// A record due took longer than `record_timeout` to send more bytes.
+    RecordStalled,
+};
+
+/// What a connection's reader waits for.
+const Reading = enum(u8) {
+    /// A record's next bytes: one part read, or the connection's first.
+    record,
+    /// The next record, if any.
+    between,
+    /// Room in the pool for a record part read.
+    room,
 };
 
 /// One connection's state, shared by its reader and its calls.
@@ -325,6 +439,7 @@ const Connection = struct {
     gpa: std.mem.Allocator,
     programs: []const Program,
     options: ConnectionOptions,
+    peer: ?Peer,
     ctx: Context,
     stream: net.Stream,
     writer: *Io.Writer,
@@ -333,50 +448,71 @@ const Connection = struct {
     /// When the reply being written began, in awake-clock nanoseconds, or
     /// 0 when none is.
     writing_since: std.atomic.Value(i64) = .init(0),
-    /// When bytes last arrived, in awake-clock nanoseconds.
+    /// When bytes last arrived, or the reader last went back to waiting
+    /// for them, in awake-clock nanoseconds.
     read_at: std.atomic.Value(i64),
+    reading: std.atomic.Value(Reading) = .init(.record),
     /// Calls read and not yet answered.
     in_flight: std.atomic.Value(usize) = .init(0),
     /// Slots not busy.
     free: Io.Semaphore,
     slots: []Slot,
 
-    /// Reads a record into `slot`, first reserving its buffers.
+    /// Reads a record into `slot`, reserving its buffer as bytes arrive.
     fn readRecord(c: *Connection, r: *Io.Reader, slot: *Slot) (Io.Reader.Error || error{ RecordTooLong, OutOfMemory } || Stale || Io.Cancelable)!void {
         slot.message.clearRetainingCapacity();
-        const pool = c.options.pool;
-        var first = true;
-        while (true) : (first = false) {
+        while (true) {
             const header = try r.takeInt(u32, .big);
-            const size = slot.message.items.len + (header & ~rpc.record.last_fragment);
-            if (size > c.options.max_record) return error.RecordTooLong;
-            if (first) {
-                // Room for the reply, and for a record of one fragment.
-                const held = c.options.max_record + recordHeld(@max(size, slot.message.capacity));
-                try c.reserve(held);
-                slot.held = held;
-                try slot.grow(c.io, c.gpa, size);
-            } else if (size > slot.message.capacity) {
-                // More fragments grow the buffer geometrically, so tiny ones
-                // can't make reading quadratic.
-                try slot.grow(c.io, c.gpa, @min(c.options.max_record, @max(size, slot.message.capacity * 2)));
-                const held = c.options.max_record + recordHeld(slot.message.capacity);
-                pool.overdraw(c.io, held - slot.held);
-                slot.held = held;
+            c.reading.store(.record, .monotonic);
+            const end = slot.message.items.len + (header & ~rpc.record.last_fragment);
+            if (end > c.options.max_record) return error.RecordTooLong;
+            while (slot.message.items.len < end) {
+                if (slot.message.items.len == slot.message.capacity) try c.growRecord(slot, end);
+                const more = @min(end, slot.message.capacity) - slot.message.items.len;
+                try r.readSliceAll(slot.message.addManyAsSliceAssumeCapacity(more));
             }
-            try r.readSliceAll(slot.message.addManyAsSliceAssumeCapacity(size - slot.message.items.len));
-            if (header & rpc.record.last_fragment != 0) return;
+            if (header & rpc.record.last_fragment != 0) break;
         }
+        c.reading.store(.between, .monotonic);
+    }
+
+    /// Grows a full record buffer toward `end` bytes, at most doubling
+    /// those that arrived, so the pool holds about what peers send, not
+    /// what they announce; doubling keeps tiny fragments from making
+    /// reading quadratic.
+    fn growRecord(c: *Connection, slot: *Slot, end: usize) (error{OutOfMemory} || Stale || Io.Cancelable)!void {
+        const capacity = @min(end, @max(kept_record, slot.message.items.len * 2));
+        const held = recordHeld(capacity);
+        if (held > slot.held) {
+            // The peer can't send while this waits, so the record's
+            // deadline starts over once it's done.
+            c.reading.store(.room, .monotonic);
+            defer {
+                c.read_at.store(now(c.io), .monotonic);
+                c.reading.store(.record, .monotonic);
+            }
+            try c.reserve(held - slot.held, slot.held);
+            slot.held = held;
+        }
+        try slot.grow(c.io, c.gpa, capacity);
     }
 
     /// Answers the call in `slot`, then frees the slot.
     fn answer(c: *Connection, slot: *Slot) Io.Cancelable!void {
         defer {
-            slot.finish(c.io, c.gpa, c.options.pool);
+            slot.finish(c.io, c.gpa, c.options.pool, c.peer);
             _ = c.in_flight.fetchSub(1, .monotonic);
             slot.busy.store(false, .release);
             c.free.post(c.io);
         }
+        c.reserve(c.options.max_record, slot.held) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => |e| {
+                log.info("tcp: {f}: {t}", .{ c.ctx.from, e });
+                return c.broken();
+            },
+        };
+        slot.held += c.options.max_record;
         slot.allocateReply(c.io, c.gpa, c.options.max_record) catch {
             log.warn("tcp: out of memory", .{});
             return c.broken();
@@ -400,21 +536,26 @@ const Connection = struct {
         const since = c.writing_since.load(.monotonic);
         const at = now(c.io);
         if (since != 0 and at - since > c.options.write_timeout.nanoseconds) return error.ReplyStalled;
-        if (c.in_flight.load(.monotonic) == 0 and at - c.read_at.load(.monotonic) > c.options.idle_timeout.nanoseconds) return error.Idle;
+        const quiet = at - c.read_at.load(.monotonic);
+        switch (c.reading.load(.monotonic)) {
+            .record => if (quiet > c.options.record_timeout.nanoseconds) return error.RecordStalled,
+            .between, .room => if (c.in_flight.load(.monotonic) == 0 and quiet > c.options.idle_timeout.nanoseconds) return error.Idle,
+        }
     }
 
     /// How often a waiting reader checks the connection.
     fn tick(c: *Connection) Io.Timeout {
-        const shortest = @min(c.options.write_timeout.nanoseconds, c.options.idle_timeout.nanoseconds);
+        const o = c.options;
+        const shortest = @min(o.write_timeout.nanoseconds, o.idle_timeout.nanoseconds, o.record_timeout.nanoseconds);
         const nanoseconds = @max(std.time.ns_per_ms, @divTrunc(shortest, 4));
         return .{ .duration = .{ .raw = .fromNanoseconds(nanoseconds), .clock = .awake } };
     }
 
-    /// Waits for room in the pool, checking the connection meanwhile, as
-    /// its own calls may hold the room.
-    fn reserve(c: *Connection, bytes: usize) (Stale || Io.Cancelable)!void {
+    /// Waits for room in the pool for a call holding `holding`, checking
+    /// the connection meanwhile, as its own calls may hold the room.
+    fn reserve(c: *Connection, bytes: usize, holding: usize) (Stale || Io.Cancelable)!void {
         while (true) {
-            c.options.pool.reserve(c.io, bytes, c.tick()) catch |err| switch (err) {
+            c.options.pool.reserve(c.io, c.peer, bytes, holding, c.tick()) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {
                     try c.watch();
@@ -519,7 +660,9 @@ const StreamReader = struct {
 /// Serves RPC over one connected stream (TCP, a Unix socket, vsock) until
 /// the peer closes it or the task is canceled, then closes it. Calls run
 /// concurrently, up to `options.max_calls`. `stream.socket.address` stands
-/// for the peer in export rules and logs.
+/// for the peer in export rules, logs, and the pool's per-address caps,
+/// which an unspecified address escapes; a connection past the pool's
+/// caps is closed unserved.
 pub fn serveConnection(
     io: Io,
     gpa: std.mem.Allocator,
@@ -527,12 +670,37 @@ pub fn serveConnection(
     stream: net.Stream,
     options: ConnectionOptions,
 ) Io.Cancelable!void {
+    const peer = peerOf(stream.socket.address);
+    options.pool.admit(io, gpa, peer) catch |err| {
+        stream.close(io);
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => |e| {
+                log.warn("tcp: refusing {f}: {t}", .{ stream.socket.address, e });
+                return;
+            },
+        }
+    };
+    return serveAdmitted(io, gpa, programs, stream, options, peer);
+}
+
+/// Serves a connection `options.pool` admitted, counted among its open
+/// ones until it ends.
+fn serveAdmitted(
+    io: Io,
+    gpa: std.mem.Allocator,
+    programs: []const Program,
+    stream: net.Stream,
+    options: ConnectionOptions,
+    peer: ?Peer,
+) Io.Cancelable!void {
+    defer options.pool.leave(io, peer);
     defer stream.close(io);
     const slots = gpa.alloc(Slot, @max(1, options.max_calls)) catch return;
     @memset(slots, .{});
     defer {
         for (slots) |*s| {
-            s.finish(io, gpa, options.pool);
+            s.finish(io, gpa, options.pool, peer);
             s.message.deinit(gpa);
         }
         gpa.free(slots);
@@ -545,6 +713,7 @@ pub fn serveConnection(
         .gpa = gpa,
         .programs = programs,
         .options = options,
+        .peer = peer,
         .ctx = .{ .io = io, .from = stream.socket.address, .protocol = .tcp, .observer = options.observer },
         .stream = stream,
         .writer = &writer.interface,
@@ -559,7 +728,7 @@ pub fn serveConnection(
     while (true) {
         const slot = c.takeSlot() catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.Idle => {
+            error.Idle, error.RecordStalled => {
                 log.info("tcp: {f}: {t}", .{ c.ctx.from, err });
                 break;
             },
@@ -570,7 +739,7 @@ pub fn serveConnection(
             },
         };
         c.readRecord(&reader.interface, slot) catch |err| {
-            slot.finish(io, gpa, options.pool);
+            slot.finish(io, gpa, options.pool, peer);
             slot.busy.store(false, .release);
             c.free.post(io);
             const cause = switch (err) {
@@ -580,7 +749,7 @@ pub fn serveConnection(
             switch (cause) {
                 error.Canceled => return error.Canceled,
                 error.EndOfStream => {},
-                error.Idle => log.info("tcp: {f}: {t}", .{ c.ctx.from, cause }),
+                error.Idle, error.RecordStalled => log.info("tcp: {f}: {t}", .{ c.ctx.from, cause }),
                 error.ReplyStalled => {
                     log.warn("tcp: {f}: {t}", .{ c.ctx.from, cause });
                     c.broken();
@@ -595,6 +764,7 @@ pub fn serveConnection(
     }
     // The peer is gone or misbehaved; let calls already read finish, unless
     // their replies stall.
+    c.reading.store(.between, .monotonic);
     for (slots) |_| _ = c.takeSlot() catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {
@@ -748,11 +918,210 @@ test "serve over UDP and TCP on loopback" {
 
 /// A connected pair of Unix stream sockets, as `Stream`s.
 fn testPair() ![2]net.Stream {
+    return testPairFrom(.{ .ip4 = .unspecified(0) });
+}
+
+/// A connected pair of Unix stream sockets, as `Stream`s whose peer is
+/// `address`.
+fn testPairFrom(address: net.IpAddress) ![2]net.Stream {
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
     var pair: [2]net.Stream = undefined;
-    for (&pair, fds) |*s, fd| s.* = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .unspecified(0) } } };
+    for (&pair, fds) |*s, fd| s.* = .{ .socket = .{ .handle = fd, .address = address } };
     return pair;
+}
+
+fn testAddress(text: []const u8) net.IpAddress {
+    return net.IpAddress.parse(text, 0) catch unreachable;
+}
+
+/// Waits up to 5 s for the server to close `stream`'s other end, failing
+/// on any byte.
+fn expectClosed(stream: net.Stream) !void {
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    var byte: [1]u8 = undefined;
+    var data: [1][]u8 = .{&byte};
+    const closed = try testing.io.operateTimeout(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, timeout);
+    try testing.expectEqual(0, (try closed.net_read).data_len);
+}
+
+/// Sends `call` on `stream` and reads its reply into `reply`.
+fn roundTrip(stream: net.Stream, call: []const u8, reply: *std.ArrayList(u8)) !void {
+    const io = testing.io;
+    var write_buf: [128]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try rpc.record.write(&writer.interface, call);
+    try writer.interface.flush();
+    var read_buf: [128]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    try rpc.record.read(&reader.interface, testing.allocator, reply, 4096);
+}
+
+test "peers count IPv4 whole, IPv6 by /64, and unspecified addresses not at all" {
+    try testing.expectEqual(peerOf(testAddress("10.0.0.1")), peerOf(testAddress("::ffff:10.0.0.1")));
+    try testing.expect(!std.meta.eql(peerOf(testAddress("10.0.0.1")), peerOf(testAddress("10.0.0.2"))));
+    try testing.expectEqual(peerOf(testAddress("2001:db8::1")), peerOf(testAddress("2001:db8::ffff:1")));
+    try testing.expect(!std.meta.eql(peerOf(testAddress("2001:db8::1")), peerOf(testAddress("2001:db8:0:1::1"))));
+    try testing.expectEqual(null, peerOf(testAddress("0.0.0.0")));
+    try testing.expectEqual(null, peerOf(testAddress("::")));
+}
+
+test "records announced but not sent hold no pool bytes" {
+    const io = testing.io;
+    testing.log_level = .err; // the closings are logged
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    // Scaled down: room for 16 records, as 256 MiB is for 1 MiB ones.
+    const max_record: usize = 64 * 1024;
+    var pool: Pool = .{ .max_bytes = 16 * max_record };
+    const options: ConnectionOptions = .{ .max_record = max_record, .pool = &pool };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    // Strangers, each announcing a large fragment and sending no more.
+    var strangers: [17]net.Stream = undefined;
+    for (&strangers, 0..) |*s, i| {
+        var text_buf: [16]u8 = undefined;
+        const pair = try testPairFrom(testAddress(try std.fmt.bufPrint(&text_buf, "10.0.0.{d}", .{i + 1})));
+        s.* = pair[1];
+        try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
+        var header: [4]u8 = undefined;
+        std.mem.writeInt(u32, &header, @intCast(max_record - 8), .big);
+        var write_buf: [16]u8 = undefined;
+        var writer = s.writer(io, &write_buf);
+        try writer.interface.writeAll(&header);
+        try writer.interface.flush();
+    }
+    defer for (strangers) |s| s.close(io);
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(0, @atomicLoad(usize, &pool.held, .monotonic));
+
+    // So a client's call is answered.
+    const client = try testPairFrom(testAddress("10.0.1.1"));
+    defer client[1].close(io);
+    try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, client[0], options });
+    var call_buf: [64]u8 = undefined;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    try roundTrip(client[1], encodeCall(&call_buf, 400000, 1, 1, "art\x00"), &reply);
+    try testing.expectEqualStrings("art\x00", reply.items[24..]);
+}
+
+test "a record whose next bytes don't come is closed, as is a silent connection" {
+    const io = testing.io;
+    testing.log_level = .err; // the closings are logged
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    var pool: Pool = .{};
+    const options: ConnectionOptions = .{ .max_record = 64 * 1024, .record_timeout = .fromMilliseconds(100), .pool = &pool };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    const silent = try testPair();
+    defer silent[1].close(io);
+    try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, silent[0], options });
+
+    // A call answered, then part of a record.
+    const partial = try testPair();
+    defer partial[1].close(io);
+    try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, partial[0], options });
+    var call_buf: [64]u8 = undefined;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    // Between records, the deadline doesn't apply.
+    try roundTrip(partial[1], encodeCall(&call_buf, 400000, 1, 1, "art\x00"), &reply);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try roundTrip(partial[1], encodeCall(&call_buf, 400000, 1, 1, "art\x00"), &reply);
+    var write_buf: [64]u8 = undefined;
+    var writer = partial[1].writer(io, &write_buf);
+    try writer.interface.writeInt(u32, rpc.record.last_fragment | 32 * 1024, .big);
+    try writer.interface.splatByteAll('x', 8 * 1024);
+    try writer.interface.flush();
+
+    try expectClosed(silent[1]);
+    try expectClosed(partial[1]);
+    group.await(io) catch {};
+    try testing.expectEqual(0, pool.held);
+    try testing.expectEqual(0, pool.open);
+}
+
+test "connections from one address are capped, IPv6 by /64" {
+    const io = testing.io;
+    testing.log_level = .err; // the refusals are logged
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    var pool: Pool = .{ .max_connections_per_address = 1 };
+    const options: ConnectionOptions = .{ .max_record = 4096, .pool = &pool };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    var call_buf: [64]u8 = undefined;
+    const call = encodeCall(&call_buf, 400000, 1, 1, "art\x00");
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+
+    // Each first connection is served, and stays open.
+    var firsts: [2]net.Stream = undefined;
+    defer for (firsts) |s| s.close(io);
+    for (&firsts, [_][]const u8{ "10.0.0.1", "2001:db8::1" }) |*s, text| {
+        const pair = try testPairFrom(testAddress(text));
+        s.* = pair[1];
+        try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
+        try roundTrip(s.*, call, &reply);
+    }
+    // Others from the same addresses are closed unserved; another isn't.
+    for ([_][]const u8{ "::ffff:10.0.0.1", "2001:db8::2", "10.0.0.2" }, [_]bool{ false, false, true }) |text, served| {
+        const pair = try testPairFrom(testAddress(text));
+        defer pair[1].close(io);
+        try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
+        if (served) try roundTrip(pair[1], call, &reply) else try expectClosed(pair[1]);
+    }
+}
+
+test "calls from one address wait for its room, not others'" {
+    const io = testing.io;
+    // Procedure 1 waits briefly for procedure 2, which, from the same
+    // address, can't run until 1 returns its buffers.
+    const Gate = struct {
+        open: Io.Event = .unset,
+
+        fn handle(ptr: *anyopaque, ctx: Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
+            _ = results;
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            switch (call.proc) {
+                1 => gate.open.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch return .system_err,
+                2 => gate.open.set(ctx.io),
+                else => return .proc_unavail,
+            }
+            return .success;
+        }
+    };
+    for ([_][]const u8{ "10.0.0.1", "10.0.0.2" }, [_]rpc.AcceptStat{ .system_err, .success }) |second, stat| {
+        var gate: Gate = .{};
+        const programs = [_]Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &gate, .handle = Gate.handle }};
+        var pool: Pool = .{ .max_bytes_per_address = 4096 };
+        const options: ConnectionOptions = .{ .max_record = 4096, .pool = &pool };
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        var streams: [2]net.Stream = undefined;
+        defer for (streams) |s| s.close(io);
+        for (&streams, [_][]const u8{ "10.0.0.1", second }) |*s, text| {
+            const pair = try testPairFrom(testAddress(text));
+            s.* = pair[1];
+            try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
+        }
+        var call_buf: [64]u8 = undefined;
+        var write_buf: [128]u8 = undefined;
+        var writer = streams[0].writer(io, &write_buf);
+        try rpc.record.write(&writer.interface, encodeCall(&call_buf, 400000, 1, 1, ""));
+        try writer.interface.flush();
+        try io.sleep(.fromMilliseconds(20), .awake);
+        var reply: std.ArrayList(u8) = .empty;
+        defer reply.deinit(testing.allocator);
+        try roundTrip(streams[1], encodeCall(&call_buf, 400000, 1, 2, ""), &reply);
+        var read_buf: [128]u8 = undefined;
+        var reader = streams[0].reader(io, &read_buf);
+        try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+        try testing.expectEqual(@backingInt(stat), acceptStat(reply.items));
+    }
 }
 
 test "a connection answers calls concurrently, replies matched by XID" {

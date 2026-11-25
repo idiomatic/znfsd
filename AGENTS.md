@@ -37,8 +37,9 @@ NFS v3 server daemon with few options and sensible defaults.
 * `--bind`: repeatable; default `0.0.0.0` and `::`
 * Ports: fixed; nfs 2049, mount 20048, stat 32765, lock 32803
 * NLM callbacks: sent in the background, at most 64 at once; clients' ports remembered 30 s; GRANTED_MSG resent at doubling intervals until GRANTED_RES from where it went, or the request repeated; released after five sends, a refusal, or a CANCEL
-* TCP connections: up to 1024 across all listeners, and half the descriptor limit, which starts raised to its hard limit; each up to 16 calls at once; replies in any order, matched by XID; closed when a reply takes over 2 minutes to write, or after 6 minutes idle; accepting backs off while descriptors run out
-* Call buffers: sized to each record, held only while its call runs, from a 256 MiB process-wide budget calls wait on
+* TCP connections, accepted or adopted: up to 1024 in all, half the descriptor limit (which starts raised to its hard limit), and 128 per address; each up to 16 calls at once; replies in any order, matched by XID; closed when a reply takes over 2 minutes to write, a record part read or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle; accepting backs off while descriptors run out
+* Per address: IPv6 by /64, IPv4-mapped as IPv4; an adopted connection's unspecified address counts in no address's caps, as it stands for other address families
+* Call buffers: a record's grows as its bytes arrive, at most doubling them, so announcing a record holds nothing; a reply's is taken once its record is read; both held only while the call runs, from a 256 MiB process-wide budget, 64 MiB per address, that calls wait on while a call not waiting holds some
 * `--socket` default: root `/var/run/znfsd.sock`; else `$XDG_RUNTIME_DIR/znfsd.sock` (Linux), `$TMPDIR/znfsd.sock` (macOS)
 * `--db` default: root `/var/lib/znfsd/znfsd.db` (Linux), `/var/db/znfsd/znfsd.db` (macOS); else `$XDG_STATE_HOME/znfsd/znfsd.db`, `$XDG_STATE_HOME` defaulting to `~/.local/state` (Linux), `~/Library/Application Support/znfsd/znfsd.db` (macOS)
 * `--run-as USER`: drops root after binding low ports, then accesses the host as USER; disables maps; gives USER the database's files, and its directory only if it holds nothing else

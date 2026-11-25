@@ -84,7 +84,6 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 * **Spec ahead of code:** [AGENTS.md](AGENTS.md) states host and `*.domain` matching by forward-confirmed reverse DNS as built; it isn't (see To do).
 * **Names past 1024 bytes** in LOOKUP and other procedures answer GARBAGE_ARGS (`nfs.max_path`), not NAMETOOLONG.
 * **Reply buffers:** every call reserves a full `max_record` reply buffer, even GETATTR; size them per procedure.
-* **Adopted connections** (`serveConnection`) don't count against the connection cap.
 * **Lock limits:** a host at its limit can't take a lock that would merge with its own; splitting a lock can exceed it by one.
 * **Maps:** a stored rule can name a map only the daemon's `--map` provides, so starting without it fails.
 * **CIDR keys** don't mask host bits, so `10.0.0.1/8` and `10.0.0.0/8` are separate rules.
@@ -99,7 +98,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 ### High
 
-* **Header-only records starve every client:** a host outside every export opens ~128 connections, each announcing a 1 MiB fragment and sending nothing more; each reserves ~2 MiB of the 256 MiB pool at once ([server.zig:353](src/libnfsd/server.zig:353)) and holds it until the 6-minute idle timeout; 1024 silent connections take the connection cap the same way. Reserve as bytes arrive, give partial records a short deadline, and cap connections and bytes per address (per /64).
 * **SM_NOTIFY from a shared address drops every lock held from it:** the notice's name is ignored ([nsm.zig:210](src/libnfsd/nsm.zig:210)), so one client behind a NAT, rebooting or lying, frees its neighbors' locks while they think they hold them; FREE_ALL likewise for a guessed name. Release only the names the notice gives, unless the address has one.
 
 ### Medium
@@ -126,6 +124,7 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 * **The web monitor off loopback has no Host check** and exposes the snapshot to the network and to DNS rebinding; on loopback any local user reads what the 0600 control socket withholds; 64 renewed connections keep it unavailable ([web.zig:53](src/znfsd/web.zig:53); read). Always check Host; consider a token.
 * **The control socket doesn't check the peer's UID** (read): with `--socket` in a shared directory, a planted socket can fake the daemon. Check peer credentials both ways.
 * **Threads started while acting inherit the caller's credentials** (latent): none is started today. Assert `acting == null` around spawns.
+* **Many addresses still fill the caps:** per-address caps ([server.zig](src/libnfsd/server.zig)'s `Pool`) bound one host, but 8 addresses (or /64s, which one IPv6 /48 has 65536 of) fill the 1024 connections, each sending one call and then idling 6 minutes, and data actually sent still holds the budget while a record's bytes trickle in under 30 s apart. Consider admitting by export before the idle timeout applies, or a shorter idle for hosts no export admits.
 * **Fuzzing skips the connection code:** nothing exercises `readRecord`, slots, or the pool. Fuzz `serveConnection` with random fragments, asserting the pool empties.
 * **UDP source spoofing defeats owner addresses** (SM_NOTIFY, UNLOCK after TEST, quotas): inherent to AUTH_SYS over UDP; accept as a limit, noted beside [AGENTS.md](AGENTS.md)'s lock-owner line.
 
