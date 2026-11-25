@@ -18,6 +18,7 @@ const Locks = locks_.Locks;
 const Nfs = @import("nfs.zig").Nfs;
 const nsm_ = @import("nsm.zig");
 const callback = @import("callback.zig");
+const quota = @import("quota.zig");
 
 const log = std.log.scoped(.libnfsd);
 
@@ -44,12 +45,14 @@ pub const grant_cookie_len = 8;
 pub const grant_sends = 5;
 
 /// How many blocked requests may wait, granted ones awaiting confirmation
-/// included, so no client can exhaust the server's memory.
-pub const Limits = struct {
-    /// From any one client address.
-    per_host: usize = 64,
-    /// In all.
-    total: usize = 1024,
+/// included, so no client can exhaust the server's memory, nor a few shut
+/// out the rest: twelve addresses at their limit leave the reserve, room
+/// for 64 more with up to 4 each.
+pub const default_limits: quota.Limits = .{
+    .per_address = 64,
+    .total = 1024,
+    .reserve = 256,
+    .reserve_each = 4,
 };
 
 pub const Proc = enum(u32) {
@@ -160,7 +163,7 @@ pub const Nlm = struct {
     nfs: *Nfs,
     locks: *Locks,
     nsm: *nsm_.Nsm,
-    limits: Limits = .{},
+    limits: quota.Limits = default_limits,
     /// Until this time on the awake clock, in nanoseconds, only reclaims
     /// are granted; 0 before any restart.
     grace_end: std.atomic.Value(i64) = .init(0),
@@ -480,20 +483,21 @@ pub const Nlm = struct {
     fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, lock: LockArgs, address: net.IpAddress) !void {
         var from_buf: [64]u8 = undefined;
         const from = nsm_.addressText(address, &from_buf);
+        const peer = quota.peerOf(address);
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
-        var from_host: usize = 0;
+        var from_peer: usize = 0;
         for (n.waiters.items) |*w| {
             var buf: [64]u8 = undefined;
             const owner = w.owner(&buf);
             if (std.meta.eql(w.file, file) and owner.eql(lock.owner(from)) and std.meta.eql(w.lock.range(), lock.range())) return;
-            if (std.mem.eql(u8, owner.address, from)) from_host += 1;
+            if (peer != null and std.meta.eql(quota.peerOf(w.address), peer)) from_peer += 1;
         }
         for (n.grants.items) |*g| {
-            var buf: [64]u8 = undefined;
-            if (std.mem.eql(u8, g.waiter.owner(&buf).address, from)) from_host += 1;
+            if (peer != null and std.meta.eql(quota.peerOf(g.waiter.address), peer)) from_peer += 1;
         }
-        if (from_host >= n.limits.per_host or n.waiters.items.len + n.grants.items.len >= n.limits.total) return error.TooManyWaiters;
+        const held: ?usize = if (peer != null) from_peer else null;
+        if (!n.limits.admits(n.waiters.items.len + n.grants.items.len, held)) return error.TooManyWaiters;
         try n.waiters.ensureUnusedCapacity(n.gpa, 1);
         var owned: Waiter = .{
             .file = file,
@@ -1210,9 +1214,9 @@ test "limits refuse with denied_nolocks" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    f.locks.limits = .{ .per_host = 2, .total = 3 };
-    f.nlm.limits = .{ .per_host = 1, .total = 2 };
-    f.status.limits = .{ .per_address = 2, .total = 16 };
+    f.locks.limits = .{ .per_address = 2, .total = 3, .reserve = 0, .reserve_each = 0 };
+    f.nlm.limits = .{ .per_address = 1, .total = 2, .reserve = 0, .reserve_each = 0 };
+    f.status.limits = .{ .per_address = 2, .total = 16, .reserve = 0, .reserve_each = 0 };
     const skynet: server.Context = .{ .io = io, .from = try .parse("127.0.0.66", 9), .protocol = .tcp };
     const hal: server.Context = .{ .io = io, .from = try .parse("127.0.0.12", 9), .protocol = .tcp };
     const art: server.Context = .{ .io = io, .from = try .parse("127.0.0.11", 9), .protocol = .tcp };
@@ -1234,7 +1238,7 @@ test "limits refuse with denied_nolocks" {
     try testing.expectEqual(2, f.nlm.waiters.items.len);
 
     // Monitored names, per address.
-    f.locks.limits = .{};
+    f.locks.limits = locks_.default_limits;
     try testing.expectEqual(2, try f.nlm.releaseHost(io, "skynet"));
     try testing.expectEqual(Stat.granted, try f.run(skynet, .lock, (Request{ .who = "skynet1", .svid = 1, .offset = 30, .len = 1 }).lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.granted, try f.run(skynet, .lock, (Request{ .who = "skynet2", .svid = 1, .offset = 40, .len = 1 }).lockArgs(&a, &f.handle)));

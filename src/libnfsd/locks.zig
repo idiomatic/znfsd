@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const quota = @import("quota.zig");
 
 /// A file, by filesystem ID and inode.
 pub const File = struct {
@@ -93,27 +94,30 @@ pub const Lock = struct {
     range: Range,
 };
 
-/// How many locks may be held, so no client can exhaust the server's memory.
-pub const Limits = struct {
-    /// From any one client address.
-    per_host: usize = 4096,
-    /// In all.
-    total: usize = 32768,
+/// How many locks may be held, so no client can exhaust the server's
+/// memory (at most about 2 KiB each), nor a few lock out the rest: twelve
+/// addresses at their limit leave the reserve, room for 256 more holding
+/// up to 32 each.
+pub const default_limits: quota.Limits = .{
+    .per_address = 2048,
+    .total = 32768,
+    .reserve = 8192,
+    .reserve_each = 32,
 };
 
 pub const Locks = struct {
     gpa: std.mem.Allocator,
-    limits: Limits = .{},
+    limits: quota.Limits = default_limits,
     mutex: Io.Mutex = .init,
     /// Each file's locks, owning their owners' strings; no file's list is
     /// empty. An owner's locks on a file never overlap.
     files: std.AutoHashMapUnmanaged(File, std.ArrayList(Lock)) = .empty,
     /// How many locks are held in all, under each host name, from each
-    /// address, and under each name from each address; the maps own their
-    /// keys, and hold no zeros.
+    /// peer (`quota.Peer`), and under each name from each address; the maps
+    /// own their keys, and hold no zeros.
     count: usize = 0,
     by_name: std.StringHashMapUnmanaged(usize) = .empty,
-    by_address: std.StringHashMapUnmanaged(usize) = .empty,
+    by_peer: std.AutoHashMapUnmanaged(quota.Peer, usize) = .empty,
     by_host: std.HashMapUnmanaged(At, usize, At.Context, std.hash_map.default_max_load_percentage) = .empty,
 
     pub const Error = error{TooManyLocks} || std.mem.Allocator.Error || Io.Cancelable;
@@ -129,11 +133,10 @@ pub const Locks = struct {
             list.deinit(l.gpa);
         }
         l.files.deinit(l.gpa);
-        inline for (.{ &l.by_name, &l.by_address }) |counts| {
-            var keys = counts.keyIterator();
-            while (keys.next()) |k| l.gpa.free(k.*);
-            counts.deinit(l.gpa);
-        }
+        var names = l.by_name.keyIterator();
+        while (names.next()) |k| l.gpa.free(k.*);
+        l.by_name.deinit(l.gpa);
+        l.by_peer.deinit(l.gpa);
         var keys = l.by_host.keyIterator();
         while (keys.next()) |k| l.freeAt(k.*);
         l.by_host.deinit(l.gpa);
@@ -157,11 +160,9 @@ pub const Locks = struct {
     /// Makes room to count one more of `owner`'s locks.
     fn reserve(l: *Locks, owner: Owner) std.mem.Allocator.Error!void {
         try l.by_name.ensureUnusedCapacity(l.gpa, 1);
-        try l.by_address.ensureUnusedCapacity(l.gpa, 1);
+        try l.by_peer.ensureUnusedCapacity(l.gpa, 1);
         const name = if (l.by_name.contains(owner.host)) null else try l.gpa.dupe(u8, owner.host);
         errdefer if (name) |x| l.gpa.free(x);
-        const address = if (l.by_address.contains(owner.address)) null else try l.gpa.dupe(u8, owner.address);
-        errdefer if (address) |x| l.gpa.free(x);
         try l.by_host.ensureUnusedCapacity(l.gpa, 1);
         if (!l.by_host.contains(owner.at())) {
             const host = try l.gpa.dupe(u8, owner.host);
@@ -169,28 +170,34 @@ pub const Locks = struct {
             l.by_host.putAssumeCapacityNoClobber(.{ .host = host, .address = try l.gpa.dupe(u8, owner.address) }, 0);
         }
         if (name) |x| l.by_name.putAssumeCapacityNoClobber(x, 0);
-        if (address) |x| l.by_address.putAssumeCapacityNoClobber(x, 0);
+        if (quota.peerOfText(owner.address)) |p| {
+            const gop = l.by_peer.getOrPutAssumeCapacity(p);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+        }
     }
 
     /// Counts a lock added, after `reserve`.
     fn counted(l: *Locks, owner: Owner) void {
         l.count += 1;
         l.by_name.getPtr(owner.host).?.* += 1;
-        l.by_address.getPtr(owner.address).?.* += 1;
+        if (quota.peerOfText(owner.address)) |p| l.by_peer.getPtr(p).?.* += 1;
         l.by_host.getPtr(owner.at()).?.* += 1;
     }
 
     /// Counts a lock removed, or none after `reserve`.
     fn uncounted(l: *Locks, owner: Owner, n: usize) void {
         l.count -= n;
-        inline for (.{ .{ &l.by_name, owner.host }, .{ &l.by_address, owner.address } }) |pair| {
-            const entry = pair[0].getEntry(pair[1]).?;
-            entry.value_ptr.* -= n;
-            if (entry.value_ptr.* == 0) {
-                const key = entry.key_ptr.*;
-                pair[0].removeByPtr(entry.key_ptr);
-                l.gpa.free(key);
-            }
+        const named = l.by_name.getEntry(owner.host).?;
+        named.value_ptr.* -= n;
+        if (named.value_ptr.* == 0) {
+            const key = named.key_ptr.*;
+            l.by_name.removeByPtr(named.key_ptr);
+            l.gpa.free(key);
+        }
+        if (quota.peerOfText(owner.address)) |p| {
+            const from = l.by_peer.getEntry(p).?;
+            from.value_ptr.* -= n;
+            if (from.value_ptr.* == 0) l.by_peer.removeByPtr(from.key_ptr);
         }
         const entry = l.by_host.getEntry(owner.at()).?;
         entry.value_ptr.* -= n;
@@ -223,13 +230,13 @@ pub const Locks = struct {
 
     /// Takes the lock unless another owner's conflicts; returns whether it
     /// was taken. The owner's own locks over the range are replaced. Fails
-    /// with `TooManyLocks` at the owner's address's limit, or the total.
+    /// with `TooManyLocks` past `limits`.
     pub fn acquire(l: *Locks, io: Io, file: File, owner: Owner, exclusive: bool, range: Range) Error!bool {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         if (l.conflictLocked(file, owner, exclusive, range) != null) return false;
-        if (l.count >= l.limits.total or (l.by_address.get(owner.address) orelse 0) >= l.limits.per_host)
-            return error.TooManyLocks;
+        const held = if (quota.peerOfText(owner.address)) |p| l.by_peer.get(p) orelse 0 else null;
+        if (!l.limits.admits(l.count, held)) return error.TooManyLocks;
 
         // Everything that can fail comes first: the new lock, and a spare
         // for splitting one the range falls inside.
@@ -510,7 +517,7 @@ test "limits, per address and in all" {
     const io = testing.io;
     var l: Locks = .init(testing.allocator);
     defer l.deinit();
-    l.limits = .{ .per_host = 2, .total = 3 };
+    l.limits = .{ .per_address = 2, .total = 3, .reserve = 0, .reserve_each = 0 };
     try testing.expect(try l.acquire(io, file_a, hal, true, .fromLength(0, 10)));
     try testing.expect(try l.acquire(io, file_b, hal, true, .fromLength(0, 10)));
     try testing.expectError(error.TooManyLocks, l.acquire(io, file_a, hal, true, .fromLength(20, 10)));
@@ -521,16 +528,38 @@ test "limits, per address and in all" {
     try testing.expectEqual(3, try l.releaseHost(io, "hal"));
     try testing.expectEqual(0, l.files.count());
     try testing.expectEqual(0, l.by_name.count());
-    try testing.expectEqual(0, l.by_address.count());
+    try testing.expectEqual(0, l.by_peer.count());
     try testing.expectEqual(0, l.by_host.count());
     try testing.expect(try l.acquire(io, file_a, art, true, .fromLength(20, 10)));
+}
+
+test "IPv6 counts by /64, and a few addresses leave the reserve to the rest" {
+    const io = testing.io;
+    var l: Locks = .init(testing.allocator);
+    defer l.deinit();
+    l.limits = .{ .per_address = 2, .total = 6, .reserve = 2, .reserve_each = 1 };
+    // One /64's addresses share its limit.
+    const skynet1: Owner = .{ .host = "skynet", .address = "2001:db8::1", .svid = 1, .oh = "s" };
+    const skynet2: Owner = .{ .host = "skynet", .address = "2001:db8::2", .svid = 1, .oh = "s" };
+    const skynet3: Owner = .{ .host = "skynet", .address = "2001:db8:0:1::3", .svid = 1, .oh = "s" };
+    try testing.expect(try l.acquire(io, file_a, skynet1, true, .fromLength(0, 1)));
+    try testing.expect(try l.acquire(io, file_a, skynet2, true, .fromLength(2, 1)));
+    try testing.expectError(error.TooManyLocks, l.acquire(io, file_a, skynet1, true, .fromLength(4, 1)));
+    // Another /64 fills the rest but the reserve, which it can't take.
+    try testing.expect(try l.acquire(io, file_a, skynet3, true, .fromLength(6, 1)));
+    try testing.expect(try l.acquire(io, file_a, skynet3, true, .fromLength(8, 1)));
+    // Holding nothing, hal and art still get one each.
+    try testing.expect(try l.acquire(io, file_b, hal, true, .fromLength(0, 1)));
+    try testing.expectError(error.TooManyLocks, l.acquire(io, file_b, hal, true, .fromLength(2, 1)));
+    try testing.expect(try l.acquire(io, file_b, art, true, .fromLength(4, 1)));
+    try testing.expectEqual(6, l.count);
 }
 
 test "many locks on many files stay quick" {
     const io = testing.io;
     var l: Locks = .init(testing.allocator);
     defer l.deinit();
-    l.limits = .{ .per_host = 1 << 20, .total = 1 << 20 };
+    l.limits = .{ .per_address = 1 << 20, .total = 1 << 20, .reserve = 0, .reserve_each = 0 };
     // Each is its own file's; coalescing and lookups touch only that file's.
     for (0..20000) |i| {
         const f: File = .{ .fsid = @splat(1), .inode = i };

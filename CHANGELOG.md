@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Lock limits count IPv6 addresses by /64, as connection caps do, and keep the last of each total for addresses holding little (8192 locks for those with under 32, 256 blocked requests for those with under 4, and 2048 monitored names for those with none), so a few addresses can no longer fill the lock table for everyone; an address may hold 2048 locks, not 4096. libnfsd's limits are `quota.Limits`, its `per_host` now `per_address`
 * Restart notices go to up to 64 hosts at once, rather than one at a time, and the grace period lasts until 90 seconds after their first round ends (150 seconds at most), so a few silent hosts can no longer hold up real clients' notices past its end; libnfsd's `nsm.notify` takes a `callback.Caller` and marks which hosts answered, and `Nlm.noticesSent` starts the last 90 seconds
 * CREATE UNCHECKED of an existing file truncates it only if the caller may write it or owns it, as WRITE requires, and answers ACCES otherwise, so when znfsd runs unprivileged or with `--run-as`, a client can no longer empty another user's read-only file in a shared directory
 * GRANTED_MSG carries a random cookie of the server's own, not the request's, and GRANTED_RES must return it, so another client sharing the address can't guess the cookie and confirm or refuse the grant

@@ -6,6 +6,7 @@ const Io = std.Io;
 const net = Io.net;
 const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
+const quota = @import("quota.zig");
 
 const log = std.log.scoped(.libnfsd);
 
@@ -292,28 +293,8 @@ pub const Pool = struct {
     }
 };
 
-/// An address as pools count it: IPv4 (IPv4-mapped too) whole, IPv6 by its
-/// /64, which one subscriber typically holds.
-const Peer = [16]u8;
-
-/// The peer `address` counts as, or null for an unspecified one, as
-/// embedders give for other address families.
-fn peerOf(address: net.IpAddress) ?Peer {
-    var key: Peer = @splat(0);
-    switch (address) {
-        .ip4 => |a| {
-            if (std.mem.allEqual(u8, &a.bytes, 0)) return null;
-            key[10..12].* = .{ 0xff, 0xff };
-            key[12..].* = a.bytes;
-        },
-        .ip6 => |a| {
-            if (net.Ip4Address.fromIp6(a)) |v4| return peerOf(.{ .ip4 = v4 });
-            if (std.mem.allEqual(u8, &a.bytes, 0)) return null;
-            key[0..8].* = a.bytes[0..8].*;
-        },
-    }
-    return key;
-}
+const Peer = quota.Peer;
+const peerOf = quota.peerOf;
 
 /// Serves RPC over TCP on `listener` until canceled, one task per connection.
 pub fn serveTcp(
@@ -955,15 +936,6 @@ fn roundTrip(stream: net.Stream, call: []const u8, reply: *std.ArrayList(u8)) !v
     var read_buf: [128]u8 = undefined;
     var reader = stream.reader(io, &read_buf);
     try rpc.record.read(&reader.interface, testing.allocator, reply, 4096);
-}
-
-test "peers count IPv4 whole, IPv6 by /64, and unspecified addresses not at all" {
-    try testing.expectEqual(peerOf(testAddress("10.0.0.1")), peerOf(testAddress("::ffff:10.0.0.1")));
-    try testing.expect(!std.meta.eql(peerOf(testAddress("10.0.0.1")), peerOf(testAddress("10.0.0.2"))));
-    try testing.expectEqual(peerOf(testAddress("2001:db8::1")), peerOf(testAddress("2001:db8::ffff:1")));
-    try testing.expect(!std.meta.eql(peerOf(testAddress("2001:db8::1")), peerOf(testAddress("2001:db8:0:1::1"))));
-    try testing.expectEqual(null, peerOf(testAddress("0.0.0.0")));
-    try testing.expectEqual(null, peerOf(testAddress("::")));
 }
 
 test "records announced but not sent hold no pool bytes" {

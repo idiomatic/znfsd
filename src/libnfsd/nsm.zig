@@ -8,6 +8,7 @@ const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
 const server = @import("server.zig");
 const callback = @import("callback.zig");
+const quota = @import("quota.zig");
 
 pub const prog: u32 = 100024;
 pub const vers: u32 = 1;
@@ -69,17 +70,18 @@ pub const Rebooted = struct {
     call: *const fn (ptr: *anyopaque, io: Io, name: []const u8, address: []const u8) void,
 };
 
-/// How many hosts may be monitored, as each is kept in the store too.
-pub const Limits = struct {
-    /// Names monitored at any one address.
-    per_address: usize = 16,
-    /// In all.
-    total: usize = 16384,
+/// How many hosts may be monitored, as each is kept in the store too:
+/// names per address and in all, the last 2048 for addresses with none.
+pub const default_limits: quota.Limits = .{
+    .per_address = 16,
+    .total = 16384,
+    .reserve = 2048,
+    .reserve_each = 1,
 };
 
 pub const Nsm = struct {
     gpa: std.mem.Allocator,
-    limits: Limits = .{},
+    limits: quota.Limits = default_limits,
     /// This server's state number: odd while up, advanced at each start.
     state: u32,
     store: ?Store = null,
@@ -87,6 +89,8 @@ pub const Nsm = struct {
     mutex: Io.Mutex = .init,
     /// Monitored hosts, owning their strings.
     hosts: std.HashMapUnmanaged(Host, void, Host.Context, std.hash_map.default_max_load_percentage) = .empty,
+    /// How many are monitored from each peer (`quota.Peer`), without zeros.
+    by_peer: std.AutoHashMapUnmanaged(quota.Peer, usize) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, state: u32) Nsm {
         return .{ .gpa = gpa, .state = state };
@@ -96,11 +100,24 @@ pub const Nsm = struct {
         var it = n.hosts.keyIterator();
         while (it.next()) |h| n.free(h.*);
         n.hosts.deinit(n.gpa);
+        n.by_peer.deinit(n.gpa);
     }
 
     fn free(n: *Nsm, h: Host) void {
         n.gpa.free(h.name);
         n.gpa.free(h.address);
+    }
+
+    /// Removes the monitored host `key` points at, which it owns.
+    fn removeLocked(n: *Nsm, key: *Host) void {
+        const owned = key.*;
+        n.hosts.removeByPtr(key);
+        if (quota.peerOfText(owned.address)) |p| {
+            const entry = n.by_peer.getEntry(p).?;
+            entry.value_ptr.* -= 1;
+            if (entry.value_ptr.* == 0) n.by_peer.removeByPtr(entry.key_ptr);
+        }
+        n.free(owned);
     }
 
     pub fn program(n: *Nsm) server.Program {
@@ -117,9 +134,14 @@ pub const Nsm = struct {
         if (n.hosts.contains(host)) return;
         if (!n.fitsLocked(host)) return error.TooManyHosts;
         try n.hosts.ensureUnusedCapacity(n.gpa, 1);
+        try n.by_peer.ensureUnusedCapacity(n.gpa, 1);
         const owned_name = try n.gpa.dupe(u8, name);
         errdefer n.gpa.free(owned_name);
         n.hosts.putAssumeCapacityNoClobber(.{ .name = owned_name, .address = try n.gpa.dupe(u8, host.address) }, {});
+        if (quota.peerOf(address)) |p| {
+            const gop = n.by_peer.getOrPutAssumeCapacity(p);
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
         if (n.store) |s| s.monitor(s.ptr, host);
     }
 
@@ -134,13 +156,8 @@ pub const Nsm = struct {
 
     fn fitsLocked(n: *const Nsm, host: Host) bool {
         if (n.hosts.contains(host)) return true;
-        if (n.hosts.count() >= n.limits.total) return false;
-        var at_address: usize = 0;
-        var it = n.hosts.keyIterator();
-        while (it.next()) |h| {
-            if (std.mem.eql(u8, h.address, host.address)) at_address += 1;
-        }
-        return at_address < n.limits.per_address;
+        const held = if (quota.peerOfText(host.address)) |p| n.by_peer.get(p) orelse 0 else null;
+        return n.limits.admits(n.hosts.count(), held);
     }
 
     /// Whether `name` is monitored at `address`, the only place requests
@@ -168,7 +185,7 @@ pub const Nsm = struct {
     pub fn unmonitor(n: *Nsm, io: Io, host: Host) !void {
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
-        if (n.hosts.fetchRemove(host)) |kv| n.free(kv.key);
+        if (n.hosts.getKeyPtr(host)) |key| n.removeLocked(key);
         if (n.store) |s| s.unmonitor(s.ptr, host);
     }
 
@@ -188,11 +205,7 @@ pub const Nsm = struct {
         defer n.mutex.unlock(io);
         var it = n.hosts.keyIterator();
         while (it.next()) |h| {
-            if (std.mem.eql(u8, h.name, key) or std.mem.eql(u8, h.address, key)) {
-                const owned = h.*;
-                n.hosts.removeByPtr(h);
-                n.free(owned);
-            }
+            if (std.mem.eql(u8, h.name, key) or std.mem.eql(u8, h.address, key)) n.removeLocked(h);
         }
         // Stored ones too, recorded before this start or not.
         if (n.store) |s| s.forget(s.ptr, key);
@@ -485,7 +498,7 @@ test "monitor only so many hosts" {
     const io = testing.io;
     var n: Nsm = .init(testing.allocator, 3);
     defer n.deinit();
-    n.limits = .{ .per_address = 2, .total = 3 };
+    n.limits = .{ .per_address = 2, .total = 3, .reserve = 0, .reserve_each = 0 };
     const skynet: net.IpAddress = try .parse("192.168.213.66", 0);
     try n.monitor(io, "skynet1", skynet);
     try n.monitor(io, "skynet2", skynet);
@@ -517,6 +530,23 @@ test "silent hosts are told of a restart at once, not one after another" {
     const took = start.durationTo(Io.Clock.awake.now(io));
     try testing.expect(took.nanoseconds < 10 * std.time.ns_per_s);
     for (told) |t| try testing.expect(!t);
+}
+
+test "monitored names count IPv6 by /64" {
+    const io = testing.io;
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    n.limits = .{ .per_address = 2, .total = 16, .reserve = 0, .reserve_each = 0 };
+    try n.monitor(io, "skynet1", try .parse("2001:db8::1", 0));
+    try n.monitor(io, "skynet2", try .parse("2001:db8::2", 0));
+    try testing.expectError(error.TooManyHosts, n.monitor(io, "skynet3", try .parse("2001:db8::3", 0)));
+    try n.monitor(io, "skynet3", try .parse("2001:db8:0:1::3", 0));
+    try n.unmonitor(io, .{ .name = "skynet1", .address = "2001:db8::1" });
+    try n.monitor(io, "skynet4", try .parse("2001:db8::4", 0));
+    try n.forget(io, "skynet4");
+    try n.forget(io, "skynet2");
+    try n.forget(io, "skynet3");
+    try testing.expectEqual(0, n.by_peer.count());
 }
 
 test "forget hosts by name or by address" {
