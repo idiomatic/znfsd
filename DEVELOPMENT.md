@@ -19,6 +19,9 @@ Each covers only what changed since the commit it last looked at.
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
 | Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, NLM and NSM, resource limits, the control socket, and the web monitor | 2026-11-24 | `10ea5df` |
+| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [libnfsd's guide](src/libnfsd/README.md), and this file against current behavior and [AGENTS.md](AGENTS.md) | Never | |
+| Interoperability | Connectathon (`cthon04`) and lock recovery (server restart, client crash) from current macOS, Linux, and Windows clients, per [Test tiers](#test-tiers) | Never | |
+| Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers here | Never | |
 
 ## Layout
 
