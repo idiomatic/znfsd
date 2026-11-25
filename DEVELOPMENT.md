@@ -80,6 +80,7 @@ From the code review of `ee622cc` and its fixes; each leaves this list when fixe
 
 ### Low
 
+* **`control.remove` unlinks by path at exit,** so a file swapped in meanwhile is removed; record the socket's inode and check it first.
 * **`mount del HOST PATH` forgets the host's statd monitor** even while it has other mounts or locks; forget it only once none remain.
 * **Spec ahead of code:** [AGENTS.md](AGENTS.md) states host and `*.domain` matching by forward-confirmed reverse DNS as built; it isn't (see To do).
 * **Names past 1024 bytes** in LOOKUP and other procedures answer GARBAGE_ARGS (`nfs.max_path`), not NAMETOOLONG.
