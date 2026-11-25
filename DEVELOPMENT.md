@@ -100,7 +100,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 * **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
-* **One client changes the rule another's handle gets:** the path cache keeps one path per inode ([files.zig:34](src/libnfsd/files.zig:34)), so a file reached by two paths takes the last one's rule. Key paths by export too.
 * **NLM locks ignore ro exports and permissions** ([nlm.zig:392](src/libnfsd/nlm.zig:392); read): a squashed or ro client takes exclusive locks on anything. Require write access for exclusive locks, read for shared.
 * **ro exports get modes changed briefly:** READ's owner override and COMMIT (no `read_only` check) chmod caller-owned files ([nfs.zig:537](src/libnfsd/nfs.zig:537), [nfs.zig:965](src/libnfsd/nfs.zig:965); read). Skip both on ro rules.
 * **GETPORT replies are forgeable:** the XID is always 2 and any source is taken ([portmap.zig:219](src/libnfsd/portmap.zig:219)), redirecting callbacks for 30 s. Random XIDs; check the source.
@@ -125,7 +124,7 @@ Planned, so handles outlive restarts (Humboldt's guests keep no path cache acros
 * Kernel handle: `name_to_handle_at` with flags 0, wherever a handle is made
 * File systems: each export's root and every mount beneath it, by filesystem ID: Linux a descriptor through the mount beneath the export; macOS its `fsid_t`; found at start and on export changes, and rescanned on a miss
 * Handle resolution, confined to the handle's export: the last-known path, cached or stored, if inode and incarnation match; else `open_by_handle_at` (Linux, as root) or `fsgetpath` (macOS), then the file's current path, which, unless deleted, becomes the last-known path; else `NFS3ERR_STALE`
-* Locks, the path cache, and fileid folding: by filesystem ID and inode
+* Locks and fileid folding: by filesystem ID and inode; the path cache by export too
 * Handles survive replugging only at the same export path, and, without kernel handles (Linux HFS+), restarts only through stored paths
 
 ### Deferred

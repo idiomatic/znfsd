@@ -203,7 +203,8 @@ pub const Nfs = struct {
             error.Stale => exportRootPath(n.files, table, io, h, &attr, &out.path_buf) orelse return false,
             error.Canceled, error.ResumeFailed => return false,
         };
-        if (table.match(path, from, null) == null) return false;
+        const match = table.match(path, from, null) orelse return false;
+        if (exportId(match.path) != h.export_id) return false;
         out.file = .{ .fsid = h.fsid, .inode = h.inode };
         out.path_len = path.len;
         return true;
@@ -389,6 +390,9 @@ const Request = struct {
             error.Canceled, error.ResumeFailed => |e| return e,
         };
         const match = r.table.match(path, r.ctx.from, null) orelse return .{ .failed = .acces };
+        // A path now in another export (moved on the server) isn't where
+        // the handle was given; its rules aren't the handle's.
+        if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
         r.map = r.mapOf(match.rule);
         r.root_dev = rootDev(match.path);
         if (r.n.root) {
@@ -602,8 +606,7 @@ const Request = struct {
                 const path = root orelse joined.?;
                 const h: fh.Handle = .fromAttr(exportId(root orelse l.dir.match.path), attr);
                 try entries.append(arena_state.allocator(), .{
-                    .fsid = h.fsid,
-                    .inode = h.inode,
+                    .key = .of(h),
                     .path = try arena_state.allocator().dupe(u8, path),
                 });
                 try r.postOp(attr);
@@ -1720,6 +1723,38 @@ test "look up, get attributes, read, and read links" {
     bogus[24] ^= 0x80;
     d = .init(try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, bogus, "")));
     try testing.expectEqual(Status.stale, try d.enumeration(Status));
+}
+
+test "a file reached through two exports keeps each one's rules" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    // `other/hal` is `share/hal` too, exported read-only.
+    try f.tmp.dir.createDirPath(io, "other");
+    try f.tmp.dir.hardLink("share/hal", f.tmp.dir, "other/hal", io, .{});
+    var other_buf: [sys.max_path]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buf, "{s}/other", .{std.fs.path.dirname(f.root).?});
+    const rules = [_]exports.Rule{ f.rules[0], .{ .path = other, .client = .any, .options = .{ .read_only = true, .squash = f.rules[0].options.squash } } };
+    f.table.rules = &rules;
+
+    const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
+    var args: [sys.max_path + 8]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(other);
+    var d: xdr.Decoder = .init(try f.call(f.mount.program(), 1, w.buffered()));
+    try testing.expectEqual(0, try d.u32_());
+    const other_root = (try d.opaque_(64))[0..fh.size].*;
+    _ = (try f.lookup(other_root, "hal")).ok;
+
+    // Writing through the read-write export's handle still works.
+    var a: Args = .{};
+    const e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(1);
+    try e.enumeration(StableHow.file_sync);
+    try e.opaque_("i");
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
 }
 
 test "hosts no rule covers get ACCES for any handle, stale or not" {

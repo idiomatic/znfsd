@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* The path cache keeps a file's path per export, in memory and in the database (whose `file_handles` rows gain an export ID; older rows serve any export until replaced), and a handle resolves only to a path in its own export, so a file reached through two exports (hard links, say) keeps each one's rules rather than taking whichever was looked up last; libnfsd's `files.Store` takes a `files.Key`
 * Mount records are limited to 256 per address (IPv6 by /64) and 16384 in all, the last 2048 kept for addresses with under 16 (`Mount.limits`), so one host MNTing every subdirectory can no longer grow memory and the database without end; past them, MNT of a path not yet recorded answers SERVERFAULT, and DUMP sends only what fits
 * MOUNT's EXPORT lists only the exports the caller may mount, each with the client of the rule it gets, and DUMP only the caller's own mounts, so `showmount` no longer shows any host every export's rules and every client that mounted
 * MNT and NFS refuse hosts no rule covers with ACCES before resolving anything, so a stranger can no longer make the server run `realpath` as root (which can block on a dead network mount, stalling MOUNT over UDP) or tell stale handles from live ones

@@ -59,7 +59,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * File handles: ≤64 bytes: format version, export ID, filesystem ID (the device number), inode, and generation (0 when unreadable)
 * Acting as callers: as root, each NFS request's thread acts as its caller (after squash and maps); on Linux, with none of root's effective capabilities unless the caller is root, and the request fails if they can't be dropped
 * Paths from clients or handles: opened, stated, read as links, and queried for capacity through descriptors that follow no symbolic link in any component, so none reaches outside its export
-* Handle resolution: the stored last-known path if its device and inode match; else `NFS3ERR_STALE`; NFS renames update stored paths
+* Handle resolution: the stored last-known path, kept per export (a file reached through two keeps each one's rules), if its device and inode match and it lies in the handle's export; else `NFS3ERR_STALE`; NFS renames update stored paths
 * Control: Unix socket at `--socket`, mode 0600; `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else; a peer has 5 s to send its request, and 5 s to take the reply
 * Admin web server: `--web`, default `127.0.0.1:8049`; live activity monitor only, no auth; at most 64 connections at once, each closed after 10 s
 * `activity`: the monitor's snapshot as JSON, from the running daemon

@@ -36,8 +36,8 @@ pub const Error = error{ Sqlite, OutOfMemory };
 
 /// The schema's version, in `PRAGMA user_version`. Version 5 keys rules
 /// and group members by `clientKey`; version 6 keys monitors by name and
-/// address.
-const schema_version = 6;
+/// address; version 7 keys file handles' paths by export too.
+const schema_version = 7;
 const schema =
     \\CREATE TABLE IF NOT EXISTS export_rules (
     \\  path TEXT NOT NULL,
@@ -71,10 +71,11 @@ const schema =
     \\  PRIMARY KEY (name, remote)
     \\);
     \\CREATE TABLE IF NOT EXISTS file_handles (
+    \\  export_id INTEGER NOT NULL,
     \\  fsid TEXT NOT NULL,
     \\  inode INTEGER NOT NULL,
     \\  path TEXT NOT NULL,
-    \\  PRIMARY KEY (fsid, inode)
+    \\  PRIMARY KEY (export_id, fsid, inode)
     \\);
 ;
 
@@ -118,6 +119,8 @@ pub const Db = struct {
         const version = try db.userVersion();
         const old_monitors = version < 6 and try db.hasTable("monitors");
         if (old_monitors) try db.exec("ALTER TABLE monitors RENAME TO monitors_v5");
+        const old_handles = version < 7 and try db.hasTable("file_handles");
+        if (old_handles) try db.exec("ALTER TABLE file_handles RENAME TO file_handles_v6");
         try db.exec(schema);
         if (version < 5) {
             try db.canonicalizeClients("export_rules", "path");
@@ -126,6 +129,14 @@ pub const Db = struct {
         if (old_monitors) {
             try db.exec("INSERT INTO monitors (name, address) SELECT name, address FROM monitors_v5");
             try db.exec("DROP TABLE monitors_v5");
+        }
+        if (old_handles) {
+            // Their exports unknown, older paths serve any export's handle
+            // (`unknown_export`); resolving checks the export, and the
+            // path is stored again under it.
+            try db.exec(std.fmt.comptimePrint("INSERT INTO file_handles (export_id, fsid, inode, path) " ++
+                "SELECT {d}, fsid, inode, path FROM file_handles_v6", .{unknown_export}));
+            try db.exec("DROP TABLE file_handles_v6");
         }
         try db.exec(std.fmt.comptimePrint("PRAGMA user_version = {d}", .{schema_version}));
         try db.exec("COMMIT");
@@ -374,24 +385,18 @@ pub const Db = struct {
     /// Failures only lose that, so they're dropped.
     pub fn filesStore(db: *Db) libnfsd.files.Store {
         const S = struct {
-            fn keys(fsid: [16]u8, inode: u64, fsid_hex: *[32]u8, inode_buf: *[20]u8) [2][]const u8 {
-                fsid_hex.* = std.fmt.bytesToHex(fsid, .lower);
-                return .{ fsid_hex, std.fmt.bufPrint(inode_buf, "{d}", .{inode}) catch unreachable };
-            }
-            fn remember(ptr: *anyopaque, fsid: [16]u8, inode: u64, path: []const u8) void {
+            fn remember(ptr: *anyopaque, key: libnfsd.files.Key, path: []const u8) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                var hex: [32]u8 = undefined;
-                var ino: [20]u8 = undefined;
-                const k = keys(fsid, inode, &hex, &ino);
-                _ = d.run("INSERT INTO file_handles (fsid, inode, path) VALUES (?1, ?2, ?3) " ++
-                    "ON CONFLICT (fsid, inode) DO UPDATE SET path = excluded.path", &.{ k[0], k[1], path }) catch {};
+                var k: HandleKey = undefined;
+                _ = d.run(remember_sql, &(k.texts(key) ++ .{path})) catch {};
             }
-            fn lookup(ptr: *anyopaque, fsid: [16]u8, inode: u64, out: []u8) ?usize {
+            fn lookup(ptr: *anyopaque, key: libnfsd.files.Key, out: []u8) ?usize {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                var hex: [32]u8 = undefined;
-                var ino: [20]u8 = undefined;
-                const k = keys(fsid, inode, &hex, &ino);
-                var stmt = d.prepare("SELECT path FROM file_handles WHERE fsid = ?1 AND inode = ?2", &k) catch return null;
+                var k: HandleKey = undefined;
+                // The export's own path, else one stored before exports were.
+                var stmt = d.prepare(std.fmt.comptimePrint("SELECT path FROM file_handles " ++
+                    "WHERE export_id IN (?1, {d}) AND fsid = ?2 AND inode = ?3 " ++
+                    "ORDER BY export_id = ?1 DESC LIMIT 1", .{unknown_export}), &k.texts(key)) catch return null;
                 defer stmt.finish();
                 if (!(stmt.next() catch return null)) return null;
                 const p = stmt.text(0);
@@ -408,12 +413,34 @@ pub const Db = struct {
         return .{ .ptr = db, .remember = S.remember, .rememberMany = rememberMany, .lookup = S.lookup, .renamePrefix = S.renamePrefix };
     }
 
+    /// The export ID of paths stored before they were kept by export.
+    const unknown_export = -1;
+
+    const remember_sql = "INSERT INTO file_handles (export_id, fsid, inode, path) VALUES (?1, ?2, ?3, ?4) " ++
+        "ON CONFLICT (export_id, fsid, inode) DO UPDATE SET path = excluded.path";
+
+    /// A `files.Key` as the text parameters `?1` to `?3`.
+    const HandleKey = struct {
+        export_id: [10]u8,
+        fsid: [32]u8,
+        inode: [20]u8,
+
+        fn texts(k: *HandleKey, key: libnfsd.files.Key) [3][]const u8 {
+            k.fsid = std.fmt.bytesToHex(key.fsid, .lower);
+            return .{
+                std.fmt.bufPrint(&k.export_id, "{d}", .{key.export_id}) catch unreachable,
+                &k.fsid,
+                std.fmt.bufPrint(&k.inode, "{d}", .{key.inode}) catch unreachable,
+            };
+        }
+    };
+
     /// Stores many paths in one transaction.
     fn rememberMany(ptr: *anyopaque, entries: []const libnfsd.files.Entry) void {
         const d: *Db = @ptrCast(@alignCast(ptr));
         const io = d.io orelse {
             const store = d.filesStore();
-            for (entries) |e| store.remember(d, e.fsid, e.inode, e.path);
+            for (entries) |e| store.remember(d, e.key, e.path);
             return;
         };
         d.batch_mutex.lockUncancelable(io);
@@ -422,11 +449,8 @@ pub const Db = struct {
         defer in_batch = false;
         d.exec("BEGIN IMMEDIATE") catch return;
         for (entries) |e| {
-            var hex: [32]u8 = std.fmt.bytesToHex(e.fsid, .lower);
-            var ino: [20]u8 = undefined;
-            const inode = std.fmt.bufPrint(&ino, "{d}", .{e.inode}) catch unreachable;
-            _ = d.run("INSERT INTO file_handles (fsid, inode, path) VALUES (?1, ?2, ?3) " ++
-                "ON CONFLICT (fsid, inode) DO UPDATE SET path = excluded.path", &.{ &hex, inode, e.path }) catch {
+            var k: HandleKey = undefined;
+            _ = d.run(remember_sql, &(k.texts(e.key) ++ .{e.path})) catch {
                 d.exec("ROLLBACK") catch {};
                 return;
             };
@@ -664,24 +688,60 @@ test "file handle paths persist and move with renamed directories" {
     var db: Db = try .open(path);
     defer db.close();
     const s = db.filesStore();
-    const fsid: [16]u8 = @splat(7);
-    s.remember(s.ptr, fsid, 42, "/srv/a/b");
-    s.remember(s.ptr, fsid, 43, "/srv/ab");
+    const key = struct {
+        fn of(export_id: u32, inode: u64) libnfsd.files.Key {
+            return .{ .export_id = export_id, .fsid = @splat(7), .inode = inode };
+        }
+    }.of;
+    s.remember(s.ptr, key(1, 42), "/srv/a/b");
+    s.remember(s.ptr, key(1, 43), "/srv/ab");
     s.renamePrefix(s.ptr, "/srv/a", "/srv/z");
     var out: [64]u8 = undefined;
-    try testing.expectEqualStrings("/srv/z/b", out[0..s.lookup(s.ptr, fsid, 42, &out).?]);
-    try testing.expectEqualStrings("/srv/ab", out[0..s.lookup(s.ptr, fsid, 43, &out).?]);
-    try testing.expectEqual(null, s.lookup(s.ptr, fsid, 44, &out));
+    try testing.expectEqualStrings("/srv/z/b", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
+    try testing.expectEqualStrings("/srv/ab", out[0..s.lookup(s.ptr, key(1, 43), &out).?]);
+    try testing.expectEqual(null, s.lookup(s.ptr, key(1, 44), &out));
+    // Another export keeps a path of its own.
+    try testing.expectEqual(null, s.lookup(s.ptr, key(2, 42), &out));
+    s.remember(s.ptr, key(2, 42), "/home/b");
+    try testing.expectEqualStrings("/home/b", out[0..s.lookup(s.ptr, key(2, 42), &out).?]);
+    try testing.expectEqualStrings("/srv/z/b", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
 
     // Many at once, in one transaction.
     db.io = testing.io;
     const many = [_]libnfsd.files.Entry{
-        .{ .fsid = fsid, .inode = 50, .path = "/srv/x" },
-        .{ .fsid = fsid, .inode = 42, .path = "/srv/moved" },
+        .{ .key = key(1, 50), .path = "/srv/x" },
+        .{ .key = key(1, 42), .path = "/srv/moved" },
     };
     s.rememberMany.?(s.ptr, &many);
-    try testing.expectEqualStrings("/srv/x", out[0..s.lookup(s.ptr, fsid, 50, &out).?]);
-    try testing.expectEqualStrings("/srv/moved", out[0..s.lookup(s.ptr, fsid, 42, &out).?]);
+    try testing.expectEqualStrings("/srv/x", out[0..s.lookup(s.ptr, key(1, 50), &out).?]);
+    try testing.expectEqualStrings("/srv/moved", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
+}
+
+test "file handle paths stored before exports were serve any export" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/znfsd.db", .{dir}, 0);
+    defer testing.allocator.free(path);
+
+    // A version 6 database's table.
+    var db: Db = try .open(path);
+    try db.exec("DROP TABLE file_handles");
+    try db.exec("CREATE TABLE file_handles (fsid TEXT NOT NULL, inode INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (fsid, inode))");
+    try db.exec("INSERT INTO file_handles VALUES ('07070707070707070707070707070707', 42, '/srv/old')");
+    try db.exec("PRAGMA user_version = 6");
+    db.close();
+
+    db = try .open(path);
+    defer db.close();
+    const s = db.filesStore();
+    var out: [64]u8 = undefined;
+    const key: libnfsd.files.Key = .{ .export_id = 9, .fsid = @splat(7), .inode = 42 };
+    try testing.expectEqualStrings("/srv/old", out[0..s.lookup(s.ptr, key, &out).?]);
+    // The export's own path comes first.
+    s.remember(s.ptr, key, "/srv/new");
+    try testing.expectEqualStrings("/srv/new", out[0..s.lookup(s.ptr, key, &out).?]);
 }
 
 test "options round trip" {

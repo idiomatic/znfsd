@@ -1,27 +1,39 @@
 //! The last-known path of each file handed out, for resolving handles back
-//! to files. A path is trusted only while its inode still matches.
+//! to files. A path is trusted only while its inode still matches. Paths
+//! are kept per export, as a file reached through two exports (hard links,
+//! say) must keep each one's rules.
 
 const std = @import("std");
 const Io = std.Io;
 const fh = @import("fh.zig");
 const sys = @import("sys.zig");
 
-/// A file's path, for storing.
-pub const Entry = struct {
+/// A file as reached through one export: what a path is kept by.
+pub const Key = struct {
+    export_id: u32,
     fsid: [16]u8,
     inode: u64,
+
+    pub fn of(h: fh.Handle) Key {
+        return .{ .export_id = h.export_id, .fsid = h.fsid, .inode = h.inode };
+    }
+};
+
+/// A file's path, for storing.
+pub const Entry = struct {
+    key: Key,
     path: []const u8,
 };
 
 /// Where an embedder keeps paths across restarts, so handles stay valid.
 pub const Store = struct {
     ptr: *anyopaque,
-    remember: *const fn (ptr: *anyopaque, fsid: [16]u8, inode: u64, path: []const u8) void,
+    remember: *const fn (ptr: *anyopaque, key: Key, path: []const u8) void,
     /// Stores many at once, as in one transaction; without it, `remember`
     /// is called for each.
     rememberMany: ?*const fn (ptr: *anyopaque, entries: []const Entry) void = null,
     /// Copies the stored path into `out` and returns its length, if known.
-    lookup: *const fn (ptr: *anyopaque, fsid: [16]u8, inode: u64, out: []u8) ?usize,
+    lookup: *const fn (ptr: *anyopaque, key: Key, out: []u8) ?usize,
     renamePrefix: *const fn (ptr: *anyopaque, old: []const u8, new: []const u8) void,
 };
 
@@ -30,8 +42,6 @@ pub const Files = struct {
     store: ?Store = null,
     mutex: Io.Mutex = .init,
     paths: std.AutoHashMapUnmanaged(Key, []u8) = .empty,
-
-    const Key = struct { fsid: [16]u8, inode: u64 };
 
     /// `ResumeFailed`: the thread couldn't act as the caller again after
     /// using the store, so the request must go no further.
@@ -63,17 +73,13 @@ pub const Files = struct {
         };
     }
 
-    fn key(h: fh.Handle) Key {
-        return .{ .fsid = h.fsid, .inode = h.inode };
-    }
-
     /// Records `path` as where `h`'s file is.
     pub fn remember(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
         {
             // The store can be slow, so the lock isn't held across it.
             try f.lock(io);
             defer f.mutex.unlock(io);
-            const gop = try f.paths.getOrPut(f.gpa, key(h));
+            const gop = try f.paths.getOrPut(f.gpa, Key.of(h));
             if (gop.found_existing) {
                 if (std.mem.eql(u8, gop.value_ptr.*, path)) return;
                 f.gpa.free(gop.value_ptr.*);
@@ -86,7 +92,7 @@ pub const Files = struct {
         if (f.store) |s| {
             // The store is the server's own: never touched as a caller.
             const caller = sys.pause();
-            s.remember(s.ptr, h.fsid, h.inode, path);
+            s.remember(s.ptr, Key.of(h), path);
             try sys.@"resume"(caller);
         }
     }
@@ -100,7 +106,7 @@ pub const Files = struct {
             try f.lock(io);
             defer f.mutex.unlock(io);
             for (entries) |e| {
-                const gop = try f.paths.getOrPut(f.gpa, .{ .fsid = e.fsid, .inode = e.inode });
+                const gop = try f.paths.getOrPut(f.gpa, e.key);
                 if (gop.found_existing) {
                     if (std.mem.eql(u8, gop.value_ptr.*, e.path)) continue;
                     f.gpa.free(gop.value_ptr.*);
@@ -117,14 +123,14 @@ pub const Files = struct {
         const caller = sys.pause();
         if (s.rememberMany) |many| {
             many(s.ptr, changed.items);
-        } else for (changed.items) |e| s.remember(s.ptr, e.fsid, e.inode, e.path);
+        } else for (changed.items) |e| s.remember(s.ptr, e.key, e.path);
         try sys.@"resume"(caller);
     }
 
     pub fn forget(f: *Files, io: Io, h: fh.Handle) (Io.Cancelable || sys.ResumeError)!void {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        if (f.paths.fetchRemove(key(h))) |kv| f.gpa.free(kv.value);
+        if (f.paths.fetchRemove(Key.of(h))) |kv| f.gpa.free(kv.value);
     }
 
     /// After a directory moves from `old` to `new`, moves the cached paths
@@ -154,12 +160,17 @@ pub const Files = struct {
         }
     }
 
-    /// The last-known path of a file, copied into `arena`.
+    /// A last-known path of a file, through any export, copied into
+    /// `arena`, for showing.
     pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: [16]u8, inode: u64) !?[]const u8 {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        const p = f.paths.get(.{ .fsid = fsid, .inode = inode }) orelse return null;
-        return try arena.dupe(u8, p);
+        var it = f.paths.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (k.inode == inode and std.mem.eql(u8, &k.fsid, &fsid)) return try arena.dupe(u8, kv.value_ptr.*);
+        }
+        return null;
     }
 
     pub const ResolveError = error{Stale} || Io.Cancelable || sys.ResumeError;
@@ -170,7 +181,7 @@ pub const Files = struct {
         const cached = cached: {
             try f.lock(io);
             defer f.mutex.unlock(io);
-            const p = f.paths.get(key(h)) orelse break :cached false;
+            const p = f.paths.get(Key.of(h)) orelse break :cached false;
             if (p.len > sys.max_path) return error.Stale;
             @memcpy(out[0..p.len], p);
             out[p.len] = 0;
@@ -180,7 +191,7 @@ pub const Files = struct {
             std.mem.indexOfScalar(u8, out, 0).?
         else if (f.store) |s| lookup: {
             const caller = sys.pause();
-            const found = s.lookup(s.ptr, h.fsid, h.inode, out[0..sys.max_path]);
+            const found = s.lookup(s.ptr, Key.of(h), out[0..sys.max_path]);
             try sys.@"resume"(caller);
             break :lookup found orelse return error.Stale;
         } else return error.Stale;
@@ -204,7 +215,7 @@ test "remember many at once, storing only what changed" {
         singles: usize = 0,
         batches: usize = 0,
         stored: usize = 0,
-        fn remember(ptr: *anyopaque, _: [16]u8, _: u64, _: []const u8) void {
+        fn remember(ptr: *anyopaque, _: Key, _: []const u8) void {
             const c: *@This() = @ptrCast(@alignCast(ptr));
             c.singles += 1;
         }
@@ -213,7 +224,7 @@ test "remember many at once, storing only what changed" {
             c.batches += 1;
             c.stored += entries.len;
         }
-        fn lookup(_: *anyopaque, _: [16]u8, _: u64, _: []u8) ?usize {
+        fn lookup(_: *anyopaque, _: Key, _: []u8) ?usize {
             return null;
         }
         fn rename(_: *anyopaque, _: []const u8, _: []const u8) void {}
@@ -224,20 +235,20 @@ test "remember many at once, storing only what changed" {
     files.store = .{ .ptr = &counting, .remember = Counting.remember, .rememberMany = Counting.many, .lookup = Counting.lookup, .renamePrefix = Counting.rename };
     const fsid: [16]u8 = @splat(3);
     const first = [_]Entry{
-        .{ .fsid = fsid, .inode = 1, .path = "/srv/a" },
-        .{ .fsid = fsid, .inode = 2, .path = "/srv/b" },
+        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 1 }, .path = "/srv/a" },
+        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 2 }, .path = "/srv/b" },
     };
     try files.rememberAll(io, &first);
     const again = [_]Entry{
-        .{ .fsid = fsid, .inode = 1, .path = "/srv/a" },
-        .{ .fsid = fsid, .inode = 2, .path = "/srv/c" },
+        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 1 }, .path = "/srv/a" },
+        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 2 }, .path = "/srv/c" },
     };
     try files.rememberAll(io, &again);
     try files.rememberAll(io, &again);
     try testing.expectEqual(2, counting.batches);
     try testing.expectEqual(3, counting.stored);
     try testing.expectEqual(0, counting.singles);
-    try testing.expectEqualStrings("/srv/c", files.paths.get(.{ .fsid = fsid, .inode = 2 }).?);
+    try testing.expectEqualStrings("/srv/c", files.paths.get(.{ .export_id = 1, .fsid = fsid, .inode = 2 }).?);
 }
 
 test "renaming a directory moves the paths beneath it" {
@@ -253,9 +264,9 @@ test "renaming a directory moves the paths beneath it" {
     try files.remember(io, h(2), "/srv/a/b/c");
     try files.remember(io, h(3), "/srv/ab");
     try files.renamePrefix(io, "/srv/a", "/srv/z");
-    try testing.expectEqualStrings("/srv/a", files.paths.get(.{ .fsid = @splat(0), .inode = 1 }).?);
-    try testing.expectEqualStrings("/srv/z/b/c", files.paths.get(.{ .fsid = @splat(0), .inode = 2 }).?);
-    try testing.expectEqualStrings("/srv/ab", files.paths.get(.{ .fsid = @splat(0), .inode = 3 }).?);
+    try testing.expectEqualStrings("/srv/a", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 1 }).?);
+    try testing.expectEqualStrings("/srv/z/b/c", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 2 }).?);
+    try testing.expectEqualStrings("/srv/ab", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 3 }).?);
 
     // A path grown past the limit is forgotten, not kept to overflow later.
     var deep: [sys.max_path - 8]u8 = @splat('d');
@@ -264,8 +275,8 @@ test "renaming a directory moves the paths beneath it" {
     var long: [256]u8 = @splat('n');
     @memcpy(long[0..5], "/srv/");
     try files.renamePrefix(io, "/srv/z", &long);
-    try testing.expect(files.paths.get(.{ .fsid = @splat(0), .inode = 4 }) == null);
-    try testing.expect(files.paths.get(.{ .fsid = @splat(0), .inode = 2 }) != null);
+    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 4 }) == null);
+    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 2 }) != null);
     var out: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
     try testing.expectError(error.Stale, files.resolve(io, h(4), &out, &attr));
@@ -299,4 +310,19 @@ test "resolve while the inode matches, and go stale after replacement" {
     var now: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
     if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
+}
+
+test "a file keeps a path per export" {
+    const io = testing.io;
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    const in = struct {
+        fn export_(id: u32) fh.Handle {
+            return .{ .export_id = id, .fsid = @splat(0), .inode = 7, .generation = 0 };
+        }
+    }.export_;
+    try files.remember(io, in(1), "/srv/a/hal");
+    try files.remember(io, in(2), "/srv/b/hal");
+    try testing.expectEqualStrings("/srv/a/hal", files.paths.get(.of(in(1))).?);
+    try testing.expectEqualStrings("/srv/b/hal", files.paths.get(.of(in(2))).?);
 }
