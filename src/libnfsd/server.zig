@@ -1222,6 +1222,15 @@ test "calls wait for room in their pool" {
         try call.encode(.init(&w));
         try rpc.record.write(&writer.interface, w.buffered());
         try writer.interface.flush();
+        // Procedure 2 goes only once 1 holds its reply buffer, so 2 is the
+        // one that waits, whichever call's task would run first.
+        if (proc == 1) for (0..1000) |_| {
+            try pool.mutex.lock(io);
+            const held = pool.held;
+            pool.mutex.unlock(io);
+            if (held >= 4096) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.TestUnexpectedResult;
     }
     var read_buf: [128]u8 = undefined;
     var reader = pair[1].reader(io, &read_buf);
