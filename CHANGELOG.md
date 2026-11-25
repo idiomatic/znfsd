@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* MOUNT's EXPORT lists only the exports the caller may mount, each with the client of the rule it gets, and DUMP only the caller's own mounts, so `showmount` no longer shows any host every export's rules and every client that mounted
 * MNT and NFS refuse hosts no rule covers with ACCES before resolving anything, so a stranger can no longer make the server run `realpath` as root (which can block on a dead network mount, stalling MOUNT over UDP) or tell stale handles from live ones
 * MNT of a symbolic link whose target is missing answers ACCES, as for one whose target exists, rather than IO, so a client that can make links in an export can no longer probe which server paths exist
 * A request acting as its caller waits for the path cache's lock as the server, and keeps the caller's groups with the task rather than the thread while paused, so an embedder's `Io` that switches tasks at waits can't run another request, or part of this one, under the wrong identity; debug builds assert that no task starts while acting and that handlers return as the server

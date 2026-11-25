@@ -100,7 +100,6 @@ From the security review of `10ea5df`, each shown by an attack (a scratch test u
 
 * **A `--socket` path over 104 bytes panics** in std's Unix-address conversion, reached from `control.listen`; refuse it with an error.
 * **FREE_ALL never frees NM_LOCK's locks:** it frees only monitored names, and NM_LOCK, which exists for clients without statd, never monitors. Free by name and address whether monitored or not.
-* **MOUNT EXPORT and DUMP answer any host** ([mount.zig:164](src/libnfsd/mount.zig:164), [mount.zig:186](src/libnfsd/mount.zig:186)): every export, rule, and mounted client. Answer only admitted hosts.
 * **Mount records grow without bound:** one host MNTs every subdirectory; past the reply buffer, DUMP fails for everyone ([mount.zig:249](src/libnfsd/mount.zig:249); read). Cap per address and in all.
 * **One client changes the rule another's handle gets:** the path cache keeps one path per inode ([files.zig:34](src/libnfsd/files.zig:34)), so a file reached by two paths takes the last one's rule. Key paths by export too.
 * **NLM locks ignore ro exports and permissions** ([nlm.zig:392](src/libnfsd/nlm.zig:392); read): a squashed or ro client takes exclusive locks on anything. Require write access for exclusive locks, read for shared.

@@ -162,9 +162,12 @@ pub const Mount = struct {
                 }
             },
             .dump => {
+                // Only the caller's own mounts: others' are no business of
+                // its own, and `showmount -a` needs nothing more.
                 try m.mutex.lock(ctx.io);
                 defer m.mutex.unlock(ctx.io);
                 for (m.records.items) |r| {
+                    if (!std.mem.eql(u8, r.host, host)) continue;
                     try e.boolean(true);
                     try e.string(r.host);
                     try e.string(r.path);
@@ -185,20 +188,21 @@ pub const Mount = struct {
             },
             .umntall => try m.unmountAll(ctx.io, host),
             .@"export" => {
+                // Only the exports the caller may mount, each with the
+                // client of the rule it gets, so `showmount -e` and
+                // automounters see what they can use and nothing of others'.
                 var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
                 defer arena_state.deinit();
                 const table = m.currentTable();
                 for (try table.paths(arena_state.allocator())) |path| {
+                    const match = table.match(path, ctx.from, null) orelse continue;
+                    var buf: [max_name]u8 = undefined;
+                    var w: Io.Writer = .fixed(&buf);
+                    try match.rule.client.format(&w);
                     try e.boolean(true);
                     try e.string(path);
-                    for (table.rules) |r| {
-                        if (!std.mem.eql(u8, r.path, path)) continue;
-                        var buf: [max_name]u8 = undefined;
-                        var w: Io.Writer = .fixed(&buf);
-                        try r.client.format(&w);
-                        try e.boolean(true);
-                        try e.string(w.buffered());
-                    }
+                    try e.boolean(true);
+                    try e.string(w.buffered());
                     try e.boolean(false);
                 }
                 try e.boolean(false);
@@ -332,7 +336,10 @@ test "mount, list, and unmount" {
     const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root_buf[0..root_len]});
     defer testing.allocator.free(share);
 
-    const rules = [_]exports.Rule{.{ .path = share, .client = try .parse("10.0.0.0/8"), .options = .{} }};
+    const rules = [_]exports.Rule{
+        .{ .path = share, .client = try .parse("10.0.0.0/8"), .options = .{} },
+        .{ .path = share, .client = try .parse("10.1.0.0/16"), .options = .{} },
+    };
     const table: exports.Table = .{ .rules = &rules };
     var m: Mount = .init(testing.allocator, &table);
     defer m.deinit();
@@ -401,6 +408,9 @@ test "mount, list, and unmount" {
         _ = try d.string(max_path);
     }
     try testing.expectEqual(2, count);
+    // Another host sees none of them.
+    r = try callMount(&m, 3, .dump, "", try net.IpAddress.parse("10.9.9.9", 700), &out);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 
     // UMNT finds MNT's canonical records by any spelling of their paths,
     // even once they're gone.
@@ -419,13 +429,16 @@ test "mount, list, and unmount" {
     _ = try callMount(&m, 3, .umntall, "", lab, &out);
     try testing.expectEqual(0, m.records.items.len);
 
-    // The export list names each export's clients.
-    r = try callMount(&m, 1, .@"export", "", skynet, &out);
+    // The export list names only what the caller may mount, with the
+    // client of the rule it gets; outsiders get an empty one.
+    r = try callMount(&m, 1, .@"export", "", lab, &out);
     d = .init(r);
     try testing.expect(try d.boolean());
     try testing.expectEqualStrings(share, try d.string(max_path));
     try testing.expect(try d.boolean());
-    try testing.expectEqualStrings("10.0.0.0/8", try d.string(max_name));
+    try testing.expectEqualStrings("10.1.0.0/16", try d.string(max_name));
     try testing.expect(!try d.boolean());
     try testing.expect(!try d.boolean());
+    r = try callMount(&m, 1, .@"export", "", skynet, &out);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 }
