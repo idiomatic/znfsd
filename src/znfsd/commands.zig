@@ -97,8 +97,8 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 try c.err.print("znfsd: {s}: not rw, ro, squash=root|all|none, or map=MAP\n", .{word});
                 return 2;
             };
-            if (options.map) |m| if (!try mapExists(c, m)) {
-                try c.err.print("znfsd: map={s}: no such map; add it with map add\n", .{m});
+            if (options.map) |m| if (!try mapStored(c, m)) {
+                try c.err.print("znfsd: map={s}: no such stored map; add it with map add\n", .{m});
                 return 1;
             };
             var w: Io.Writer.Allocating = .init(c.arena);
@@ -234,9 +234,11 @@ fn contains(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// Whether map `name` exists: stored, or the running daemon's own.
-fn mapExists(c: Context, name: []const u8) !bool {
-    if (contains(c.ephemera.maps, name)) return true;
+/// Whether map `name` is stored. A stored rule may name no other: one
+/// naming a running daemon's `--map` would keep the next start without it
+/// from serving, and treating it as unmapped would pass IDs through that
+/// the rule meant to translate.
+fn mapStored(c: Context, name: []const u8) !bool {
     return (try c.db.mapEntries(c.arena, name)).len > 0;
 }
 
@@ -376,11 +378,13 @@ test "rules name only maps that exist, and maps in use stay" {
     try testing.expectEqual(0, try run(c, .@"export", .del, &.{s.dir}));
     try testing.expectEqual(0, try run(c, .map, .del, &.{"art"}));
 
-    // A running daemon's own maps count, and its rules keep stored maps.
+    // A running daemon's own maps don't count, as the next start may lack
+    // them, but its rules keep stored maps.
     var live = c;
     const rule: exports.Rule = .{ .path = "/srv", .client = .any, .options = .{ .map = "hal" } };
     live.ephemera = .{ .maps = &.{"perihelion"}, .rules = &.{rule} };
-    try testing.expectEqual(0, try run(live, .@"export", .add, &.{ s.dir, "*", "map=perihelion" }));
+    try testing.expectEqual(1, try run(live, .@"export", .add, &.{ s.dir, "*", "map=perihelion" }));
+    try testing.expectEqual(0, (try s.db.rules(c.arena, null)).len);
     try testing.expectEqual(0, try run(live, .map, .add, &.{ "hal", "501" }));
     try testing.expectEqual(1, try run(live, .map, .del, &.{"hal"}));
 }
