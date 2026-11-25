@@ -21,7 +21,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * MNT: ACCES unless the path lies, reached without links, inside an export admitting the caller, so it tells nothing of other paths
 * Strangers (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * MOUNT EXPORT and DUMP: only the caller's: exports admitting it, each with its rule's client, and its own mount records
-* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address (IPv6 by /64) and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
+* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
 * READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed
 * Writes: UNSTABLE ones reach storage by COMMIT, others before the reply
 * Owner override (opening an owner's file whatever its mode, by briefly granting the owner read and write): read-write exports only, so nothing changes a read-only export's modes
@@ -39,12 +39,12 @@ NFS v3 server daemon with few options and sensible defaults.
 * Rule matching: the most specific CLIENT wins, whole, without merging: host, longest CIDR, longest `*.domain`, `@GROUP`, `*`
 * Host and `*.domain` CLIENTs: no caller has a name until name matching is built (planned in [DEVELOPMENT.md](DEVELOPMENT.md)), so new rules and groups refuse them, since they'd match no one
 * `--bind`: repeatable; default `0.0.0.0` and `::`
-* Ports: fixed; nfs 2049, mount 20048, stat 32765, lock 32803
+* Ports: fixed, not portmapper-assigned; defaults nfs 2049, mount 20048, stat 32765, lock 32803
 * NLM callbacks: sent in the background, at most 64 at once; clients' ports remembered 30 s; GRANTED_MSG, with a random cookie of the server's own, resent at doubling intervals until GRANTED_RES returns it from where it went, or the request repeated; released after five sends, a refusal, or a CANCEL
 * Outgoing calls (portmapper queries and registrations, NLM and NSM callbacks): random XIDs; replies count only from the address called
 * TCP connections, accepted or adopted: up to 1024 in all, half the descriptor limit (which starts raised to its hard limit), and 128 per address; each up to 16 calls at once; replies in any order, matched by XID; closed when a reply takes over 2 minutes to write, a record part read or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle; accepting backs off while descriptors run out
 * Limit: many addresses can still fill the connection caps (8 at 128 each, or 8 IPv6 /64s, which one /48 has 65536 of), each sending a call and idling 6 minutes, and bytes trickled under 30 s apart hold the budget; telling admitted hosts from strangers there would need export knowledge in the server layer, which serves any program
-* Per address: IPv6 by /64, IPv4-mapped as IPv4; an adopted connection's unspecified address counts in no address's caps, as it stands for other address families
+* Per address, in every per-address cap and limit: IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's, standing for other address families) counts in none
 * Call buffers: a record's grows as its bytes arrive, at most doubling them, so announcing a record holds nothing; a reply's is taken once its record is read, sized by its program's bound for the call (NFS: 1 KiB, plus what READ, READDIR, and READDIRPLUS ask for and READLINK's path), else a whole record's; both held only while the call runs, from a 256 MiB process-wide budget, 64 MiB per address, that calls wait on while a call not waiting holds some
 * `--socket` default: root `/var/run/znfsd.sock`; else `$XDG_RUNTIME_DIR/znfsd.sock` (Linux), `$TMPDIR/znfsd.sock` (macOS)
 * `--db` default: root `/var/lib/znfsd/znfsd.db` (Linux), `/var/db/znfsd/znfsd.db` (macOS); else `$XDG_STATE_HOME/znfsd/znfsd.db`, `$XDG_STATE_HOME` defaulting to `~/.local/state` (Linux), `~/Library/Application Support/znfsd/znfsd.db` (macOS)
@@ -55,8 +55,8 @@ NFS v3 server daemon with few options and sensible defaults.
 * `serve` ephemera: exports, `--group`, and `--map` shadow stored rules, groups, and maps of the same key while serving, without being stored; `--group` and `--map` repeat, one entry each, merging by name
 * Ephemeral export: `PATH[:OPTIONS[:CLIENTS]]`; escape `:` in PATH as `\:`; OPTIONS and CLIENTS comma-separated; CLIENTS defaults to `*`
 * State: SQLite at `--db` (exports, groups, maps, file handles, mount records, statd monitor list, NSM state number); locks aren't stored
-* Lock limits, per address (IPv6 by /64, an unspecified one in none) and in all, the last few of the total kept for addresses holding little, so a few can't shut out the rest: locks 2048 and 32768, the last 8192 for addresses with under 32; blocked requests, granted ones awaiting confirmation included, 64 and 1024, the last 256 for under 4; monitored hosts 16 names and 16384, the last 2048 for addresses with none; past any, `denied_nolocks`; locks counted as a request leaves them, after splitting and joining, so joining is never refused and an UNLOCK splitting one past a limit is; the server undoing its own grant, never
-* Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, 64 at once, dropping each told one unless monitored again since, and grant only lock reclaims from then until ~90 s after the first round of notices ends, at most 150 s in all
+* Lock limits, per address and in all, the last few of the total kept for addresses holding little, so a few can't shut out the rest: locks 2048 and 32768, the last 8192 for addresses with under 32; blocked requests, granted ones awaiting confirmation included, 64 and 1024, the last 256 for under 4; monitored hosts 16 names and 16384, the last 2048 for addresses with none; past any, `denied_nolocks`; locks counted as a request leaves them, after splitting and joining, so joining is never refused and an UNLOCK splitting one past a limit is; the server undoing its own grant, never
+* Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, 64 at once, in up to five rounds 2 s apart for those not answering, dropping each told one, and the rest after the last round, unless monitored again since; and grant only lock reclaims from then until ~90 s after the first round of notices ends, at most 150 s in all
 * NLM access, as Linux's server opens a file to lock it: exclusive locks need write permission and a read-write export, shared ones read permission, TEST either, owners whatever the mode; by the call's AUTH_SYS credentials after squash and maps (anon without them); refused with `NLM4_FAILED`
 * Monitored hosts: keyed by name and address together, each pair notified and released on its own
 * SM_NOTIFY and FREE_ALL: release only what the names they give hold from their address, FREE_ALL whether monitored or not (NM_LOCK's locks never are); SM_NOTIFY's name matches ignoring case, and by first label unless an address literal, and an address with one monitored name releases it whatever's given; a neighbor at the address can still give another's name, which AUTH_SYS can't tell apart
@@ -77,7 +77,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Zig 0.17+
 * I/O: through `std.Io`; libnfsd takes an `Io` from its embedder
 * Identity belongs to the OS thread: libnfsd needs an `Io` that runs a task acting as a caller on one thread with no other task interleaved there; it waits on nothing while acting except as the server (pausing, then resuming, around the wait), and starts no task while acting (asserted)
-* libc: linked; file-system calls `std.Io` lacks go through `std.c` and `std.posix`
+* libc: linked; file-system and identity calls `std.Io` lacks go through `std.c` and `std.posix`, or Linux system calls directly where libc's would act process-wide or don't exist
 * znfsd: `std.Io.Threaded`; revisit `std.Io.Evented` once it supports TCP listen and UDP bind
 
 ## Docs
