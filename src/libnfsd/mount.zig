@@ -136,8 +136,14 @@ pub const Mount = struct {
         if (!m.known(host, path)) try m.insert(host, path);
     }
 
+    /// MNT's error status, for observers; the other procedures have none.
+    fn failure(call: rpc.Call, results: []const u8) ?[]const u8 {
+        if (call.proc != @backingInt(Proc.mnt) or results.len < 4) return null;
+        return @import("nfs.zig").statusName(Status, std.mem.readInt(u32, results[0..4], .big));
+    }
+
     pub fn program(m: *Mount) server.Program {
-        return .{ .prog = prog, .low = 1, .high = 3, .ptr = m, .handle = handle };
+        return .{ .prog = prog, .low = 1, .high = 3, .ptr = m, .handle = handle, .failure = failure };
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {

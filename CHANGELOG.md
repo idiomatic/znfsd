@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* The activity monitor counts NFS errors, MNT's, and NLM refusals as errors, and names them as calls' outcomes, so a client looping on one shows; before, only RPC failures counted
 * znfsd's own messages and its log lines no longer overwrite each other when output goes to a file opened without appending (`> FILE 2>&1`)
 * Windows lists large directories whole: a continued READDIR takes the cookie verifier byte-reversed, as Windows sends it back, rather than answering BAD_COOKIE after the first reply
 * UMNT from a host no rule covers removes its record without resolving the path, so it can't make the server block on a dead network mount

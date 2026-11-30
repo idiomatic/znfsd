@@ -47,6 +47,8 @@ const Recent = struct {
     prog: u32,
     proc: u32,
     reply: std.meta.Tag(libnfsd.rpc.Reply),
+    /// The program's failing status, static.
+    failure: ?[]const u8,
     bytes: usize,
     nanoseconds: u64,
 };
@@ -91,7 +93,7 @@ pub const Activity = struct {
         if (a.procs.getOrPut(a.gpa, .of(call.prog, call.proc))) |gop| {
             if (!gop.found_existing) gop.value_ptr.* = .{};
             gop.value_ptr.calls += 1;
-            if (call.reply != .success and call.reply != .none) gop.value_ptr.errors += 1;
+            if ((call.reply != .success and call.reply != .none) or call.failure != null) gop.value_ptr.errors += 1;
             gop.value_ptr.nanoseconds += call.nanoseconds;
             gop.value_ptr.bytes += call.bytes;
         } else |_| {}
@@ -112,6 +114,7 @@ pub const Activity = struct {
             .prog = call.prog,
             .proc = call.proc,
             .reply = call.reply,
+            .failure = call.failure,
             .bytes = call.bytes,
             .nanoseconds = call.nanoseconds,
         };
@@ -216,7 +219,7 @@ pub const Activity = struct {
                 .client = try arena.dupe(u8, r.client[0..r.client_len]),
                 .program = programName(r.prog),
                 .procedure = procedureName(r.prog, r.proc),
-                .outcome = @tagName(r.reply),
+                .outcome = r.failure orelse @tagName(r.reply),
                 .bytes = r.bytes,
                 .us = r.nanoseconds / 1000,
             };
@@ -279,9 +282,9 @@ test "record calls, by procedure and client, newest first" {
     defer a.deinit();
     const o = a.observer();
     const art: std.Io.net.IpAddress = try .parse("192.168.213.11", 900);
-    o.observe(o.ptr, io, .{ .from = art, .protocol = .tcp, .prog = 100003, .vers = 3, .proc = 6, .reply = .success, .bytes = 4200, .nanoseconds = 30_000 });
-    o.observe(o.ptr, io, .{ .from = art, .protocol = .tcp, .prog = 100003, .vers = 3, .proc = 6, .reply = .success, .bytes = 4200, .nanoseconds = 10_000 });
-    o.observe(o.ptr, io, .{ .from = try .parse("::ffff:192.168.213.2", 1), .protocol = .udp, .prog = 100021, .vers = 4, .proc = 7, .reply = .none, .bytes = 0, .nanoseconds = 5_000 });
+    o.observe(o.ptr, io, .{ .from = art, .protocol = .tcp, .prog = 100003, .vers = 3, .proc = 6, .reply = .success, .failure = null, .bytes = 4200, .nanoseconds = 30_000 });
+    o.observe(o.ptr, io, .{ .from = art, .protocol = .tcp, .prog = 100003, .vers = 3, .proc = 6, .reply = .success, .failure = "acces", .bytes = 4200, .nanoseconds = 10_000 });
+    o.observe(o.ptr, io, .{ .from = try .parse("::ffff:192.168.213.2", 1), .protocol = .udp, .prog = 100021, .vers = 4, .proc = 7, .reply = .none, .failure = null, .bytes = 0, .nanoseconds = 5_000 });
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -289,6 +292,9 @@ test "record calls, by procedure and client, newest first" {
     try testing.expectEqual(3, s.total_calls);
     try testing.expectEqualStrings("READ", s.procedures[0].procedure);
     try testing.expectEqual(20, s.procedures[0].average_us);
+    // A program's own failure counts as an error, and names the outcome.
+    try testing.expectEqual(1, s.procedures[0].errors);
+    try testing.expectEqualStrings("acces", s.recent[1].outcome);
     try testing.expectEqual(2, s.clients.len);
     try testing.expectEqualStrings("LOCK_MSG", s.recent[0].procedure);
     try testing.expectEqualStrings("192.168.213.2", s.recent[0].client);
@@ -309,7 +315,7 @@ test "unknown procedures share a row, and clients are bounded" {
         address.ip6.bytes[14] = @truncate(i >> 8);
         address.ip6.bytes[15] = @truncate(i);
         const prog: u32 = if (i % 2 == 0) 100003 else @intCast(0x40000000 + i);
-        o.observe(o.ptr, io, .{ .from = address, .protocol = .udp, .prog = prog, .vers = 3, .proc = @intCast(1000 + i), .reply = .proc_unavail, .bytes = 0, .nanoseconds = 0 });
+        o.observe(o.ptr, io, .{ .from = address, .protocol = .udp, .prog = prog, .vers = 3, .proc = @intCast(1000 + i), .reply = .proc_unavail, .failure = null, .bytes = 0, .nanoseconds = 0 });
     }
     // An NFS row and a row for everything else.
     try testing.expectEqual(2, a.procs.count());

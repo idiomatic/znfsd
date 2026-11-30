@@ -200,7 +200,21 @@ pub const Nlm = struct {
     }
 
     pub fn program(n: *Nlm) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .failure = failure };
+    }
+
+    /// A synchronous procedure's refusal, after its cookie, for observers;
+    /// `blocked` isn't one.
+    fn failure(call: rpc.Call, results: []const u8) ?[]const u8 {
+        switch (@as(Proc, @fromBackingInt(@intCast(call.proc)))) {
+            .@"test", .lock, .cancel, .unlock, .nm_lock, .share, .unshare => {},
+            else => return null,
+        }
+        var d: xdr.Decoder = .init(results);
+        _ = d.opaque_(max_netobj) catch return null;
+        const code = d.u32_() catch return null;
+        if (code == @backingInt(Stat.blocked)) return null;
+        return @import("nfs.zig").statusName(Stat, code);
     }
 
     /// Starts the grace period after a restart, for clients to reclaim. It
@@ -899,6 +913,21 @@ const Request = struct {
         return .{ .caller_name = r.who, .fh = fh_bytes, .oh = r.who, .svid = r.svid, .offset = r.offset, .len = r.len };
     }
 };
+
+test "observers learn NLM refusals, not blocking, from replies' results" {
+    var results: [16]u8 = undefined;
+    var w: Io.Writer = .fixed(&results);
+    const e: xdr.Encoder = .init(&w);
+    try e.opaque_("c");
+    try e.enumeration(Stat.denied);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.lock), .cred = .none, .verf = .none, .args = &.{} };
+    const failure = (Nlm.program(undefined)).failure.?;
+    try testing.expectEqualStrings("denied", failure(call, w.buffered()).?);
+    std.mem.writeInt(u32, results[8..12], @backingInt(Stat.blocked), .big);
+    try testing.expectEqual(null, failure(call, w.buffered()));
+    std.mem.writeInt(u32, results[8..12], @backingInt(Stat.granted), .big);
+    try testing.expectEqual(null, failure(call, w.buffered()));
+}
 
 test "lock, test, block, unlock, and grace" {
     const io = testing.io;

@@ -31,6 +31,9 @@ pub const Observed = struct {
     vers: u32,
     proc: u32,
     reply: std.meta.Tag(rpc.Reply),
+    /// The program's own failing status, as its `failure` names it in a
+    /// successful reply's results (an NFS error, say), else null.
+    failure: ?[]const u8,
     /// Bytes of results.
     bytes: usize,
     nanoseconds: u64,
@@ -54,6 +57,10 @@ pub const Program = struct {
     /// call's reply buffer holds no more; `handle` may take what it's given
     /// as all the room there is. Without it, replies get a record's room.
     reply_bound: ?*const fn (ptr: *anyopaque, call: rpc.Call) usize = null,
+    /// The name of the failing status of the program's own that a
+    /// successful call's `results` carry (an NFS error, say), else null,
+    /// for observers: an RPC success can be a program's failure.
+    failure: ?*const fn (call: rpc.Call, results: []const u8) ?[]const u8 = null,
 };
 
 /// Size of a success header: xid, REPLY, MSG_ACCEPTED, AUTH_NONE verifier,
@@ -95,6 +102,7 @@ pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, ou
                     .vers = call.vers,
                     .proc = call.proc,
                     .reply = reply,
+                    .failure = if (reply == .success) if (program.failure) |f| f(call, results.buffered()) else null else null,
                     .bytes = results.end,
                     .nanoseconds = @intCast(@max(0, started.durationTo(Io.Clock.awake.now(ctx.io)).nanoseconds)),
                 });

@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
 | `max_record` | 1 MiB + 4 KiB | largest TCP record |
 | `max_calls` | 16 | calls answered at once on one TCP connection |
 | `after_bind` | | runs once every port is bound and registered, before any request; return false (with `diag` set) to stop |
-| `observer` | | a `server.Observer`, told of every call answered (`server.Observed`: peer, protocol, program, version, procedure, outcome, result bytes, and time), for activity monitoring; it runs in the call's task, so keep it quick |
+| `observer` | | a `server.Observer`, told of every call answered (`server.Observed`: peer, protocol, program, version, procedure, outcome, the program's own failing status if the RPC succeeded (NFS, MOUNT's MNT, and NLM's synchronous procedures name theirs), result bytes, and time), for activity monitoring; it runs in the call's task, so keep it quick |
 
 Each `Registration` pairs a program with the service whose port it uses: `mount.program()` with `.mount`, `nfs.program()` with `.nfs`, `nlm.program()` with `.lock`, and `nsm.program()` with `.stat`. A taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; `diag` says which.
 
@@ -185,7 +185,7 @@ File handles are 36 bytes: format version, export ID (a hash of the export path)
 
 `server.dispatch(programs, ctx, message, out)` answers one RPC message, writing into `out`, or returns null when none is due; `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need; `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets. `server.serveUdp` and `server.serveTcp` serve one bound socket or listener, as `service.run` does for each, without a portmapper.
 
-A program of your own is a `server.Program`: its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`.
+A program of your own is a `server.Program`: its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`. Give it a `failure`, naming the failing status of its own a successful call's results carry, so observers count it as an error.
 
 ## Modules
 

@@ -71,6 +71,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Limit: on loopback, any local user can read the monitor, though the control socket is the owner's alone; and 64 connections renewed every 10 s keep it unavailable; it only shows activity, which `activity` also gets through the control socket, and a login is deferred (admin users)
 * `activity`: the monitor's snapshot as JSON, from the running daemon
 * Monitor tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
+* Monitor errors: RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it
 
 ## Code
 

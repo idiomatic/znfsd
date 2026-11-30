@@ -54,6 +54,13 @@ pub const Proc = enum(u32) {
     _,
 };
 
+/// The name of a failing status of `S`, else null.
+pub fn statusName(comptime S: type, code: u32) ?[]const u8 {
+    if (code == 0) return null;
+    const s = std.enums.fromInt(S, code) orelse return "unknown status";
+    return @tagName(s);
+}
+
 pub const Status = enum(u32) {
     ok = 0,
     perm = 1,
@@ -180,8 +187,14 @@ pub const Nfs = struct {
         @atomicStore(*const exports.Table, &n.table, table, .release);
     }
 
+    /// The error status a reply's results begin with, for observers.
+    fn failure(call: rpc.Call, results: []const u8) ?[]const u8 {
+        if (call.proc == @backingInt(Proc.null) or results.len < 4) return null;
+        return statusName(Status, std.mem.readInt(u32, results[0..4], .big));
+    }
+
     pub fn program(n: *Nfs) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .reply_bound = replyBound };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .reply_bound = replyBound, .failure = failure };
     }
 
     /// Room for any reply's status, handle, and attributes: every reply but
@@ -2020,6 +2033,21 @@ test "handles don't reach through links put mid-path" {
     _ = try expectStatus(.stale, try f.call(f.nfs.program(), @backingInt(Proc.readlink), handleArgs(&args, soft, "")));
     // `dir`'s own handle is the link now: stale, as `dir` isn't a link.
     try testing.expectEqual(Status.stale, (try f.lookup(dir, "art")).err);
+}
+
+test "observers learn NFS and MOUNT errors from replies' results" {
+    var ok: [4]u8 = @splat(0);
+    var noent: [4]u8 = undefined;
+    std.mem.writeInt(u32, &noent, @backingInt(Status.noent), .big);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.getattr), .cred = .none, .verf = .none, .args = &.{} };
+    const nfs = (Nfs.program(undefined)).failure.?;
+    try testing.expectEqual(null, nfs(call, &ok));
+    try testing.expectEqualStrings("noent", nfs(call, &noent).?);
+    var null_call = call;
+    null_call.proc = @backingInt(Proc.null);
+    try testing.expectEqual(null, nfs(null_call, &noent));
+    std.mem.writeInt(u32, &noent, 77777, .big);
+    try testing.expectEqualStrings("unknown status", nfs(call, &noent).?);
 }
 
 test "a continued READDIR takes its verifier as sent or byte-reversed, as Windows sends it" {
