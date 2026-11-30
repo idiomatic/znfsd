@@ -2,7 +2,7 @@
 
 How to work on znfsd. [AGENTS.md](AGENTS.md) is the specification; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
-Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching and opening by handle. At `0c1cdd0`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, and recovered its locks after a server restart and a client crash; macOS 27.2 passed basic, special, and lock, but its own `rpc.statd` drops a restart's notice, so it doesn't reclaim; Windows 11 mounted, wrote, locked, and shared, but lists only the first reply of a large directory ([Interoperability findings](#interoperability-findings)). The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). The [Routine](#routine) table's performance, crash-consistency, and other tasks haven't been done.
+Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching and opening by handle. At `0c1cdd0`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, and recovered its locks after a server restart and a client crash; macOS 27.2 passed basic, special, and lock, but its own `rpc.statd` drops a restart's notice, so it doesn't reclaim; Windows 11 mounted, wrote, locked, and shared; its large-directory listings, cut short then, are fixed since (untested on Windows). The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). The [Routine](#routine) table's performance, crash-consistency, and other tasks haven't been done.
 
 ## Requirements
 
@@ -85,11 +85,6 @@ Test against each supported client: macOS 15.8+, Linux 6.12+, and Windows 10+. B
 
 From the 2026-11-25 run at `0c1cdd0`; unfixed.
 
-* **Windows 11 lists only a large directory's first reply.** `Get-ChildItem` and `dir` of a 20,000-entry directory show 347 entries, silently. Windows sends the cookie verifier back byte-reversed: the server issued `6b06a8a3058e9943` (the directory's mtime, 0x6b06a8a3 s and 0x058e9943 ns, [nfs.zig:775](src/libnfsd/nfs.zig:775)) and got `43998e05a3a8066b`, so the exact comparison ([nfs.zig:783](src/libnfsd/nfs.zig:783)) answers every continuation `NFS3ERR_BAD_COOKIE`, and Windows stops. Linux's server returns a zero verifier, which survives the reversal. Nothing is logged; `tcpdump -vv` on the server shows:
-  ```
-  NFS request xid 5228 132 readdirplus fh 0,1/2594160131 65536 bytes @ 349 max 65536 verf 43998e05a3a8066b
-  NFS reply xid 5228 reply ok 116 readdirplus ERROR: READDIR/READDIRPLUS cookie is stale POST: DIR 755 ids 0/0 sz 1177600 ...
-  ```
 * **Log lines overwrite each other when stderr is a file opened without `O_APPEND`.** `znfsd serve > FILE 2>&1` (Linux, as root) left `ogin: anyone who reaches it can read clients, exports, mounts, and locks` after the portmapper's line: the activity monitor's warning, written through [main.zig:25](src/znfsd/main.zig:25)'s positional `Io.File.Writer.init(.stderr(), …)` at its own offset 0, was overwritten by `std.log`'s line. With `>>` both lines appear. A streaming writer would keep them.
 * **The monitor counts no NFS errors.** A procedure's `errors` and a call's `outcome` record only RPC failures ([activity.zig:94](src/znfsd/activity.zig:94)), so the BAD_COOKIE replies above showed as `"errors":0` and `"outcome":"success"`; the NFS status, at least whether it was OK, would make such loops visible.
 

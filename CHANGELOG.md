@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Windows lists large directories whole: a continued READDIR takes the cookie verifier byte-reversed, as Windows sends it back, rather than answering BAD_COOKIE after the first reply
 * UMNT from a host no rule covers removes its record without resolving the path, so it can't make the server block on a dead network mount
 * CIDRs are parsed with their host bits cleared, so `10.0.0.1/8` and `10.0.0.0/8` name one rule or group member rather than two; the database (schema version 8) rekeys stored ones, keeping the rule already canonical where two meet
 * `export add` and `export set` refuse `map=` naming a map that isn't stored, even one the running daemon's `--map` provides, so the next start without that `--map` no longer fails on the stored rule

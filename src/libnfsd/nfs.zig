@@ -758,6 +758,15 @@ const Request = struct {
         }
     };
 
+    /// Whether a client's cookie verifier is the one sent, as is or with its
+    /// bytes reversed, as Windows' client returns it; reversed, it still
+    /// changes with the directory.
+    fn verifierMatches(verf: [8]u8, sent: [8]u8) bool {
+        var reversed = sent;
+        std.mem.reverse(u8, &reversed);
+        return std.mem.eql(u8, &verf, &sent) or std.mem.eql(u8, &verf, &reversed);
+    }
+
     /// Checks a READDIR's or READDIRPLUS's directory and cookie, opens the
     /// directory, and begins the reply; false when it answered instead.
     fn list(r: *Request, found: FindResult, cookie: u64, sent_verf: [8]u8, dircount: u32, maxcount: u32, l: *Listing) Error!bool {
@@ -780,7 +789,7 @@ const Request = struct {
             .acces
         else if (maxcount < 256)
             .toosmall
-        else if (cookie != 0 and !std.mem.eql(u8, &verf, &sent_verf))
+        else if (cookie != 0 and !verifierMatches(verf, sent_verf))
             .bad_cookie
         else
             null;
@@ -2011,6 +2020,31 @@ test "handles don't reach through links put mid-path" {
     _ = try expectStatus(.stale, try f.call(f.nfs.program(), @backingInt(Proc.readlink), handleArgs(&args, soft, "")));
     // `dir`'s own handle is the link now: stale, as `dir` isn't a link.
     try testing.expectEqual(Status.stale, (try f.lookup(dir, "art")).err);
+}
+
+test "a continued READDIR takes its verifier as sent or byte-reversed, as Windows sends it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    var tail: [8]u8 = undefined;
+    std.mem.writeInt(u32, tail[0..4], 4096, .big);
+    std.mem.writeInt(u32, tail[4..8], 4096, .big);
+    var args: [128]u8 = undefined;
+    const first: [16]u8 = @splat(0);
+    var d: xdr.Decoder = .init(try f.call(f.nfs.program(), @backingInt(Proc.readdir), handleArgs(&args, root, &(first ++ tail[4..8].*))));
+    try testing.expectEqual(Status.ok, try d.enumeration(Status));
+    if (try d.boolean()) _ = try d.fixedOpaque(84);
+    const verf = (try d.fixedOpaque(8))[0..8].*;
+    var reversed = verf;
+    std.mem.reverse(u8, &reversed);
+    for ([_][8]u8{ verf, reversed }) |v| {
+        var extra: [16]u8 = undefined;
+        std.mem.writeInt(u64, extra[0..8], 1, .big);
+        extra[8..16].* = v;
+        d = .init(try f.call(f.nfs.program(), @backingInt(Proc.readdir), handleArgs(&args, root, &(extra ++ tail[4..8].*))));
+        try testing.expectEqual(Status.ok, try d.enumeration(Status));
+    }
 }
 
 test "a continued READDIR with a stale verifier is a bad cookie" {

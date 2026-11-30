@@ -22,7 +22,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Strangers (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * MOUNT EXPORT and DUMP: only the caller's: exports admitting it, each with its rule's client, and its own mount records
 * Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
-* READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed
+* READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed; a continuation's cookie verifier taken as sent or byte-reversed, as Windows returns it
 * Writes: UNSTABLE ones reach storage by COMMIT, others before the reply
 * Owner override (opening an owner's file whatever its mode, by briefly granting the owner read and write): read-write exports only, so nothing changes a read-only export's modes
 * CREATE UNCHECKED of an existing file: applies only the size, as Linux does, if the caller may write the file or owns it, as for WRITE; else ACCES
