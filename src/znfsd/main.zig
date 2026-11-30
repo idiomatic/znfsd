@@ -18,11 +18,14 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
+    // Streaming, not positional: `std.log` and redirections that don't
+    // append (`> FILE 2>&1`) share the file's offset, so lines don't land
+    // on one another.
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
     const status: u8 = run(io, init.gpa, arena, init.environ_map, args[1..], stdout, stderr) catch |err| status: {

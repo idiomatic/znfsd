@@ -85,7 +85,6 @@ Test against each supported client: macOS 15.8+, Linux 6.12+, and Windows 10+. B
 
 From the 2026-11-25 run at `0c1cdd0`; unfixed.
 
-* **Log lines overwrite each other when stderr is a file opened without `O_APPEND`.** `znfsd serve > FILE 2>&1` (Linux, as root) left `ogin: anyone who reaches it can read clients, exports, mounts, and locks` after the portmapper's line: the activity monitor's warning, written through [main.zig:25](src/znfsd/main.zig:25)'s positional `Io.File.Writer.init(.stderr(), …)` at its own offset 0, was overwritten by `std.log`'s line. With `>>` both lines appear. A streaming writer would keep them.
 * **The monitor counts no NFS errors.** A procedure's `errors` and a call's `outcome` record only RPC failures ([activity.zig:94](src/znfsd/activity.zig:94)), so the BAD_COOKIE replies above showed as `"errors":0` and `"outcome":"success"`; the NFS status, at least whether it was OK, would make such loops visible.
 
 ## To do
