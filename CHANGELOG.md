@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* READ reads file data straight into its reply, rather than into a buffer of its own allocated per call and then copied, using about 40% less CPU per GiB read (in-process, 1 MiB READs on macOS); a READ larger than its reply's room is cut to whole words that fit
 * ReleaseSafe and ReleaseFast builds of znfsd allocate with `std.heap.smp_allocator`; ReleaseSafe used std's checking allocator, which maps every call's buffers afresh, spent a third of the server's CPU on random reads, and made threads spin
 * CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK sync their directories, and CREATE and MKDIR their new file or directory, before replying, as RFC 1813 requires of them, so a server crash can no longer lose files and names a client was told exist; a failed sync answers IO. Metadata-heavy work (untar, `rm -rf`) is slower for it
 * The activity monitor counts NFS errors, MNT's, and NLM refusals as errors, and names them as calls' outcomes, so a client looping on one shows; before, only RPC failures counted

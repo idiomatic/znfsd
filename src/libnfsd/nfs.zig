@@ -618,12 +618,15 @@ const Request = struct {
             try r.status(s);
             return r.postOp(f.attr);
         }
-        // Fit the reply: status, attributes, count, eof, and length take
-        // under 128 bytes.
-        const room = r.results.buffer.len - r.results.end;
-        const want = @min(count, max_transfer, if (room > 128) room - 128 else 0);
-        const data = try r.n.gpa.alloc(u8, want);
-        defer r.n.gpa.free(data);
+        // The data is read straight into the reply, after its status,
+        // attributes, count, eof, and length, which are written once the
+        // read shows what they are. `results` is a fixed writer, so its
+        // spare room is the reply buffer's. Whole words keep the padding
+        // inside the room.
+        const start = r.results.end;
+        const room = r.results.buffer.len - start;
+        const want = @min(count, max_transfer, if (room > read_header) (room - read_header) & ~@as(usize, 3) else 0);
+        const data = r.results.buffer[start + read_header ..][0..want];
         var got: usize = 0;
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
@@ -642,8 +645,15 @@ const Request = struct {
         if (e != .SUCCESS) return;
         try r.e.u32_(@intCast(got));
         try r.e.boolean(offset +| got >= now.size);
-        try r.e.opaque_(data[0..got]);
+        try r.e.u32_(@intCast(got));
+        std.debug.assert(r.results.end == start + read_header);
+        r.results.advance(got);
+        try r.e.w.splatByteAll(0, xdr.padding(got));
     }
+
+    /// Bytes of a successful READ's results before its data: status,
+    /// post-op attributes, count, eof, and the data's length.
+    const read_header = 4 + 4 + 84 + 4 + 4 + 4;
 
     fn readdir(r: *Request) Error!void {
         const found = try r.find(&r.path_buf);
@@ -1770,6 +1780,13 @@ const Fixture = struct {
 
     /// Calls as `call` does, returning the whole reply, whatever its status.
     fn callWhole(f: *Fixture, p: server.Program, proc: u32, args: []const u8) ![]const u8 {
+        return f.callInto(p, proc, args, &f.out, .tcp);
+    }
+
+    /// Calls as `callWhole` does, answering into `out`: whole for UDP, as
+    /// its datagram buffer is; for TCP, only the room the call would get
+    /// with `out.len` as the largest record, so replies are checked to fit.
+    fn callInto(f: *Fixture, p: server.Program, proc: u32, args: []const u8, out: []u8, protocol: net.Protocol) ![]const u8 {
         var cred_buf: [64]u8 = undefined;
         var cw: Io.Writer = .fixed(&cred_buf);
         const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "perihelion", .uid = f.uid, .gid = f.gid };
@@ -1787,10 +1804,9 @@ const Fixture = struct {
         };
         try c.encode(.init(&w));
         const programs = [_]server.Program{p};
-        const ctx: server.Context = .{ .io = testing.io, .from = f.from, .protocol = .tcp };
-        // Only the room a TCP call would get, so replies are checked to fit.
-        const room = server.replyRoom(&programs, w.buffered(), f.out.len);
-        return server.dispatch(&programs, ctx, w.buffered(), f.out[0..room]).?;
+        const ctx: server.Context = .{ .io = testing.io, .from = f.from, .protocol = protocol };
+        const room = if (protocol == .udp) out.len else server.replyRoom(&programs, w.buffered(), out.len);
+        return server.dispatch(&programs, ctx, w.buffered(), out[0..room]).?;
     }
 
     fn rootHandle(f: *Fixture) ![fh.size]u8 {
@@ -1873,6 +1889,74 @@ test "look up, get attributes, read, and read links" {
     bogus[24] ^= 0x80;
     d = .init(try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, bogus, "")));
     try testing.expectEqual(Status.stale, try d.enumeration(Status));
+}
+
+test "READ answers exact bytes, count, and eof at the end of a file and past the reply's room" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    // Over the largest transfer, by an odd count, so data needs padding.
+    const size = max_transfer + 5;
+    const content = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(content);
+    var prng: std.Random.DefaultPrng = .init(2001);
+    prng.random().bytes(content);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/perihelion", .data = content });
+    const file = (try f.lookup(try f.rootHandle(), "perihelion")).ok;
+    // Room for the largest READ's reply.
+    const big = try testing.allocator.alloc(u8, max_transfer + 4096);
+    defer testing.allocator.free(big);
+    var udp: [server.max_datagram]u8 = undefined;
+
+    const Case = struct {
+        offset: u64,
+        count: u32,
+        out: []u8,
+        protocol: net.Protocol,
+        got: usize,
+        eof: bool,
+    };
+    // Results before the data: status, attributes, count, eof, and length.
+    const header = 4 + 4 + 84 + 4 + 4 + 4;
+    const cases = [_]Case{
+        // Near the end, short of the count.
+        .{ .offset = size - 7, .count = 100, .out = big, .protocol = .tcp, .got = 7, .eof = true },
+        // Ending just short of the end.
+        .{ .offset = size - 9, .count = 8, .out = big, .protocol = .tcp, .got = 8, .eof = false },
+        // Zero bytes, mid-file and at the end.
+        .{ .offset = 10, .count = 0, .out = big, .protocol = .tcp, .got = 0, .eof = false },
+        .{ .offset = size, .count = 0, .out = big, .protocol = .tcp, .got = 0, .eof = true },
+        // Past the end.
+        .{ .offset = size + 1000, .count = 10, .out = big, .protocol = .tcp, .got = 0, .eof = true },
+        // More than the largest transfer.
+        .{ .offset = 0, .count = std.math.maxInt(u32), .out = big, .protocol = .tcp, .got = max_transfer, .eof = false },
+        // More than UDP's datagram holds, and TCP's room when records are
+        // bounded at 70000 bytes: whole words that fit.
+        .{ .offset = 3, .count = 100_000, .out = &udp, .protocol = .udp, .got = (udp.len - 24 - header) & ~@as(usize, 3), .eof = false },
+        .{ .offset = 3, .count = 100_000, .out = &f.out, .protocol = .tcp, .got = (f.out.len - 24 - header) & ~@as(usize, 3), .eof = false },
+    };
+    for (cases) |c| {
+        @memset(c.out, 0xaa);
+        var a: Args = .{};
+        const e = a.start(file);
+        try e.u64_(c.offset);
+        try e.u32_(c.count);
+        const reply = try f.callInto(f.nfs.program(), @backingInt(Proc.read), a.bytes(), c.out, c.protocol);
+        try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+        var d = try expectStatus(.ok, reply[24..]);
+        try testing.expect(try d.boolean());
+        _ = try d.fixedOpaque(84);
+        try testing.expectEqual(c.got, try d.u32_());
+        try testing.expectEqual(c.eof, try d.boolean());
+        const start: usize = @intCast(@min(c.offset, size));
+        try testing.expectEqualSlices(u8, content[start..][0..c.got], try d.opaque_(any_length));
+        // Zero padding, though the buffer held other bytes, and nothing
+        // after it.
+        const pad = reply[24 + header + c.got ..];
+        try testing.expectEqual(xdr.padding(c.got), pad.len);
+        for (pad) |b| try testing.expectEqual(0, b);
+    }
 }
 
 test "a file reached through two exports keeps each one's rules" {
