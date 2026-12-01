@@ -1,6 +1,7 @@
 //! znfsd: the CLI daemon built on libnfsd.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const libnfsd = @import("libnfsd");
 const cli = @import("cli.zig");
@@ -28,7 +29,11 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
-    const status: u8 = run(io, init.gpa, arena, init.environ_map, args[1..], stdout, stderr) catch |err| status: {
+    // Debug builds keep std's checking allocator, which finds leaks; the
+    // others take a production one, as std's would never reuse memory in
+    // ReleaseSafe, mapping each call's buffers afresh.
+    const gpa = if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
+    const status: u8 = run(io, gpa, arena, init.environ_map, args[1..], stdout, stderr) catch |err| status: {
         try stderr.print("znfsd: {t}\n", .{err});
         break :status 2;
     };
