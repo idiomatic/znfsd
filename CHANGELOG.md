@@ -7,6 +7,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 ### Fixed
 
 * ReleaseSafe and ReleaseFast builds of znfsd allocate with `std.heap.smp_allocator`; ReleaseSafe used std's checking allocator, which maps every call's buffers afresh, spent a third of the server's CPU on random reads, and made threads spin
+* CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK sync their directories, and CREATE and MKDIR their new file or directory, before replying, as RFC 1813 requires of them, so a server crash can no longer lose files and names a client was told exist; a failed sync answers IO. Metadata-heavy work (untar, `rm -rf`) is slower for it
 * The activity monitor counts NFS errors, MNT's, and NLM refusals as errors, and names them as calls' outcomes, so a client looping on one shows; before, only RPC failures counted
 * znfsd's own messages and its log lines no longer overwrite each other when output goes to a file opened without appending (`> FILE 2>&1`)
 * Windows lists large directories whole: a continued READDIR takes the cookie verifier byte-reversed, as Windows sends it back, rather than answering BAD_COOKIE after the first reply

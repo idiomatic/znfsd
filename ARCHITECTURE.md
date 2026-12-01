@@ -47,7 +47,7 @@ Embedders can also adopt connections they accepted themselves (vsock, say): `ser
 3. AUTH_SYS credentials pass through squash and the matching rule's map, yielding host IDs.
 4. The handler resolves file handles, checks access against the export rule, performs the operation, and encodes the reply, mapping host IDs back to client IDs.
 
-Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file, as Linux's kernel server does for `sync` exports. The write verifier changes at each start, so clients resend whatever a restart may have lost.
+Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file, as Linux's kernel server does for `sync` exports. Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory, and a new file or directory, before the reply, as [RFC 1813](docs/specifications/rfc1813.txt) §1.6 requires; a new link, device, or FIFO, which can't be opened safely, reaches storage with its directory's sync. The write verifier changes at each start, so clients resend whatever a restart may have lost.
 
 Every attribute in a reply goes through one function that maps owners back to client IDs and folds the file system into the fileid; the encoders accept nothing else, so no reply, failure or not, can carry host owners.
 

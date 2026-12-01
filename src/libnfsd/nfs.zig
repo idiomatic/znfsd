@@ -1110,6 +1110,12 @@ const Request = struct {
         fn path(w: *const Where, buf: *[sys.max_path + 1]u8) ?[:0]const u8 {
             return join(buf, w.dir.path, w.name);
         }
+
+        /// Flushes the directory's entries to stable storage, as RFC 1813
+        /// asks of every change before its reply.
+        fn sync(w: *const Where) sys.E {
+            return sys.sync(w.fd);
+        }
     };
 
     const WhereResult = union(enum) {
@@ -1237,16 +1243,20 @@ const Request = struct {
         e = sys.openOwned(path, .{ .ACCMODE = .WRONLY }, existing.ino, &fd, &now);
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
-        return sys.truncateFd(fd, to);
+        e = sys.truncateFd(fd, to);
+        return if (e == .SUCCESS) sys.sync(fd) else e;
     }
 
-    /// Creates a new regular file and applies `s`.
+    /// Creates a new regular file, applies `s`, and flushes the file and
+    /// its directory.
     fn createNew(r: *Request, w: *const Where, s: Sattr) sys.E {
         var fd: sys.Fd = undefined;
-        const e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
+        var e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
         if (e != .SUCCESS) return e;
-        defer sys.closeFd(fd);
-        return r.settleFile(w, fd, s);
+        e = r.settleFile(w, fd, s);
+        if (e == .SUCCESS) e = sys.sync(fd);
+        sys.closeFd(fd);
+        return if (e == .SUCCESS) w.sync() else e;
     }
 
     /// Applies `s` to the regular file just created at `fd`.
@@ -1259,7 +1269,10 @@ const Request = struct {
     }
 
     /// EXCLUSIVE keeps its verifier in the file's times, so a retransmitted
-    /// CREATE finds its own file and succeeds.
+    /// CREATE finds its own file and succeeds. The retransmission syncs the
+    /// directory again, as the first may have failed to before replying;
+    /// the file, still empty, has only its inode to flush, which a
+    /// journaling file system commits with the directory (inferred).
     fn createExclusive(r: *Request, w: *const Where, verf: [8]u8) Error!void {
         const atime: sys.Timespec = .{ .sec = std.mem.readInt(u32, verf[0..4], .big), .nsec = 0 };
         const mtime: sys.Timespec = .{ .sec = std.mem.readInt(u32, verf[4..8], .big), .nsec = 0 };
@@ -1270,13 +1283,15 @@ const Request = struct {
             if (sys.statAt(w.fd, w.name, &existing) == .SUCCESS and
                 existing.atime.sec == atime.sec and existing.mtime.sec == mtime.sec)
             {
-                return r.created(w);
+                return r.made(w, w.sync());
             }
         }
         if (e == .SUCCESS) {
             e = sys.setTimesFd(fd, .{ .at = atime }, .{ .at = mtime });
             if (e == .SUCCESS) e = r.settle(w, .{}, .reg);
+            if (e == .SUCCESS) e = sys.sync(fd);
             sys.closeFd(fd);
+            if (e == .SUCCESS) e = w.sync();
         }
         return r.made(w, e);
     }
@@ -1291,8 +1306,17 @@ const Request = struct {
         }
         defer w.close();
         r.inward(&s);
-        var e = sys.mkdirIn(w.fd, w.name, s.mode orelse 0o755);
-        if (e == .SUCCESS) e = r.settle(&w, s, .dir);
+        // Made readable by its owner (the caller) until `settle` sets the
+        // mode asked for, so it opens to be flushed whatever that mode is.
+        var e = sys.mkdirIn(w.fd, w.name, if (s.mode) |m| m | 0o700 else 0o755);
+        if (e != .SUCCESS) return r.made(&w, e);
+        var fd: sys.Fd = undefined;
+        e = sys.openDirIn(w.fd, w.name, &fd);
+        if (e != .SUCCESS) return r.made(&w, e);
+        e = r.settle(&w, s, .dir);
+        if (e == .SUCCESS) e = sys.sync(fd);
+        sys.closeFd(fd);
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
@@ -1314,6 +1338,8 @@ const Request = struct {
         const target = copyZ(&target_buf, t);
         var e = sys.symlinkIn(target, w.fd, w.name);
         if (e == .SUCCESS) e = r.settle(&w, s, .lnk);
+        // A link can't be opened to flush; the directory's sync carries it.
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
@@ -1356,6 +1382,9 @@ const Request = struct {
         };
         var e = sys.mknodIn(w.fd, w.name, format | ((s.mode orelse 0o644) & 0o7777), sys.makeDev(major, minor));
         if (e == .SUCCESS) e = r.settle(&w, s, k);
+        // Opening a device or FIFO can have effects, so the directory's
+        // sync carries the new node.
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
@@ -1371,6 +1400,11 @@ const Request = struct {
     /// Whether a sticky directory stops `c` removing or renaming `target`.
     fn sticky(dir: sys.Attr, target: sys.Attr, c: Creds) bool {
         return dir.mode & posix.S.ISVTX != 0 and c.uid != 0 and c.uid != dir.uid and c.uid != target.uid;
+    }
+
+    /// `e`, or once a change to `w`'s directory succeeded, its sync's.
+    fn synced(w: *const Where, e: sys.E) sys.E {
+        return if (e == .SUCCESS) w.sync() else e;
     }
 
     fn remove(r: *Request) Error!void {
@@ -1389,7 +1423,7 @@ const Request = struct {
         else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
             .acces
         else
-            .fromErrno(sys.unlinkIn(w.fd, w.name));
+            .fromErrno(synced(&w, sys.unlinkIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1416,7 +1450,7 @@ const Request = struct {
         else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
             .acces
         else
-            .fromErrno(sys.rmdirIn(w.fd, w.name));
+            .fromErrno(synced(&w, sys.rmdirIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1444,7 +1478,7 @@ const Request = struct {
         var existing: sys.Attr = undefined;
         var e = sys.statAt(from.fd, from.name, &source);
         const have_existing = sys.statAt(to.fd, to.name, &existing) == .SUCCESS;
-        const st: Status = if (!std.mem.eql(u8, from.dir.match.path, to.dir.match.path))
+        var st: Status = if (!std.mem.eql(u8, from.dir.match.path, to.dir.match.path))
             .xdev
         else if (e != .SUCCESS)
             .fromErrno(e)
@@ -1465,6 +1499,10 @@ const Request = struct {
                 try r.n.files.remember(r.ctx.io, .fromAttr(exportId(to.dir.match.path), source), new);
                 if (ftype(source.mode) == .dir) try r.n.files.renamePrefix(r.ctx.io, old, new);
             };
+            // Both directories, the target's only when it's another.
+            e = from.sync();
+            if (e == .SUCCESS and (from.dir.attr.dev != to.dir.attr.dev or from.dir.attr.ino != to.dir.attr.ino)) e = to.sync();
+            st = .fromErrno(e);
         }
         try r.status(st);
         try r.wccData(from.dir.attr, from.post());
@@ -1507,7 +1545,11 @@ const Request = struct {
             var parent: Parent = undefined;
             st = Request.openParent(f, &parent);
             if (st == .ok) {
-                st = .fromErrno(sys.linkIn(parent.fd, parent.name, w.fd, w.name));
+                // The new entry's directory only: the file may be a device,
+                // a FIFO, or unreadable, none safely opened to flush its
+                // link count, which a journaling file system commits with
+                // the entry (inferred).
+                st = .fromErrno(synced(&w, sys.linkIn(parent.fd, parent.name, w.fd, w.name)));
                 sys.closeFd(parent.fd);
             }
         }
@@ -2353,6 +2395,139 @@ test "create, write, set attributes, rename, link, and remove" {
     try e.string("..");
     try sattrMode(e, null);
     _ = try expectStatus(.exist, try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+}
+
+/// The inode of `sub`, under the export's root.
+fn inodeIn(f: *Fixture, sub: []const u8) !u64 {
+    const p = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ f.root, sub }, 0);
+    defer testing.allocator.free(p);
+    var a: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(p, &a));
+    return a.ino;
+}
+
+/// Checks this thread synced the files with inodes `want`, in order, since
+/// the last check.
+fn expectSynced(want: []const u64) !void {
+    try testing.expectEqualSlices(u64, want, sys.sync_log.synced());
+    sys.sync_log = .{};
+}
+
+test "directory changes reach stable storage before their replies" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    const root = try f.rootHandle();
+    const dir = (try f.lookup(root, "dir")).ok;
+    const share_ino = try inodeIn(&f, ".");
+    const dir_ino = try inodeIn(&f, "dir");
+    var a: Args = .{};
+    sys.sync_log = .{};
+    defer sys.sync_log = .{};
+
+    // CREATE flushes the new file, then its directory.
+    var e = a.start(root);
+    try e.string("art");
+    try e.u32_(1); // GUARDED
+    try sattrMode(e, null);
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+    try expectSynced(&.{ try inodeIn(&f, "art"), share_ino });
+    // EXCLUSIVE's retransmission flushes the directory again.
+    for (0..2) |i| {
+        e = a.start(root);
+        try e.string("once");
+        try e.u32_(2);
+        try e.fixedOpaque("verifier");
+        _ = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+        if (i == 0) try expectSynced(&.{ try inodeIn(&f, "once"), share_ino }) else try expectSynced(&.{share_ino});
+    }
+    // UNCHECKED over an existing file flushes only its truncation.
+    e = a.start(root);
+    try e.string("art");
+    try e.u32_(0);
+    for (0..3) |_| try e.boolean(false); // mode, uid, gid
+    try e.boolean(true);
+    try e.u64_(0);
+    try e.u32_(0);
+    try e.u32_(0);
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+    try expectSynced(&.{try inodeIn(&f, "art")});
+
+    // MKDIR flushes the new directory, even one its owner can't read.
+    e = a.start(root);
+    try e.string("box");
+    try sattrMode(e, 0);
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+    try expectSynced(&.{ try inodeIn(&f, "box"), share_ino });
+    var attr: sys.Attr = undefined;
+    const box_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/box", .{f.root}, 0);
+    defer testing.allocator.free(box_path);
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(box_path, &attr));
+    try testing.expectEqual(0, attr.mode & 0o7777);
+
+    // SYMLINK and MKNOD flush the directory alone.
+    e = a.start(root);
+    try e.string("soft");
+    try sattrMode(e, null);
+    try e.string("art");
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.symlink), a.bytes()));
+    try expectSynced(&.{share_ino});
+    e = a.start(root);
+    try e.string("pipe");
+    try e.u32_(@backingInt(Ftype.fifo));
+    try sattrMode(e, null);
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mknod), a.bytes()));
+    try expectSynced(&.{share_ino});
+
+    // RENAME flushes one directory, or both when they differ.
+    e = a.start(root);
+    try e.string("art");
+    try e.opaque_(&root);
+    try e.string("hal9000");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
+    try expectSynced(&.{share_ino});
+    e = a.start(root);
+    try e.string("hal9000");
+    try e.opaque_(&dir);
+    try e.string("hal9000");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
+    try expectSynced(&.{ share_ino, dir_ino });
+
+    // LINK flushes the new entry's directory.
+    e = a.start((try f.lookup(dir, "hal9000")).ok);
+    try e.opaque_(&root);
+    try e.string("hard");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+    try expectSynced(&.{share_ino});
+
+    // REMOVE and RMDIR flush the directory; failures flush nothing.
+    for ([_][]const u8{ "hard", "soft", "pipe" }) |name| {
+        e = a.start(root);
+        try e.string(name);
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.remove), a.bytes()));
+        try expectSynced(&.{share_ino});
+    }
+    e = a.start(root);
+    try e.string("box");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rmdir), a.bytes()));
+    try expectSynced(&.{share_ino});
+    _ = try expectStatus(.noent, try f.call(nfs, @backingInt(Proc.rmdir), a.bytes()));
+    try expectSynced(&.{});
+
+    // A failed sync answers IO, with the directory's wcc data.
+    for ([_]Proc{ .remove, .mkdir }) |proc| {
+        e = a.start(dir);
+        try e.string("hal9000");
+        if (proc == .mkdir) try sattrMode(e, null);
+        sys.sync_log.fail_next = true;
+        var d = try expectStatus(.io, try f.call(nfs, @backingInt(proc), a.bytes()));
+        try testing.expect(try d.boolean());
+        _ = try d.fixedOpaque(24);
+        try testing.expect(try d.boolean());
+        try testing.expect(!sys.sync_log.fail_next);
+        sys.sync_log = .{};
+    }
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {

@@ -246,6 +246,26 @@ pub fn readFd(fd: Fd, offset: u64, out: []u8, n: *usize) E {
     return .SUCCESS;
 }
 
+/// In tests, the inodes this thread's syncs flushed, in order, and whether
+/// the next fails, as a failing drive would.
+pub const SyncLog = struct {
+    inodes: [8]u64 = @splat(0),
+    count: usize = 0,
+    fail_next: bool = false,
+
+    fn add(l: *SyncLog, ino: u64) void {
+        if (l.count < l.inodes.len) l.inodes[l.count] = ino;
+        l.count += 1;
+    }
+
+    /// The inodes flushed, if no more than fit.
+    pub fn synced(l: *const SyncLog) []const u64 {
+        return l.inodes[0..@min(l.count, l.inodes.len)];
+    }
+};
+
+pub threadlocal var sync_log: SyncLog = .{};
+
 fn check(rc: c_int) E {
     return if (rc == 0) .SUCCESS else errno();
 }
@@ -254,6 +274,14 @@ fn check(rc: c_int) E {
 /// cache, so it asks for `F_FULLFSYNC` first, falling back to `fsync` on
 /// file systems that refuse.
 pub fn sync(fd: Fd) E {
+    if (builtin.is_test) {
+        var a: Attr = undefined;
+        sync_log.add(if (fstat(fd, &a) == .SUCCESS) a.ino else 0);
+        if (sync_log.fail_next) {
+            sync_log.fail_next = false;
+            return .IO;
+        }
+    }
     if (builtin.os.tag.isDarwin()) {
         const F_FULLFSYNC = 51;
         if (c.fcntl(fd, F_FULLFSYNC) == 0) return .SUCCESS;
@@ -373,6 +401,11 @@ fn openIn(dir: Fd, name: [*:0]const u8, flags: c.O, mode: u32, fd: *Fd) E {
     if (r < 0) return errno();
     fd.* = r;
     return .SUCCESS;
+}
+
+/// Opens a directory entry of `dir` to read, never following a link there.
+pub fn openDirIn(dir: Fd, name: [*:0]const u8, fd: *Fd) E {
+    return openIn(dir, name, .{ .DIRECTORY = true }, 0, fd);
 }
 
 pub fn mkdirIn(dir: Fd, name: [*:0]const u8, mode: u32) E {
