@@ -30,9 +30,13 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &stderr_writer.interface;
 
     // Debug builds keep std's checking allocator, which finds leaks; the
-    // others take a production one, as std's would never reuse memory in
-    // ReleaseSafe, mapping each call's buffers afresh.
-    const gpa = if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
+    // others take libc's malloc, as std's would never reuse memory in
+    // ReleaseSafe, mapping each call's buffers afresh. Not smp_allocator:
+    // a block freed on another thread than it was allocated on (a record
+    // buffer read on a connection's reader, freed by its call) joins the
+    // freeing thread's list, which the allocating thread rarely searches,
+    // so memory grew without bound.
+    const gpa = if (builtin.mode == .debug) init.gpa else std.heap.c_allocator;
     const status: u8 = run(io, gpa, arena, init.environ_map, args[1..], stdout, stderr) catch |err| status: {
         try stderr.print("znfsd: {t}\n", .{err});
         break :status 2;

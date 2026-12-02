@@ -82,7 +82,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * I/O: through `std.Io`; libnfsd takes an `Io` from its embedder
 * Identity belongs to the OS thread: libnfsd needs an `Io` that runs a task acting as a caller on one thread with no other task interleaved there; it waits on nothing while acting except as the server (pausing, then resuming, around the wait), and starts no task while acting (asserted)
 * libc: linked; file-system and identity calls `std.Io` lacks go through `std.c` and `std.posix`, or Linux system calls directly where libc's would act process-wide or don't exist
-* znfsd's allocator: `std.heap.smp_allocator`, except Debug builds' checking one, which finds leaks; std's for ReleaseSafe never reuses memory
+* znfsd's allocator: `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; std's for ReleaseSafe never reuses memory, and `std.heap.smp_allocator` grows without bound when blocks are freed on other threads than allocated them, as call buffers are
 * znfsd: `std.Io.Threaded`; revisit `std.Io.Evented` once it supports TCP listen and UDP bind
 
 ## Docs
