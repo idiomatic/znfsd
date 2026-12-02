@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* FSINFO prefers 64 KiB writes (`wtpref`), keeping 1 MiB as the most, so macOS clients asking for 1 MiB write at 64 KiB and skip their client's stall: 1 GiB in about 3 s rather than 207 s from a macOS 27.2 VM. Linux clients without a `wsize` now write 64 KiB too, as fast in tests but at about twice the server's CPU; `wsize=1048576` keeps 1 MiB. Windows is unchanged
 * The README mounts macOS with `wsize=65536`, not 1 MiB: macOS's client stalls for seconds at a time waiting for network buffers when its WRITEs pass 128 KiB, against any server, so 1 MiB writes ran 5 MiB/s from a macOS 27.2 VM and 64 KiB ones 200–470 MiB/s
 * READ reads file data straight into its reply, rather than into a buffer of its own allocated per call and then copied, using about 40% less CPU per GiB read (in-process, 1 MiB READs on macOS); a READ larger than its reply's room is cut to whole words that fit
 * ReleaseSafe and ReleaseFast builds of znfsd allocate with libc's malloc; ReleaseSafe used std's checking allocator, which maps every call's buffers afresh, spent a third of the server's CPU on random reads, and made threads spin (`std.heap.smp_allocator`, tried instead, grew without bound when buffers were freed on other threads than allocated them, by hundreds of MB per GiB written at 64 KiB)

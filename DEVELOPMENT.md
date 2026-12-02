@@ -155,6 +155,12 @@ macOS writes, diagnosed on 2026-12-02 at `a182a4b`: the same VMs and client, znf
 * **Read:** rsize 1 MiB, the server's cache dropped: 1 GiB in 1.55 s (660 MiB/s); 64 KiB, 2.67 s (385 MiB/s)
 * **Unmeasured:** a Mac with more memory, or a physical one, whose pool may be larger; macOS 15
 
+FSINFO `wtpref` 64 KiB (`wtmax` 1 MiB), measured on 2026-12-02 against `20be8c7` plus the change, znfsd ReleaseSafe as root in a Fedora 45 VM (2048 MB, .10) on the `znfsd` network, each client in turn; 1 GiB writes, znfsd's RSS 4–5 MB throughout:
+
+* **macOS 27.2** (`macos-27.2-quiet`, 4096 MB): `wsize=1048576` became 65536 (`nfsstat -m`), and 1 GiB `dd` through `umount` took 3.50, 3.20, and 3.13 s (207 s at 1 MiB before); with no `wsize`, 32768, taking 4.45, 5.14, and 5.80 s
+* **Linux** (Fedora 45, kernel 7.2.11, `selinux=0`), `dd conv=fsync`, alternating with `main`'s build: unset `wsize` became 65536 (`/proc/mounts`), 692, 542, 579, 636, 661, and 656 MiB/s at 2.4–2.5 server CPU seconds each; `main`'s default 1 MiB, 582, 636, 632, 731, 759, and 636 MiB/s at 1.1–1.2; `wsize=1048576` with the change kept 1 MiB: 890, 716, and 806 MiB/s
+* **Windows 11** (`windows11-quiet`, 4096 MB, Client for NFS): `mount` showed `rsize=1048576, wsize=1048576` with and without the change; 1 GiB `Copy-Item`, warm, 11.1, 11.8, 10.1, and 9.1 s, against `main`'s 11.6, 11.9, 11.5, and 7.3 s
+
 Profiles (`perf record --call-graph dwarf` on znfsd ReleaseSafe, run B; znfsd's own frames don't unwind through `compiler_rt`):
 
 * **Seq read:** self time `__arch_copy_to_user` 18.7% (`pread` from the page cache), `__pi_clear_page` 14.8% (8.3% page-cache readahead, 5.0% anonymous faults), `compiler_rt.fastMemset` 12.3%, `el0_da` (user page faults) 5.6%, `__arch_copy_from_user` 5.4% (`sendmsg`), `memcpy` 2.7%; including callees, `pread` 36.8%, anonymous page faults 17.1%, `sendmsg` 10.6%
@@ -179,7 +185,6 @@ Found by the [Performance](#performance) baseline; fixed ones leave this list.
 * **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled.
 * **1 MiB WRITEs slower than the kernel's:** from the Mac, 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. Candidates: the record buffer growing by doubling as bytes arrive (copying, and fresh pages from the allocator), and opening the file and acting as the caller per call. It made macOS's [client limit](AGENTS.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). Linux clients wrote at 674–826 MiB/s in run A, so it shows mostly as latency.
 * **WRITE's pre-op attributes aren't atomic:** WRITE's wcc pre-op attributes are the handle's lookup `stat`, taken before the open and write, so with WRITEs in flight together they needn't be the file's state just before this one, which RFC 1813 §2.6 asks for so a client can tell its own changes from others'; Linux's nfsd omits them. Not the cause of macOS's slow writes (omitting them changed nothing), and no client was seen to mind; omitting them, as Linux does, is the simple fix.
-* **macOS `wsize` steering:** macOS's client lowers its `wsize` to the server's FSINFO `wtpref` ([`nfs_vfsops.c`](https://github.com/apple-oss-distributions/NFS/blob/main/kext/nfs_vfsops.c), `prefsize < nm_wsize`), so offering `wtpref` 64 KiB (keeping `wtmax` 1 MiB) would spare macOS clients its [limit](AGENTS.md) whatever they mount with. Proposed, not done: Linux's client takes `wtpref` only when its `wsize` is unset, and its default is 1 MiB (inferred, unverified), and Windows' choice is unknown; measure both first.
 
 ## To do
 

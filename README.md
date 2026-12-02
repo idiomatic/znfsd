@@ -57,6 +57,8 @@ sudo mount -t nfs -o vers=3,rsize=1048576,wsize=65536 hal:/srv/projects /Volumes
 
 macOS reads and writes 32 KiB at a time unless told otherwise, whatever the server offers, so ask for more; `nfsstat -m` shows what the client settled on. Reads go fastest at 1 MiB, but writes past 128 KiB can stall in macOS's own client, against any server. It builds each WRITE from 16 KiB network buffers (mbuf clusters), holding them until the reply, and when its pool runs short, the writing process sleeps for seconds at a time, though the connection is idle. In a 4 GB macOS 27.2 VM, about 1250 of the pool's 2048 stayed in use with no NFS mounted, so the 1 MiB WRITEs it keeps in flight soon used up the rest, and writes ran 5 MiB/s against znfsd and 18 MiB/s against Linux's kernel server. At 64 KiB, up to 128 WRITEs in flight need at most 512 of those buffers, and the same writes ran 200 to 470 MiB/s against znfsd.
 
+znfsd tells clients it prefers 64 KiB writes (FSINFO's `wtpref`), and macOS lowers any larger `wsize` to that, so even `wsize=1048576` writes at 64 KiB against znfsd (1 GiB in about 3 s from the same VM); `wsize=65536` asks for it outright, which other servers need too. Without a `wsize`, macOS stays at 32 KiB (1 GiB in about 5 s). Linux takes 64 KiB as well unless told otherwise, at the same speed as 1 MiB but with about twice the server's CPU, so `wsize=1048576` on Linux spares the server; Windows writes 1 MiB regardless.
+
 Linux:
 
 ```sh

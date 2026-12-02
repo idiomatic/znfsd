@@ -17,8 +17,12 @@ const exportId = @import("mount.zig").exportId;
 pub const prog: u32 = 100003;
 pub const vers: u32 = 3;
 
-/// Largest READ or WRITE, and the preferred size.
+/// Largest READ or WRITE, and READ's preferred size.
 pub const max_transfer: u32 = 1024 * 1024;
+/// WRITE's preferred size (FSINFO `wtpref`). macOS's client lowers its
+/// `wsize` to it, and stalls with WRITEs past 128 KiB as its 16 KiB mbuf
+/// clusters run short (AGENTS.md's Limit), so 64 KiB steers it clear.
+pub const pref_write: u32 = 64 * 1024;
 /// The longest name a component may have: `NAME_MAX` on Linux and macOS.
 /// Names (filename3) decode at any length the record holds, so a longer
 /// one is NAMETOOLONG, not garbage.
@@ -884,7 +888,7 @@ const Request = struct {
         try r.e.u32_(max_transfer); // rtpref
         try r.e.u32_(4096); // rtmult
         try r.e.u32_(max_transfer); // wtmax
-        try r.e.u32_(max_transfer); // wtpref
+        try r.e.u32_(pref_write); // wtpref
         try r.e.u32_(4096); // wtmult
         try r.e.u32_(64 * 1024); // dtpref
         try r.e.u64_(std.math.maxInt(i64)); // maxfilesize
@@ -2892,6 +2896,29 @@ test "every reply maps owners, failures too" {
         _ = a.start(root);
         try check(&f, nfs, .{ .proc = p, .sets = 1 }, a.bytes());
     }
+}
+
+test "FSINFO offers 1 MiB transfers, preferring 64 KiB writes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    _ = a.start(root);
+    var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.fsinfo), a.bytes()));
+    if (try d.boolean()) _ = try d.fixedOpaque(84);
+    try testing.expectEqual(1024 * 1024, try d.u32_()); // rtmax
+    try testing.expectEqual(1024 * 1024, try d.u32_()); // rtpref
+    try testing.expectEqual(4096, try d.u32_()); // rtmult
+    try testing.expectEqual(1024 * 1024, try d.u32_()); // wtmax
+    try testing.expectEqual(64 * 1024, try d.u32_()); // wtpref
+    try testing.expectEqual(4096, try d.u32_()); // wtmult
+    try testing.expectEqual(64 * 1024, try d.u32_()); // dtpref
+    try testing.expectEqual(std.math.maxInt(i64), try d.u64_()); // maxfilesize
+    try testing.expectEqual(0, try d.u32_()); // time_delta seconds
+    try testing.expectEqual(1, try d.u32_()); // nanoseconds
+    try testing.expectEqual(0x0001 | 0x0002 | 0x0008 | 0x0010, try d.u32_()); // properties
+    try testing.expectEqual(0, d.rest().len);
 }
 
 test "fileids stay inodes on the export root's file system, and differ elsewhere" {
