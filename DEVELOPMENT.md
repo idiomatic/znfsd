@@ -134,8 +134,26 @@ Run B, Linux client, the same VMs throughout:
 macOS 27.2 client (`macos-27.2-quiet`, 4096 MB, .30), against znfsd ReleaseSafe in run B:
 
 * **1 MiB transfers:** `mount_nfs -o vers=3,tcp,rsize=1048576,wsize=1048576` is accepted, and `nfsstat -m` shows `rsize=1048576,wsize=1048576,readahead=16,dsize=32768,rdirplus`; with only `vers=3,tcp`, it negotiates `rsize=32768,wsize=32768`
-* **Write:** 64 MiB in 15.4 s (4.2 MiB/s); 875 MiB in 150 s (5.8 MiB/s) before a timeout stopped `dd`; see [Performance findings](#performance-findings)
-* **Read:** not measured; see below
+* **Write:** 64 MiB in 15.4 s (4.2 MiB/s); 875 MiB in 150 s (5.8 MiB/s) before a timeout stopped `dd`; diagnosed on 2026-12-02 as macOS's client, below
+
+macOS writes, diagnosed on 2026-12-02 at `a182a4b`: the same VMs and client, znfsd ReleaseSafe and the kernel's nfsd taking turns on one server VM (the Mac unmounted between them), 1 GiB `dd bs=1m` of zeros then `umount`, timed together (the data was all on the server when `umount` returned; `sync` returns at once on macOS NFS):
+
+| `wsize` | znfsd | Kernel nfsd |
+| --- | --- | --- |
+| 32 KiB | 3.3 s (310 MiB/s) | not measured |
+| 64 KiB | 5.0 s, 2.3 s (205, 445 MiB/s) | 1.3 s (790 MiB/s) |
+| 128 KiB | 2.0 s (510 MiB/s) | not measured |
+| 256 KiB | 91.5 s (11 MiB/s) | not measured |
+| 512 KiB | 182 s (5.6 MiB/s) | not measured |
+| 1 MiB | 207 s (4.9 MiB/s); 512 MiB in 126, 152 s | 56 s (18 MiB/s); 512 MiB in 1 s, then 56 s |
+
+* **Wire** (`tcpdump` on the server, 512 MiB at 1 MiB, `tshark`): 512 UNSTABLE WRITEs of 1 MiB, one write verifier throughout, 3 COMMITs (86–146 ms), one TCP connection, no retransmissions, zero windows, or duplicate ACKs; the Mac ACKed at once, and no reply waited on Nagle (no 40 or 200 ms gaps; each reply is one write). WRITEs came in bursts exactly 5.00 s apart, 12–15 a burst once settled, each burst answered within 20 ms, then nothing outstanding until the next: no call was outstanding for 125.1 s of 125.9 s. The kernel's nfsd showed the same 5 s gaps, with bursts of 85–274 WRITEs, in a 512 MiB run at 48 MiB/s.
+* **Where the client waits:** `spindump` of `dd` in a gap, against both servers: every sample in `nfs_vnop_write` → `nfs3_write_rpc_async` → `nfsm_chain_new_mbuf` → `mbuf_getcluster`. Apple's client ([`nfsm_subs.h`](https://github.com/apple-oss-distributions/NFS/blob/main/kext/nfsm_subs.h) `nfsm_mbuf_getcluster`) builds any WRITE payload past 4 KiB from 16 KiB clusters, allocated `MBUF_WAITOK`, and keeps a request's mbufs until its reply, so each 1 MiB WRITE in flight holds 64. `netstat -m` in the Mac showed 1248 of at most 2048 16 KiB clusters in use before, between, and after runs, unmounted too (inferred: the VM's two NICs' receive rings), and the pool shrank to 1305–1377 after slow runs, leaving 50–800 for NFS, or about 12 WRITEs of 1 MiB: the burst size. When the pool runs dry, the allocation sleeps seconds (inferred: until a periodic retry, as frees didn't wake it); its exact timer is unknown.
+* **Why 64 KiB escapes:** the client keeps at most 128 async WRITEs in flight (`vfs.generic.nfs.client.max_async_writes`), which at 64 KiB hold at most 512 clusters
+* **Ruled out in znfsd:** the server was idle between bursts (2.7 CPU seconds in a 48 s write of 1 GiB); WRITE replies' pre-op attributes, which the kernel's omit (a build omitting them was as slow, 146 s for 512 MiB); verifier changes, connection stalls, and TCP options
+* **znfsd's share:** 1 MiB WRITEs took the server 6.4 ms (median; 10.6 ms p90) against the kernel's 1.2 ms, so the Mac holds more in flight and stalls sooner: 207 s against 56 s at 1 MiB; see [Performance findings](#performance-findings)
+* **Read:** rsize 1 MiB, the server's cache dropped: 1 GiB in 1.55 s (660 MiB/s); 64 KiB, 2.67 s (385 MiB/s)
+* **Unmeasured:** a Mac with more memory, or a physical one, whose pool may be larger; macOS 15
 
 Profiles (`perf record --call-graph dwarf` on znfsd ReleaseSafe, run B; znfsd's own frames don't unwind through `compiler_rt`):
 
@@ -146,7 +164,7 @@ Profiles (`perf record --call-graph dwarf` on znfsd ReleaseSafe, run B; znfsd's 
 
 Unmeasured, and why:
 
-* **macOS read, and macOS against the kernel's nfsd:** after the server switched to the kernel's nfsd under the Mac's `hard` mount, the mount hung, and with it every later `exec` through terrarium's helper; stopped after two tries
+* **macOS read, and macOS against the kernel's nfsd, in run B:** after the server switched to the kernel's nfsd under the Mac's `hard` mount, the mount hung, and with it every later `exec` through terrarium's helper; stopped after two tries (measured on 2026-12-02, above, unmounting first)
 * **Kernel nfsd:** fio randwrite, `nconnect`, `git`, and its own profile (time); its `rm -rf` stopped at 300 s
 * **ReleaseFast:** metadata work (untar, `find`, `rm`) and round trips
 * **The Routine's other scope:** `rsync`, and latency by connection count past `nconnect=4`
@@ -159,7 +177,9 @@ Found by the [Performance](#performance) baseline; fixed ones leave this list.
 * **Reply buffers allocated per call:** each TCP call allocates its reply buffer and frees it when it ends, and large blocks are mapped afresh (`smp_allocator` takes them from the OS), so each 1 MiB READ faults in its pages anew. READ no longer copies through a buffer of its own; in-process 1 MiB READs on macOS (ReleaseFast) took 0.36 CPU seconds per GiB before that and 0.22 after, and 0.12 with one reply buffer reused throughout, so reuse would halve what's left (measured in-process only, not over the network). Not done, as it doesn't fit the pool simply: a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call will free, which a call waiting for room would wait on; it needs a cache the pool can reclaim from when a call waits.
 * **`nconnect=4` slower, inconsistently:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323). Inferred: more connections mean more threads allocating at once, which the allocator's spin above punishes; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads, so they're unlikely. Recheck once the allocator is fixed.
 * **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled.
-* **macOS writes slowly:** 4–6 MiB/s with 1 MiB writes, though raw TCP from the Mac to the server ran 82 MiB/s (512 MiB in 6.25 s), and the server spent about 0.4 s of a 15.4 s write on 64 WRITEs (6.6 ms each, COMMIT 69 ms); so the time goes elsewhere, between the client's WRITEs (inferred). Unknown whether the kernel's nfsd fares better; compare it next.
+* **1 MiB WRITEs slower than the kernel's:** from the Mac, 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. Candidates: the record buffer growing by doubling as bytes arrive (copying, and fresh pages from `smp_allocator`), and opening the file and acting as the caller per call. It made macOS's [client limit](AGENTS.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). Linux clients wrote at 674–826 MiB/s in run A, so it shows mostly as latency.
+* **WRITE's pre-op attributes aren't atomic:** WRITE's wcc pre-op attributes are the handle's lookup `stat`, taken before the open and write, so with WRITEs in flight together they needn't be the file's state just before this one, which RFC 1813 §2.6 asks for so a client can tell its own changes from others'; Linux's nfsd omits them. Not the cause of macOS's slow writes (omitting them changed nothing), and no client was seen to mind; omitting them, as Linux does, is the simple fix.
+* **macOS `wsize` steering:** macOS's client lowers its `wsize` to the server's FSINFO `wtpref` ([`nfs_vfsops.c`](https://github.com/apple-oss-distributions/NFS/blob/main/kext/nfs_vfsops.c), `prefsize < nm_wsize`), so offering `wtpref` 64 KiB (keeping `wtmax` 1 MiB) would spare macOS clients its [limit](AGENTS.md) whatever they mount with. Proposed, not done: Linux's client takes `wtpref` only when its `wsize` is unset, and its default is 1 MiB (inferred, unverified), and Windows' choice is unknown; measure both first.
 
 ## To do
 

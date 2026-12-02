@@ -52,10 +52,10 @@ A socket path must fit a Unix socket address (103 bytes on macOS, 107 on Linux).
 macOS:
 
 ```sh
-sudo mount -t nfs -o vers=3,rsize=1048576,wsize=1048576 hal:/srv/projects /Volumes/projects
+sudo mount -t nfs -o vers=3,rsize=1048576,wsize=65536 hal:/srv/projects /Volumes/projects
 ```
 
-macOS reads and writes 32 KiB at a time unless told otherwise, whatever the server offers, so ask for 1 MiB; `nfsstat -m` shows what the client settled on.
+macOS reads and writes 32 KiB at a time unless told otherwise, whatever the server offers, so ask for more; `nfsstat -m` shows what the client settled on. Reads go fastest at 1 MiB, but writes past 128 KiB can stall in macOS's own client, against any server. It builds each WRITE from 16 KiB network buffers (mbuf clusters), holding them until the reply, and when its pool runs short, the writing process sleeps for seconds at a time, though the connection is idle. In a 4 GB macOS 27.2 VM, about 1250 of the pool's 2048 stayed in use with no NFS mounted, so the 1 MiB WRITEs it keeps in flight soon used up the rest, and writes ran 5 MiB/s against znfsd and 18 MiB/s against Linux's kernel server. At 64 KiB, up to 128 WRITEs in flight need at most 512 of those buffers, and the same writes ran 200 to 470 MiB/s against znfsd.
 
 Linux:
 
