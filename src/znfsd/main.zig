@@ -100,32 +100,25 @@ fn run(
             try stderr.print("znfsd: no daemon answers at {s}\n", .{socket});
             return 1;
         },
-        // Locks live in the daemon: without it, there are none.
-        .lock => switch (c.verb.?) {
+        // Locks and mount records live in the daemon: without it, there
+        // are none.
+        .lock, .mount => switch (c.verb.?) {
             .list => {
                 if (c.args.len > 1) {
-                    try stderr.writeAll("znfsd: usage: znfsd lock list [PATH]\n");
+                    try stderr.print("znfsd: usage: znfsd {t} list [PATH]\n", .{c.noun});
                     return 2;
                 }
                 return 0;
             },
             else => {
-                try stderr.print("znfsd: lock: needs the running daemon; none answers at {s}\n", .{socket});
+                try stderr.print("znfsd: {t}: needs the running daemon; none answers at {s}\n", .{ c.noun, socket });
                 return 1;
             },
         },
-        .@"export", .group, .mount, .map => {
+        .@"export", .group, .map => {
             const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
-            var db = try openDb(io, arena, invocation.globals, environ, stderr) orelse return 1;
-            defer db.close();
-            const ctx: commands.Context = .{ .io = io, .config = config_path, .db = &db, .arena = arena, .out = stdout, .err = stderr };
-            return commands.run(ctx, c.noun, c.verb.?, c.args) catch |err| switch (err) {
-                error.Sqlite => {
-                    try stderr.print("znfsd: database: {s}\n", .{db.errorMessage()});
-                    return 1;
-                },
-                else => return err,
-            };
+            const ctx: commands.Context = .{ .io = io, .config = config_path, .arena = arena, .out = stdout, .err = stderr };
+            return commands.run(ctx, c.noun, c.verb.?, c.args);
         },
         .help, .serve => unreachable,
     }
@@ -166,7 +159,7 @@ fn openDb(io: Io, arena: std.mem.Allocator, globals: cli.Globals, environ: *cons
     };
 }
 
-test "without the daemon, lock list is empty and lock del fails" {
+test "without the daemon, lock and mount lists are empty and their del fails" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -178,6 +171,10 @@ test "without the daemon, lock list is empty and lock del fails" {
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "lock", "del", "art" }, &out.writer, &err.writer));
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "mount", "list" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("", out.written());
+    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "mount", "del", "art" }, &out.writer, &err.writer));
+    try std.testing.expectStringEndsWith(err.written(), "znfsd: mount: needs the running daemon; none answers at /nonexistent/skynet.sock\n");
 }
 
 test "a socket path too long is refused" {

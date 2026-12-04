@@ -21,7 +21,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * MNT: ACCES unless the path lies, reached without links, inside an export admitting the caller, so it tells nothing of other paths
 * Strangers (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * MOUNT EXPORT and DUMP: only the caller's: exports admitting it, each with its rule's client, and its own mount records
-* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); restored ones exempt
+* Mount records: MNT's canonical paths; UMNT canonicalizes too, else trims trailing slashes; 256 per address and 16384 in all, the last 2048 for addresses with under 16, MNT of a path not yet recorded past them answering SERVERFAULT (the server's want, not the caller's); ones an embedder restores exempt
 * READDIR and READDIRPLUS: `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` is a hint the first entry may exceed; a continuation's cookie verifier taken as sent or byte-reversed, as Windows returns it
 * Writes: UNSTABLE ones reach storage by COMMIT, others before the reply; WRITE's wcc has no pre-op attributes, as Linux's server's has none, since the handle's lookup isn't atomic with the write
 * FSINFO: `rtmax`, `rtpref`, and `wtmax` 1 MiB, `wtpref` 64 KiB, `rtmult` and `wtmult` 4096, `dtpref` 64 KiB, `maxfilesize` 2^63−1, `time_delta` 1 ns; properties LINK, SYMLINK, HOMOGENEOUS, and CANSETTIME
@@ -40,7 +40,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Database: WAL mode with a busy timeout, `synchronous = NORMAL` (commits reach the disk at checkpoints), and `checkpoint_fullfsync` (on macOS, checkpoints sync past the drive's cache, as files' syncs do)
 * Durable at once (`wal_checkpoint(FULL)`): the NSM state number at each start, and each newly monitored host before its LOCK's reply or its blocked lock's grant, so a server crash can't lose a host holding a lock, which would hear of no restart (once per host: a checkpoint took about 0.5 ms on ext4 and 12 ms on APFS, in-process)
 * `lock` commands: need the daemon; without it, `list` is empty and `del` fails
-* `mount` commands: work with or without the daemon
+* `mount` commands: need the daemon, as mount records live in it; without it, `list` is empty and `del` fails
 * CLIENT keys: stored canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or member, as do `10.0.0.1/8` and `10.0.0.0/8`
 * Nested exports: a path's export is the longest exported path holding it; export roots are known by device and inode, read fresh, so another spelling (case-insensitive file systems) reaches one only under its own rules
 * Export roots: RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
@@ -62,7 +62,8 @@ NFS v3 server daemon with few options and sensible defaults.
 * Anon: a map's REMOTE-less entry; unmapped IDs and squash use it; without one, unmapped IDs pass through and squash uses the host's `nobody`
 * `serve` ephemera: exports, `--group`, and `--map` shadow stored rules, groups, and maps of the same key while serving, without being stored; `--group` and `--map` repeat, one entry each, merging by name
 * Ephemeral export: `PATH[:OPTIONS[:CLIENTS]]`; escape `:` in PATH as `\:`; OPTIONS and CLIENTS comma-separated; CLIENTS defaults to `*`
-* State: the config file at `--config` (exports, groups, maps); SQLite at `--db` (mount records, statd monitor list, NSM state number); locks and file handles' paths aren't stored
+* State: the config file at `--config` (exports, groups, maps); SQLite at `--db` (statd monitor list, NSM state number); locks, mount records, and file handles' paths aren't stored
+* Mount records: in memory only, so DUMP, `showmount`, and `mount list` show this run's mounts, as no client depends on the list, which RFC 1813 lets go stale (section 5.2.2: entries outlive clients that crash)
 * Lock limits, per address and in all, the last few of the total kept for addresses holding little, so a few can't shut out the rest: locks 2048 and 32768, the last 8192 for addresses with under 32; blocked requests, granted ones awaiting confirmation included, 64 and 1024, the last 256 for under 4; monitored hosts 16 names and 16384, the last 2048 for addresses with none; past any, `denied_nolocks`; locks counted as a request leaves them, after splitting and joining, so joining is never refused and an UNLOCK splitting one past a limit is; the server undoing its own grant, never
 * Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, 64 at once, in up to five rounds 2 s apart for those not answering; grant only lock reclaims from then until ~90 s after the first round of notices ends, at most 150 s in all; and only when that grace period ends drop the hosts monitored before the start, told or not, unless monitored again since, so a restart before they reclaim tells them again
 * Grace period: only when hosts were monitored before the start, not at every start as Linux's lockd opens one: only told hosts reclaim, and every host that holds locks is monitored (save NM_LOCK's, which no notice reaches), so a grace period with none to tell would only refuse new locks for 90 s

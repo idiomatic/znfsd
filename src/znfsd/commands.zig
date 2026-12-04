@@ -1,5 +1,4 @@
-//! The `export`, `group`, and `map` commands, on the config file, and
-//! `mount`, on the database.
+//! The `export`, `group`, and `map` commands, on the config file.
 
 const std = @import("std");
 const Io = std.Io;
@@ -7,26 +6,16 @@ const libnfsd = @import("libnfsd");
 const exports = libnfsd.exports;
 const cli = @import("cli.zig");
 const config = @import("config.zig");
-const Db = @import("db.zig").Db;
 
 pub const Context = struct {
     io: Io,
     /// The config file's path.
     config: []const u8,
-    db: *Db,
     arena: std.mem.Allocator,
     out: *Io.Writer,
     err: *Io.Writer,
     /// What a running daemon serves beyond the config file.
     ephemera: Ephemera = .{},
-    /// The running daemon's locks, which aren't stored; none without it.
-    locks: ?LockHolder = null,
-};
-
-/// Tells whether a host, by name or address, holds any lock.
-pub const LockHolder = struct {
-    ptr: *anyopaque,
-    holds: *const fn (ptr: *anyopaque, host: []const u8) anyerror!bool,
 };
 
 /// A running daemon's ephemeral maps and rules, which stored rules may
@@ -40,7 +29,6 @@ pub fn run(c: Context, noun: cli.Noun, verb: cli.Verb, args: []const []const u8)
     return switch (noun) {
         .@"export" => exportCommand(c, verb, args),
         .group => groupCommand(c, verb, args),
-        .mount => mountCommand(c, verb, args),
         .map => mapCommand(c, verb, args),
         else => unreachable,
     };
@@ -288,38 +276,6 @@ fn mapUser(c: Context, cfg: *const config.Config, name: []const u8) ?[]const u8 
     return null;
 }
 
-fn mountCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
-    switch (verb) {
-        .list => {
-            if (args.len > 1) return usage(c, "mount list [PATH]");
-            var rows: std.ArrayList([2][]const u8) = .empty;
-            for (if (args.len == 1) try c.db.pathMounts(c.arena, args[0]) else try c.db.mounts(c.arena)) |m| try rows.append(c.arena, .{ m.host, m.path });
-            try table(c.out, 2, rows.items);
-        },
-        .del => {
-            if (args.len < 1 or args.len > 2) return usage(c, "mount del HOST [PATH]");
-            const deleted = if (args.len == 2) try c.db.deleteMount(args[0], args[1]) else try c.db.deleteHostMounts(args[0]);
-            if (deleted == 0) {
-                try c.err.print("znfsd: no such mount record\n", .{});
-                return 1;
-            }
-            // Its statd monitor goes too, once it's done with us; a running
-            // daemon then forgets it in memory.
-            if (args.len == 1 or try idle(c, args[0])) try c.db.forgetMonitors(args[0]);
-        },
-        .add, .set => unreachable,
-    }
-    return 0;
-}
-
-/// Whether `host` has no mount records left and holds no locks, so its
-/// statd monitor can go with its last mount record.
-pub fn idle(c: Context, host: []const u8) !bool {
-    if (try c.db.hostMounted(host)) return false;
-    const locks = c.locks orelse return true;
-    return !try locks.holds(locks.ptr, host);
-}
-
 /// Prints rows in columns separated by two spaces.
 pub fn table(out: *Io.Writer, comptime n: usize, rows: []const [n][]const u8) !void {
     var widths: [n]usize = @splat(0);
@@ -337,11 +293,10 @@ pub fn table(out: *Io.Writer, comptime n: usize, rows: []const [n][]const u8) !v
 
 const testing = std.testing;
 
-/// A scratch config file and database, and a context writing to buffers.
+/// A scratch config file, and a context writing to buffers.
 const Scratch = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
-    db: Db,
     dir: []const u8,
     out: Io.Writer.Allocating,
     err: Io.Writer.Allocating,
@@ -352,13 +307,11 @@ const Scratch = struct {
         const arena = s.arena.allocator();
         var buf: [libnfsd.sys.max_path]u8 = undefined;
         s.dir = try arena.dupe(u8, buf[0..try s.tmp.dir.realPath(testing.io, &buf)]);
-        s.db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{s.dir}, 0));
         s.out = .init(arena);
         s.err = .init(arena);
     }
 
     fn deinit(s: *Scratch) void {
-        s.db.close();
         s.arena.deinit();
         s.tmp.cleanup();
     }
@@ -368,7 +321,6 @@ const Scratch = struct {
         return .{
             .io = testing.io,
             .config = std.fmt.allocPrint(arena, "{s}/etc/znfsd.conf", .{s.dir}) catch unreachable,
-            .db = &s.db,
             .arena = arena,
             .out = &s.out.writer,
             .err = &s.err.writer,
@@ -468,49 +420,6 @@ test "a bad file is refused, by lists and edits, and left alone" {
     try testing.expectEqual(1, try run(c, .group, .add, &.{ "lab", "10.2.0.0/16" }));
     try testing.expectEqualStrings(bad, try s.text());
     try testing.expectStringEndsWith(s.err.written(), "etc/znfsd.conf:2: skynet: not rw, ro, squash=root|all|none, or map=MAP\n");
-}
-
-test "mount del forgets the host's monitor, by name or address" {
-    var s: Scratch = undefined;
-    try s.init();
-    defer s.deinit();
-    const c = s.context();
-    const store = s.db.nsmStore();
-    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
-    store.monitor(store.ptr, .{ .name = "hal", .address = "192.168.213.12" });
-    try s.db.addMount("art", "/srv");
-    try s.db.addMount("192.168.213.12", "/srv");
-    try testing.expectEqual(0, try run(c, .mount, .del, &.{"art"}));
-    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/srv" }));
-    try testing.expectEqual(0, (try s.db.monitors(c.arena)).len);
-}
-
-test "mount del HOST PATH keeps the monitor while the host has mounts or locks" {
-    var s: Scratch = undefined;
-    try s.init();
-    defer s.deinit();
-    var c = s.context();
-    const store = s.db.nsmStore();
-    store.monitor(store.ptr, .{ .name = "hal", .address = "192.168.213.12" });
-    try s.db.addMount("192.168.213.12", "/srv");
-    try s.db.addMount("192.168.213.12", "/home");
-    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/srv" }));
-    try testing.expectEqual(1, (try s.db.monitors(c.arena)).len);
-    // Its last mount, while it holds locks.
-    const Holding = struct {
-        fn holds(ptr: *anyopaque, host: []const u8) anyerror!bool {
-            _ = ptr;
-            return std.mem.eql(u8, host, "192.168.213.12");
-        }
-    };
-    var dummy: u8 = 0;
-    c.locks = .{ .ptr = &dummy, .holds = Holding.holds };
-    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/home" }));
-    try testing.expectEqual(1, (try s.db.monitors(c.arena)).len);
-    try s.db.addMount("192.168.213.12", "/home");
-    c.locks = null;
-    try testing.expectEqual(0, try run(c, .mount, .del, &.{ "192.168.213.12", "/home" }));
-    try testing.expectEqual(0, (try s.db.monitors(c.arena)).len);
 }
 
 test "clients are one key however they're written" {

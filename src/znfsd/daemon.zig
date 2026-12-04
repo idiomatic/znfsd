@@ -153,8 +153,8 @@ pub fn serve(
     defer files.deinit();
     var mount: libnfsd.mount.Mount = .init(gpa, table, &files);
     defer mount.deinit();
-    for (try db.mounts(arena)) |m| try mount.restore(io, m.host, m.path);
-    mount.store = db.mountStore();
+    // Mount records live in memory only: no client depends on DUMP's
+    // list, which RFC 1813 lets go stale (section 5.2.2).
     var verifier: [8]u8 = undefined;
     std.mem.writeInt(i64, &verifier, @truncate(Io.Clock.real.now(io).nanoseconds), .big);
     var nfs: libnfsd.nfs.Nfs = .init(gpa, table, &files, verifier);
@@ -415,29 +415,21 @@ const Daemon = struct {
                 return 0;
             },
             .lock => return d.lockCommand(arena, c.verb.?, c.args, out, err),
-            .@"export", .group, .mount, .map => {
+            .mount => return d.mountCommand(arena, c.verb.?, c.args, out, err),
+            .@"export", .group, .map => {
                 const ctx: commands.Context = .{
                     .io = d.io,
                     .config = d.config_path,
-                    .db = d.db,
                     .arena = arena,
                     .out = out,
                     .err = err,
                     .ephemera = .{ .maps = d.ephemeral_maps.keys(), .rules = d.ephemeral_rules },
-                    .locks = .{ .ptr = d, .holds = holdsLocks },
                 };
                 const status = try commands.run(ctx, c.noun, c.verb.?, c.args);
                 if (status != 0 or c.verb.? == .list) return status;
-                switch (c.noun) {
-                    .mount => {
-                        if (c.args.len > 1) try d.mount.unmount(d.io, c.args[0], c.args[1]) else try d.mount.unmountAll(d.io, c.args[0]);
-                        if (c.args.len == 1 or try commands.idle(ctx, c.args[0])) try d.nsm.forget(d.io, c.args[0]);
-                    },
-                    // The file as written, hand edits since the last reload
-                    // included.
-                    else => return d.reloadLocked(err),
-                }
-                return 0;
+                // The file as written, hand edits since the last reload
+                // included.
+                return d.reloadLocked(err);
             },
             .serve, .help => {
                 try err.print("znfsd: {t}: not a command for the daemon\n", .{c.noun});
@@ -446,10 +438,50 @@ const Daemon = struct {
         }
     }
 
-    /// Whether a host, by name or address, holds any live lock.
-    fn holdsLocks(ptr: *anyopaque, host: []const u8) anyerror!bool {
-        const d: *Daemon = @ptrCast(@alignCast(ptr));
-        return try d.nlm.locks.hostHolds(d.io, host) or try d.nlm.locks.addressHolds(d.io, host);
+    /// `mount list [PATH]` and `mount del HOST [PATH]`, on the records
+    /// this run's MNTs made.
+    fn mountCommand(d: *Daemon, arena: std.mem.Allocator, verb: cli.Verb, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+        const records = try d.mount.snapshot(d.io, arena);
+        std.mem.sort(libnfsd.mount.Record, records, {}, struct {
+            fn lessThan(_: void, a: libnfsd.mount.Record, b: libnfsd.mount.Record) bool {
+                const order = std.mem.order(u8, a.path, b.path);
+                return order == .lt or (order == .eq and std.mem.lessThan(u8, a.host, b.host));
+            }
+        }.lessThan);
+        switch (verb) {
+            .list => {
+                if (args.len > 1) return usage(err, "mount list [PATH]");
+                var rows: std.ArrayList([2][]const u8) = .empty;
+                for (records) |r| {
+                    if (args.len == 1 and !std.mem.eql(u8, r.path, args[0])) continue;
+                    try rows.append(arena, .{ r.host, r.path });
+                }
+                try commands.table(out, 2, rows.items);
+                return 0;
+            },
+            .del => {
+                if (args.len < 1 or args.len > 2) return usage(err, "mount del HOST [PATH]");
+                const found = for (records) |r| {
+                    if (std.mem.eql(u8, r.host, args[0]) and (args.len == 1 or std.mem.eql(u8, r.path, args[1]))) break true;
+                } else false;
+                if (!found) {
+                    try err.writeAll("znfsd: no such mount record\n");
+                    return 1;
+                }
+                if (args.len == 2) try d.mount.unmount(d.io, args[0], args[1]) else try d.mount.unmountAll(d.io, args[0]);
+                // Its statd monitor goes too, once it's done with us.
+                if (args.len == 1 or try d.idle(arena, args[0])) try d.nsm.forget(d.io, args[0]);
+                return 0;
+            },
+            .add, .set => unreachable,
+        }
+    }
+
+    /// Whether `host` has no mount records left and holds no locks, so its
+    /// statd monitor can go with its last mount record.
+    fn idle(d: *Daemon, arena: std.mem.Allocator, host: []const u8) !bool {
+        for (try d.mount.snapshot(d.io, arena)) |r| if (std.mem.eql(u8, r.host, host)) return false;
+        return !(try d.nlm.locks.hostHolds(d.io, host) or try d.nlm.locks.addressHolds(d.io, host));
     }
 
     /// `lock list [PATH]` and `lock del HOST [PATH]`, on the live locks.
@@ -822,74 +854,158 @@ test "hosts told of a restart stay stored until the grace period ends" {
     try testing.expectEqual(0, (try db.monitors(arena)).len);
 }
 
-test "reload and commands put the config file in force; a bad one changes nothing" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [libnfsd.sys.max_path]u8 = undefined;
-    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var db: dbm.Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
-    defer db.close();
-    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "export {s} * ro\n", .{dir}) });
+/// A daemon's parts, with no service running, over a scratch directory.
+const Harness = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    dir: []const u8,
+    db: dbm.Db,
+    files: libnfsd.files.Files,
+    mount: libnfsd.mount.Mount,
+    nfs: libnfsd.nfs.Nfs,
+    locks: libnfsd.locks.Locks,
+    nsm: libnfsd.nsm.Nsm,
+    nlm: libnfsd.nlm.Nlm,
+    maps: std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty,
+    d: Daemon,
+    out: Io.Writer.Allocating,
+    err: Io.Writer.Allocating,
 
     const empty: exports.Table = .{};
-    var files: libnfsd.files.Files = .init(testing.allocator);
-    defer files.deinit();
-    var mount: libnfsd.mount.Mount = .init(testing.allocator, &empty, &files);
-    defer mount.deinit();
-    var nfs: libnfsd.nfs.Nfs = .init(testing.allocator, &empty, &files, @splat(0));
-    const maps: std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty;
-    var d: Daemon = .{
-        .io = io,
-        .gpa = testing.allocator,
-        .db = &db,
-        .config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir}),
-        .tables = .init(testing.allocator),
-        .ephemeral_rules = &.{},
-        .ephemeral_groups = &.{},
-        .ephemeral_maps = &maps,
-        .maps_enabled = true,
-        .mount = &mount,
-        .nfs = &nfs,
-        .files = &files,
-        .nlm = undefined,
-        .nsm = undefined,
-        .table = &empty,
-        .activity = .init(testing.allocator, io),
-    };
-    defer d.activity.deinit();
-    defer d.tables.deinit();
-    var out: Io.Writer.Allocating = .init(arena);
-    var err: Io.Writer.Allocating = .init(arena);
-    try testing.expectEqual(0, try d.reload(&err.writer));
+
+    fn init(h: *Harness) !void {
+        const io = testing.io;
+        h.tmp = testing.tmpDir(.{});
+        h.arena_state = .init(testing.allocator);
+        const arena = h.arena_state.allocator();
+        var buf: [libnfsd.sys.max_path]u8 = undefined;
+        h.dir = try arena.dupe(u8, buf[0..try h.tmp.dir.realPath(io, &buf)]);
+        h.db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{h.dir}, 0));
+        h.files = .init(testing.allocator);
+        h.mount = .init(testing.allocator, &empty, &h.files);
+        h.nfs = .init(testing.allocator, &empty, &h.files, @splat(0));
+        h.locks = .init(testing.allocator);
+        h.nsm = .init(testing.allocator, 1);
+        h.nsm.store = h.db.nsmStore();
+        h.nlm = .init(testing.allocator, &h.nfs, &h.locks, &h.nsm);
+        h.maps = .empty;
+        h.d = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .db = &h.db,
+            .config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{h.dir}),
+            .tables = .init(testing.allocator),
+            .ephemeral_rules = &.{},
+            .ephemeral_groups = &.{},
+            .ephemeral_maps = &h.maps,
+            .maps_enabled = true,
+            .mount = &h.mount,
+            .nfs = &h.nfs,
+            .files = &h.files,
+            .nlm = &h.nlm,
+            .nsm = &h.nsm,
+            .table = &empty,
+            .activity = .init(testing.allocator, io),
+        };
+        h.out = .init(arena);
+        h.err = .init(arena);
+    }
+
+    fn deinit(h: *Harness) void {
+        h.d.activity.deinit();
+        h.d.tables.deinit();
+        h.nlm.deinit(testing.io);
+        h.nsm.deinit();
+        h.locks.deinit();
+        h.mount.deinit();
+        h.files.deinit();
+        h.db.close();
+        h.arena_state.deinit();
+        h.tmp.cleanup();
+    }
+
+    /// Runs a command as the control socket would.
+    fn command(h: *Harness, words: []const []const u8) u8 {
+        return Daemon.handle(&h.d, h.arena_state.allocator(), words, &h.out.writer, &h.err.writer);
+    }
+
+    fn writeConfig(h: *Harness, comptime fmt: []const u8, args: anytype) !void {
+        try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(h.arena_state.allocator(), fmt, args) });
+    }
+
+    fn monitored(h: *Harness) !usize {
+        return (try h.db.monitors(h.arena_state.allocator())).len;
+    }
+};
+
+test "reload and commands put the config file in force; a bad one changes nothing" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    const d = &h.d;
+    try h.writeConfig("export {s} * ro\n", .{h.dir});
+    try testing.expectEqual(0, try d.reload(&h.err.writer));
     try testing.expectEqual(1, d.table.rules.len);
     try testing.expect(d.table.rules[0].options.read_only);
-    try testing.expectEqual(d.table, nfs.table);
+    try testing.expectEqual(d.table, h.nfs.table);
 
     // A bad file is refused, and the rules in force stay.
     const before = d.table;
-    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "export {s} * ro\nexport {s} * skynet\n", .{ dir, dir }) });
-    try testing.expectEqual(1, Daemon.handle(&d, arena, &.{"reload"}, &out.writer, &err.writer));
+    try h.writeConfig("export {s} * ro\nexport {s} * skynet\n", .{ h.dir, h.dir });
+    try testing.expectEqual(1, h.command(&.{"reload"}));
     try testing.expectEqual(before, d.table);
-    try testing.expect(std.mem.indexOf(u8, err.written(), "znfsd.conf:2: skynet: not rw, ro") != null);
-    try testing.expect(std.mem.indexOf(u8, err.written(), "not reloaded; the rules in force stay") != null);
+    try testing.expect(std.mem.indexOf(u8, h.err.written(), "znfsd.conf:2: skynet: not rw, ro") != null);
+    try testing.expect(std.mem.indexOf(u8, h.err.written(), "not reloaded; the rules in force stay") != null);
     // Commands refuse to edit it.
-    try testing.expectEqual(1, Daemon.handle(&d, arena, &.{ "export", "add", dir, "10.0.0.0/8" }, &out.writer, &err.writer));
+    try testing.expectEqual(1, h.command(&.{ "export", "add", h.dir, "10.0.0.0/8" }));
     try testing.expectEqual(before, d.table);
 
     // Fixed by hand and reloaded; then a command applies at once, to the
     // file as it is.
-    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\n", .{dir}) });
-    try testing.expectEqual(0, Daemon.handle(&d, arena, &.{"reload"}, &out.writer, &err.writer));
+    try h.writeConfig("# by hand\nexport {s} * rw\n", .{h.dir});
+    try testing.expectEqual(0, h.command(&.{"reload"}));
     try testing.expect(!d.table.rules[0].options.read_only);
-    try testing.expectEqual(0, Daemon.handle(&d, arena, &.{ "export", "add", dir, "10.0.0.0/8", "ro" }, &out.writer, &err.writer));
+    try testing.expectEqual(0, h.command(&.{ "export", "add", h.dir, "10.0.0.0/8", "ro" }));
     try testing.expectEqual(2, d.table.rules.len);
-    try testing.expectEqual(d.table, mount.table);
+    try testing.expectEqual(d.table, h.mount.table);
     try testing.expectEqualStrings(
-        try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ dir, dir }),
-        try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited),
+        try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ h.dir, h.dir }),
+        try h.tmp.dir.readFileAlloc(testing.io, "znfsd.conf", arena, .unlimited),
     );
+}
+
+test "mount list and del act on this run's records, and del forgets the host's monitor" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const io = testing.io;
+    try h.mount.restore(io, "art", "/srv");
+    try h.mount.restore(io, "192.168.213.12", "/srv");
+    try h.mount.restore(io, "192.168.213.12", "/home");
+    try h.nsm.monitor(io, "art", .{ .ip4 = .{ .bytes = .{ 192, 168, 213, 11 }, .port = 0 } });
+    try h.nsm.monitor(io, "hal", .{ .ip4 = .{ .bytes = .{ 192, 168, 213, 12 }, .port = 0 } });
+    try testing.expectEqual(0, h.command(&.{ "mount", "list", "/srv" }));
+    try testing.expectEqualStrings("192.168.213.12  /srv\nart             /srv\n", h.out.written());
+    try testing.expectEqual(1, h.command(&.{ "mount", "del", "skynet" }));
+
+    // By name, every record and the monitor go.
+    try testing.expectEqual(0, h.command(&.{ "mount", "del", "art" }));
+    try testing.expectEqual(1, try h.monitored());
+    // By address and path, the monitor stays while the host has mounts
+    try testing.expectEqual(0, h.command(&.{ "mount", "del", "192.168.213.12", "/srv" }));
+    try testing.expectEqual(1, try h.monitored());
+    // or locks,
+    const owner: libnfsd.locks.Owner = .{ .host = "hal", .address = "192.168.213.12", .svid = 1, .oh = "x" };
+    try testing.expect(try h.locks.acquire(io, .{ .fsid = 1, .inode = 2 }, owner, true, .{ .start = 0, .end = 1 }));
+    try testing.expectEqual(0, h.command(&.{ "mount", "del", "192.168.213.12", "/home" }));
+    try testing.expectEqual(1, try h.monitored());
+    // and goes with its last record once it holds none.
+    try h.mount.restore(io, "192.168.213.12", "/home");
+    _ = try h.nlm.releaseHost(io, "hal");
+    try testing.expectEqual(0, h.command(&.{ "mount", "del", "192.168.213.12", "/home" }));
+    try testing.expectEqual(0, try h.monitored());
+    h.out.clearRetainingCapacity();
+    try testing.expectEqual(0, h.command(&.{ "mount", "list" }));
+    try testing.expectEqualStrings("", h.out.written());
 }

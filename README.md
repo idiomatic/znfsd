@@ -34,7 +34,7 @@ sudo znfsd export add /srv/projects 10.0.0.9 rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, and `mount` the database, except `lock del`, which needs the daemon (and `lock list` prints nothing, as no locks are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
 
 Where things live, unless `--config`, `--db`, and `--socket` say otherwise:
 
@@ -163,7 +163,7 @@ If the host's own NFS server or kernel lock manager already holds a port or RPC 
 
 ## State and recovery
 
-znfsd keeps exports, groups, maps, mount records, and statd's monitor list in SQLite. Locks live only in memory: after a restart, once every service is up, znfsd notifies its clients, 64 at once, retrying those that don't answer, and they reclaim their locks during a grace period lasting about 90 seconds past the first round of notices (150 seconds at most). Locks coordinate NFS clients with each other; processes on the server itself don't see them.
+znfsd keeps exports, groups, and maps in its config file, and statd's monitor list in SQLite. Mount records live only in memory, so `showmount -a` and `znfsd mount list` show what clients mounted since the daemon started; no client relies on them, and NFS v3 already lets them go stale (a client that crashes leaves its records behind). Locks live only in memory: after a restart, once every service is up, znfsd notifies its clients, 64 at once, retrying those that don't answer, and they reclaim their locks during a grace period lasting about 90 seconds past the first round of notices (150 seconds at most). Locks coordinate NFS clients with each other; processes on the server itself don't see them.
 
 A lock needs the access Linux's server opens the file with: an exclusive lock, write permission on a read-write export; a shared one, read permission; owners may lock their files whatever the mode. Clients are monitored by the name they give and the address they call from together, so when one restarts and says so, only its own locks go, not those of a neighbor behind the same NAT. `znfsd lock del HOST` releases a host's locks by hand, and `znfsd mount del HOST` forgets its mount records; each, given no path, also drops it from the monitor list, as does `mount del HOST PATH` once the host has no mounts or locks left.
 
