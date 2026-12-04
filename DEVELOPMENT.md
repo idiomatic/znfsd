@@ -222,6 +222,7 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changes the database's integrity, which held throughout.
 
+* **macOS generations may depend on who stats:** macOS reports `st_gen` only to root, so a root server acting as a caller may read 0 where it read the real generation as itself, and a handle made one way would then go stale checked the other (inferred from the crash-fix work; unchecked). Read the generation as the server, or not at all, on macOS.
 * **Handles don't survive a reboot on btrfs:** a handle's filesystem ID is the device number, and btrfs gives each mount an anonymous one that changed at boot (38, then 37, then 39), so after two of three VM reboots every handle on `/srv/crash` was stale, the client's mount root included (`ls: cannot access '/mnt/crash': Stale file handle`), until the client remounted; the ext4 loop export's 7:0 held. Linux's nfsd identifies file systems by UUID for this reason. [Opening by handle](#opening-by-handle)'s filesystem ID (`f_fsid` from the UUID) fixes it; not small.
 
 ## To do
