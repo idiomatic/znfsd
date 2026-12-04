@@ -16,6 +16,23 @@ const sqlite = struct {
     /// SQLITE_TRANSIENT: SQLite copies bound text.
     const transient: ?*const anyopaque = @ptrFromInt(std.math.maxInt(usize));
 
+    const fcntl_journal_pointer = 28;
+    const sync_full = 3;
+    /// `sqlite3_file`, whose methods begin as below.
+    const File = extern struct { methods: ?*const IoMethods };
+    const IoMethods = extern struct {
+        version: c_int,
+        close: *const fn (*File) callconv(.c) c_int,
+        read: *const anyopaque,
+        write: *const anyopaque,
+        truncate: *const anyopaque,
+        sync: *const fn (*File, flags: c_int) callconv(.c) c_int,
+    };
+
+    extern fn sqlite3_file_control(db: ?*anyopaque, name: [*:0]const u8, op: c_int, arg: ?*anyopaque) c_int;
+    extern fn sqlite3_db_mutex(db: ?*anyopaque) ?*anyopaque;
+    extern fn sqlite3_mutex_enter(m: ?*anyopaque) void;
+    extern fn sqlite3_mutex_leave(m: ?*anyopaque) void;
     extern fn sqlite3_open_v2(path: [*:0]const u8, db: *?*anyopaque, flags: c_int, vfs: ?[*:0]const u8) c_int;
     extern fn sqlite3_close_v2(db: ?*anyopaque) c_int;
     extern fn sqlite3_errmsg(db: ?*anyopaque) [*:0]const u8;
@@ -114,7 +131,8 @@ pub const Db = struct {
         // WAL syncs at checkpoints, not each commit: a power loss can drop
         // the last commits, never corrupt, and the file-handle cache writes
         // on every first lookup. The NSM state number and new monitors are
-        // checkpointed.
+        // checkpointed, and the WAL synced before replies giving out or
+        // moving handles (`syncWal`).
         try db.exec("PRAGMA synchronous = NORMAL");
         // Checkpoints past the drive's cache on macOS, as `sys.sync` syncs.
         try db.exec("PRAGMA checkpoint_fullfsync = ON");
@@ -215,6 +233,24 @@ pub const Db = struct {
         if (wait) db.batch_mutex.lockUncancelable(io.?);
         defer if (wait) db.batch_mutex.unlock(io.?);
         try db.exec("PRAGMA wal_checkpoint(FULL)");
+    }
+
+    /// Syncs the WAL, so every commit so far survives a power loss, which
+    /// `synchronous = NORMAL` leaves to the next checkpoint. Cheaper than a
+    /// checkpoint: nothing is copied, and only the WAL is synced. Fully, as
+    /// `sys.sync` does, so on macOS past the drive's cache.
+    pub fn syncWal(db: *Db) Error!void {
+        // The connection's own mutex, as SQLite's calls take it, so the
+        // file isn't used meanwhile.
+        const mutex = sqlite.sqlite3_db_mutex(db.handle);
+        sqlite.sqlite3_mutex_enter(mutex);
+        defer sqlite.sqlite3_mutex_leave(mutex);
+        var file: ?*sqlite.File = null;
+        if (sqlite.sqlite3_file_control(db.handle, "main", sqlite.fcntl_journal_pointer, @ptrCast(&file)) != sqlite.ok) return error.Sqlite;
+        const f = file orelse return;
+        // Not open until the first write: nothing to sync.
+        const methods = f.methods orelse return;
+        if (methods.sync(f, sqlite.sync_full) != sqlite.ok) return error.Sqlite;
     }
 
     /// Runs `sql` with text parameters, ignoring any rows; returns how many
@@ -466,11 +502,47 @@ pub const Db = struct {
             }
             fn renamePrefix(ptr: *anyopaque, old: []const u8, new: []const u8) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                _ = d.run("UPDATE file_handles SET path = ?2 || substr(path, length(?1) + 1) " ++
-                    "WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'", &.{ old, new }) catch {};
+                _ = d.run(rename_prefix_sql, &.{ old, new }) catch {};
+            }
+            fn sync(ptr: *anyopaque) void {
+                const d: *Db = @ptrCast(@alignCast(ptr));
+                d.syncWal() catch {};
             }
         };
-        return .{ .ptr = db, .remember = S.remember, .rememberMany = rememberMany, .lookup = S.lookup, .renamePrefix = S.renamePrefix };
+        return .{
+            .ptr = db,
+            .remember = S.remember,
+            .rememberMany = rememberMany,
+            .lookup = S.lookup,
+            .renamePrefix = S.renamePrefix,
+            .moveDir = moveDir,
+            .sync = S.sync,
+        };
+    }
+
+    const rename_prefix_sql = "UPDATE file_handles SET path = ?2 || substr(path, length(?1) + 1) " ++
+        "WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'";
+
+    /// Stores a renamed directory's path and its descendants' in one
+    /// transaction.
+    fn moveDir(ptr: *anyopaque, key: libnfsd.files.Key, old: []const u8, new: []const u8) void {
+        const d: *Db = @ptrCast(@alignCast(ptr));
+        // Without an `Io`, nothing else uses the connection.
+        if (d.io) |io| d.batch_mutex.lockUncancelable(io);
+        defer if (d.io) |io| d.batch_mutex.unlock(io);
+        in_batch = true;
+        defer in_batch = false;
+        d.exec("BEGIN IMMEDIATE") catch return;
+        var k: HandleKey = undefined;
+        _ = d.run(remember_sql, &(k.texts(key) ++ .{new})) catch {
+            d.exec("ROLLBACK") catch {};
+            return;
+        };
+        _ = d.run(rename_prefix_sql, &.{ old, new }) catch {
+            d.exec("ROLLBACK") catch {};
+            return;
+        };
+        d.exec("COMMIT") catch d.exec("ROLLBACK") catch {};
     }
 
     /// The export ID of paths stored before they were kept by export.
@@ -915,4 +987,32 @@ test "new monitors are in the database file, not only its WAL" {
     var crashed: Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/crashed.db", .{dir}, 0));
     defer crashed.close();
     try testing.expectEqual(1, (try crashed.monitors(arena)).len);
+}
+
+test "a renamed directory's path and its children's are stored together, and the WAL syncs" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db: Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
+    defer db.close();
+    db.io = io;
+    try db.syncWal();
+    const store = db.filesStore();
+    const key = struct {
+        fn of(inode: u64) libnfsd.files.Key {
+            return .{ .export_id = 1, .fsid = @splat(0), .inode = inode };
+        }
+    }.of;
+    store.remember(store.ptr, key(1), "/srv/box");
+    store.remember(store.ptr, key(2), "/srv/box/hal");
+    store.moveDir.?(store.ptr, key(1), "/srv/box", "/srv/crate");
+    try db.syncWal();
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("/srv/crate", out[0..store.lookup(store.ptr, key(1), &out).?]);
+    try testing.expectEqualStrings("/srv/crate/hal", out[0..store.lookup(store.ptr, key(2), &out).?]);
 }

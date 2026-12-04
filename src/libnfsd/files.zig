@@ -35,6 +35,14 @@ pub const Store = struct {
     /// Copies the stored path into `out` and returns its length, if known.
     lookup: *const fn (ptr: *anyopaque, key: Key, out: []u8) ?usize,
     renamePrefix: *const fn (ptr: *anyopaque, old: []const u8, new: []const u8) void,
+    /// Stores a renamed directory's path, `new`, and moves its
+    /// descendants' from beneath `old` to beneath `new`, as one change, so
+    /// a crash keeps all or none; without it, `remember`, then
+    /// `renamePrefix`.
+    moveDir: ?*const fn (ptr: *anyopaque, key: Key, old: []const u8, new: []const u8) void = null,
+    /// Makes everything stored so far survive a crash, before replies that
+    /// hand out or move a handle; without it, the embedder's store decides.
+    sync: ?*const fn (ptr: *anyopaque) void = null,
 };
 
 pub const Files = struct {
@@ -75,26 +83,60 @@ pub const Files = struct {
 
     /// Records `path` as where `h`'s file is.
     pub fn remember(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
-        {
-            // The store can be slow, so the lock isn't held across it.
-            try f.lock(io);
-            defer f.mutex.unlock(io);
-            const gop = try f.paths.getOrPut(f.gpa, Key.of(h));
-            if (gop.found_existing) {
-                if (std.mem.eql(u8, gop.value_ptr.*, path)) return;
-                f.gpa.free(gop.value_ptr.*);
-            }
-            gop.value_ptr.* = f.gpa.dupe(u8, path) catch |err| {
-                f.paths.removeByPtr(gop.key_ptr);
-                return err;
-            };
-        }
+        if (!try f.cache(io, h, path)) return;
         if (f.store) |s| {
             // The store is the server's own: never touched as a caller.
             const caller = sys.pause();
             s.remember(s.ptr, Key.of(h), path);
             try sys.@"resume"(caller);
         }
+    }
+
+    /// Records `path` as where `h`'s file is, durably if it's new, as for
+    /// a reply handing out its handle, which a crash mustn't make stale.
+    pub fn rememberDurably(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
+        if (!try f.cache(io, h, path)) return;
+        if (f.store) |s| {
+            const caller = sys.pause();
+            s.remember(s.ptr, Key.of(h), path);
+            if (s.sync) |sync| sync(s.ptr);
+            try sys.@"resume"(caller);
+        }
+    }
+
+    /// Caches `path` as `h`'s; returns whether it's new.
+    fn cache(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!bool {
+        // The store can be slow, so the lock isn't held across it.
+        try f.lock(io);
+        defer f.mutex.unlock(io);
+        const gop = try f.paths.getOrPut(f.gpa, Key.of(h));
+        if (gop.found_existing) {
+            if (std.mem.eql(u8, gop.value_ptr.*, path)) return false;
+            f.gpa.free(gop.value_ptr.*);
+        }
+        gop.value_ptr.* = f.gpa.dupe(u8, path) catch |err| {
+            f.paths.removeByPtr(gop.key_ptr);
+            return err;
+        };
+        return true;
+    }
+
+    /// After the directory `h` moves from `old` to `new`, records its path
+    /// and moves those of everything beneath it, storing them as one
+    /// change, durably.
+    pub fn moveDir(f: *Files, io: Io, h: fh.Handle, old: []const u8, new: []const u8) Error!void {
+        _ = try f.cache(io, h, new);
+        try f.cacheRenamePrefix(io, old, new);
+        const s = f.store orelse return;
+        const caller = sys.pause();
+        if (s.moveDir) |move| {
+            move(s.ptr, Key.of(h), old, new);
+        } else {
+            s.remember(s.ptr, Key.of(h), new);
+            s.renamePrefix(s.ptr, old, new);
+        }
+        if (s.sync) |sync| sync(s.ptr);
+        try sys.@"resume"(caller);
     }
 
     /// Records many paths, storing only those new or changed, all at once.
@@ -136,6 +178,15 @@ pub const Files = struct {
     /// After a directory moves from `old` to `new`, moves the cached paths
     /// of everything beneath it too, forgetting those grown too long to use.
     pub fn renamePrefix(f: *Files, io: Io, old: []const u8, new: []const u8) Error!void {
+        try f.cacheRenamePrefix(io, old, new);
+        if (f.store) |s| {
+            const caller = sys.pause();
+            s.renamePrefix(s.ptr, old, new);
+            try sys.@"resume"(caller);
+        }
+    }
+
+    fn cacheRenamePrefix(f: *Files, io: Io, old: []const u8, new: []const u8) Error!void {
         try f.lock(io);
         defer f.mutex.unlock(io);
         var too_long: std.ArrayList(Key) = .empty;
@@ -153,11 +204,6 @@ pub const Files = struct {
             kv.value_ptr.* = moved;
         }
         for (too_long.items) |k| if (f.paths.fetchRemove(k)) |kv| f.gpa.free(kv.value);
-        if (f.store) |s| {
-            const caller = sys.pause();
-            s.renamePrefix(s.ptr, old, new);
-            try sys.@"resume"(caller);
-        }
     }
 
     /// A last-known path of a file, through any export, copied into

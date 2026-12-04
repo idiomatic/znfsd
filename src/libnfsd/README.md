@@ -176,7 +176,7 @@ Without hooks, file handles go stale and mounts and monitors are forgotten when 
 
 | Hook | Field | Calls |
 |---|---|---|
-| `files.Store` | `Files.store` | `remember` (a file's path by `files.Key`: export ID, file-system ID, and inode), optional `rememberMany` (one transaction), `lookup`, and `renamePrefix` (a directory moved) |
+| `files.Store` | `Files.store` | `remember` (a file's path by `files.Key`: export ID, file-system ID, and inode), optional `rememberMany` (one transaction), `lookup`, `renamePrefix` (a directory moved), optional `moveDir` (a moved directory's path and its descendants', as one change), and optional `sync` (make what's stored durable, called before replies giving out or moving handles) |
 | `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
 | `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, and `forget`, of a name or address |
 
