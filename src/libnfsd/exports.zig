@@ -191,6 +191,11 @@ fn trimDot(name: []const u8) []const u8 {
     return std.mem.trimEnd(u8, name, ".");
 }
 
+/// A stable ID for an export, carried in its file handles.
+pub fn exportId(path: []const u8) u32 {
+    return std.hash.Fnv1a_32.hash(path);
+}
+
 pub const Rule = struct {
     path: []const u8,
     client: Client,
@@ -292,6 +297,23 @@ pub const Table = struct {
         return false;
     }
 
+    /// The export holding `path`: the longest exported path containing it.
+    pub fn exportOf(t: *const Table, path: []const u8) ?[]const u8 {
+        var export_path: ?[]const u8 = null;
+        for (t.rules) |r| {
+            if (contains(r.path, path) and (export_path == null or r.path.len > export_path.?.len)) {
+                export_path = r.path;
+            }
+        }
+        return export_path;
+    }
+
+    /// The export whose ID is `id`, by path.
+    pub fn exportWithId(t: *const Table, id: u32) ?[]const u8 {
+        for (t.rules) |r| if (exportId(r.path) == id) return r.path;
+        return null;
+    }
+
     pub const Match = struct {
         /// The export containing the requested path.
         path: []const u8,
@@ -302,13 +324,7 @@ pub const Table = struct {
     /// longest exported path containing `path`, and within it the most
     /// specific matching client wins whole.
     pub fn match(t: *const Table, path: []const u8, peer: net.IpAddress, name: ?[]const u8) ?Match {
-        var export_path: ?[]const u8 = null;
-        for (t.rules) |r| {
-            if (contains(r.path, path) and (export_path == null or r.path.len > export_path.?.len)) {
-                export_path = r.path;
-            }
-        }
-        const p = export_path orelse return null;
+        const p = t.exportOf(path) orelse return null;
         var best: ?*const Rule = null;
         for (t.rules) |*r| {
             if (!std.mem.eql(u8, r.path, p) or !r.client.matches(peer, name, &t.groups)) continue;

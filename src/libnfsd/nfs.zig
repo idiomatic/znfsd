@@ -12,7 +12,7 @@ const fh = @import("fh.zig");
 const sys = @import("sys.zig");
 const files_ = @import("files.zig");
 const Files = files_.Files;
-const exportId = @import("mount.zig").exportId;
+const exportId = exports.exportId;
 
 pub const prog: u32 = 100003;
 pub const vers: u32 = 3;
@@ -262,10 +262,7 @@ pub const Nfs = struct {
         const h = fh.Handle.decode(bytes) catch return .stale;
         const table = @atomicLoad(*const exports.Table, &n.table, .acquire);
         var attr: sys.Attr = undefined;
-        const path = n.files.resolve(io, h, &out.path_buf, &attr) catch |err| switch (err) {
-            error.Stale => exportRootPath(n.files, table, io, h, &attr, &out.path_buf) orelse return .stale,
-            error.Canceled, error.ResumeFailed => return .stale,
-        };
+        const path = n.files.resolve(io, h, table, &out.path_buf, &attr) catch return .stale;
         const match = table.match(path, from, null) orelse return .stale;
         if (exportId(match.path) != h.export_id) return .stale;
         const auth: ?rpc.AuthSys = if (cred.flavor == .sys) rpc.AuthSys.decode(cred.body) catch null else null;
@@ -405,9 +402,9 @@ const Request = struct {
 
     /// Attributes as the client sees them: owners mapped back to its IDs,
     /// and the fileid made unique across file systems.
-    fn outward(r: *const Request, a: sys.Attr) Outward {
+    fn outward(r: *Request, a: sys.Attr) Error!Outward {
         var out = a;
-        out.ino = r.fileid(a.dev, a.ino);
+        out.ino = try r.fileid(a.dev, a.ino);
         if (r.map) |m| {
             out.uid = m.remoteUid(a.uid);
             out.gid = m.remoteGid(a.gid);
@@ -416,25 +413,27 @@ const Request = struct {
     }
 
     /// A file's fileid: its inode on the export root's own file system;
-    /// elsewhere (crossmnt), its inode with bits of the file system's ID
-    /// folded in, since clients report one device for the whole mount.
-    fn fileid(r: *const Request, dev: u64, ino: u64) u64 {
+    /// elsewhere (crossmnt), its inode with bits of the file system's
+    /// stable ID folded in (its device number until one is known), since
+    /// clients report one device for the whole mount.
+    fn fileid(r: *Request, dev: u64, ino: u64) Error!u64 {
         const root = r.root_dev orelse return ino;
         if (dev == root) return ino;
-        const salt = std.hash.Wyhash.hash(0, std.mem.asBytes(&dev)) << 40 | 1 << 63;
+        const id = try r.n.files.volumes.idOfDev(r.ctx.io, dev) orelse dev;
+        const salt = std.hash.Wyhash.hash(0, std.mem.asBytes(&id)) << 40 | 1 << 63;
         return ino ^ salt;
     }
 
     fn fattrOut(r: *Request, a: sys.Attr) Error!void {
-        try fattr(r.e, r.outward(a));
+        try fattr(r.e, try r.outward(a));
     }
 
     fn postOp(r: *Request, a: ?sys.Attr) Error!void {
-        try postOpAttr(r.e, if (a) |x| r.outward(x) else null);
+        try postOpAttr(r.e, if (a) |x| try r.outward(x) else null);
     }
 
     fn wccData(r: *Request, pre: ?sys.Attr, post: ?sys.Attr) Error!void {
-        try wcc(r.e, pre, if (post) |x| r.outward(x) else null);
+        try wcc(r.e, pre, if (post) |x| try r.outward(x) else null);
     }
 
     /// Owners a client asks to set, as host IDs.
@@ -470,8 +469,8 @@ const Request = struct {
         if (!r.table.admits(r.ctx.from, null)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         var attr: sys.Attr = undefined;
-        const path = r.n.files.resolve(r.ctx.io, h, buf, &attr) catch |err| switch (err) {
-            error.Stale => r.exportRoot(h, &attr, buf) orelse return .{ .failed = .stale },
+        const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
+            error.Stale => return .{ .failed = .stale },
             error.Canceled, error.ResumeFailed => |e| return e,
         };
         const match = r.table.match(path, r.ctx.from, null) orelse return .{ .failed = .acces };
@@ -485,10 +484,6 @@ const Request = struct {
             if (sys.become(.{ .uid = c.uid, .gid = c.gid, .gids = c.gids }) != .SUCCESS) return .{ .failed = .serverfault };
         }
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
-    }
-
-    fn exportRoot(r: *Request, h: fh.Handle, attr: *sys.Attr, buf: *[sys.max_path + 1]u8) ?[:0]const u8 {
-        return exportRootPath(r.n.files, r.table, r.ctx.io, h, attr, buf);
     }
 
     fn getattr(r: *Request) Error!void {
@@ -533,14 +528,15 @@ const Request = struct {
         } else join(&target_buf, dir.path, name) orelse return fail(r, .nametoolong, dir.attr);
 
         var attr: sys.Attr = undefined;
-        const e = sys.lstatSafe(target, &attr);
+        var parent: sys.Parent = undefined;
+        var e = parent.open(target);
         if (e != .SUCCESS) return fail(r, .fromErrno(e), dir.attr);
-        var export_path = dir.match.path;
-        if (!dot) if (r.table.rootAt(name, attr)) |root| {
-            target = copyZ(&target_buf, root);
-            export_path = root;
-        };
-        const h: fh.Handle = .fromAttr(exportId(export_path), attr);
+        defer sys.closeFd(parent.fd);
+        e = sys.statAt(parent.fd, parent.name, &attr);
+        if (e != .SUCCESS) return fail(r, .fromErrno(e), dir.attr);
+        const root = if (dot) null else r.table.rootAt(name, attr);
+        const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse dir.match.path), parent.fd, parent.name, attr);
+        if (root) |p| target = copyZ(&target_buf, p);
         try r.n.files.remember(r.ctx.io, h, target);
         try r.status(.ok);
         try r.e.opaque_(&h.encode());
@@ -704,7 +700,7 @@ const Request = struct {
             if (joined != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS) {
                 const root = r.table.rootAt(entry.name, attr);
                 const path = root orelse joined.?;
-                const h: fh.Handle = .fromAttr(exportId(root orelse l.dir.match.path), attr);
+                const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse l.dir.match.path), l.fd, entry.name, attr);
                 try entries.append(arena_state.allocator(), .{
                     .key = .of(h),
                     .path = try arena_state.allocator().dupe(u8, path),
@@ -774,7 +770,7 @@ const Request = struct {
         /// Encodes an entry's fileid, name, and cookie.
         fn encode(l: *const Listing, r: *Request, e: sys.DirReader.Entry) Error!void {
             try r.e.boolean(true);
-            try r.e.u64_(r.fileid(l.dir.attr.dev, e.ino));
+            try r.e.u64_(try r.fileid(l.dir.attr.dev, e.ino));
             try r.e.string(e.name);
             try r.e.u64_(l.index);
         }
@@ -1233,7 +1229,7 @@ const Request = struct {
         if (have) {
             // A new directory may be the root of an export that lacked one.
             const root = r.table.rootAt(w.name, attr);
-            const h: fh.Handle = .fromAttr(exportId(root orelse w.dir.match.path), attr);
+            const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse w.dir.match.path), w.fd, w.name, attr);
             // Durably, as the handle must outlive a crash, as the file does.
             if (root orelse w.path(&buf)) |p| try r.n.files.rememberDurably(r.ctx.io, h, p);
             try r.e.boolean(true);
@@ -1552,7 +1548,8 @@ const Request = struct {
             var old_buf: [sys.max_path + 1]u8 = undefined;
             var new_buf: [sys.max_path + 1]u8 = undefined;
             if (from.path(&old_buf)) |old| if (to.path(&new_buf)) |new| {
-                const h: fh.Handle = .fromAttr(exportId(to.dir.match.path), source);
+                // Only its identity, the path cache's key.
+                const h: fh.Handle = .of(exportId(to.dir.match.path), try r.n.files.volumes.idOf(r.ctx.io, source, to.fd, to.name), source);
                 if (ftype(source.mode) == .dir)
                     try r.n.files.moveDir(r.ctx.io, h, old, new)
                 else
@@ -1696,24 +1693,6 @@ fn rootDev(path: []const u8) ?u64 {
     return attr.dev;
 }
 
-/// The path of the export whose root `h` is, so root handles always
-/// resolve, even before any lookup and across restarts.
-fn exportRootPath(files: *Files, table: *const exports.Table, io: Io, h: fh.Handle, attr: *sys.Attr, buf: *[sys.max_path + 1]u8) ?[:0]const u8 {
-    for (table.rules) |rule| {
-        if (exportId(rule.path) != h.export_id or rule.path.len > sys.max_path) continue;
-        const path = copyZ(buf, rule.path);
-        if (sys.lstatSafe(path, attr) != .SUCCESS) continue;
-        if (!h.eql(fh.Handle.fromAttr(h.export_id, attr.*))) continue;
-        // Not acting as a caller again, it can't go on.
-        files.remember(io, h, path) catch |err| switch (err) {
-            error.ResumeFailed => return null,
-            error.OutOfMemory, error.Canceled => {},
-        };
-        return path;
-    }
-    return null;
-}
-
 /// Whether `name` is an ordinary directory entry name.
 fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name) return false;
@@ -1806,7 +1785,7 @@ const Fixture = struct {
         f.table = .{ .rules = &f.rules };
         f.files = .init(testing.allocator);
         f.nfs = .init(testing.allocator, &f.table, &f.files, "znfsd-t\x00".*);
-        f.mount = .init(testing.allocator, &f.table);
+        f.mount = .init(testing.allocator, &f.table, &f.files);
         f.from = try .parse("10.1.2.3", 800);
         f.uid = std.c.getuid();
         f.gid = std.c.getgid();
@@ -1877,6 +1856,12 @@ const Fixture = struct {
         const s = try d.enumeration(Status);
         if (s != .ok) return .{ .err = s };
         return .{ .ok = (try d.opaque_(64))[0..fh.size].* };
+    }
+
+    fn getattr(f: *Fixture, h: [fh.size]u8) !Status {
+        var args: [128]u8 = undefined;
+        var d: xdr.Decoder = .init(try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
+        return d.enumeration(Status);
     }
 };
 
@@ -2198,9 +2183,10 @@ test "handles don't reach through links put mid-path" {
     try f.tmp.dir.symLink(io, "art", "share/dir/soft", .{});
     const soft = (try f.lookup(dir, "soft")).ok;
 
-    // Behind the server's back, `dir` becomes a link to where it went.
-    try f.tmp.dir.rename("share/dir", f.tmp.dir, "share/real", io);
-    try f.tmp.dir.symLink(io, "real", "share/dir", .{});
+    // Behind the server's back, `dir` leaves the export, and a link to
+    // where it went takes its place.
+    try f.tmp.dir.rename("share/dir", f.tmp.dir, "outside", io);
+    try f.tmp.dir.symLink(io, "../outside", "share/dir", .{});
     var args: [128]u8 = undefined;
     for ([_][fh.size]u8{ art, soft }) |h| {
         _ = try expectStatus(.stale, try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
@@ -3134,16 +3120,25 @@ test "FSINFO offers 1 MiB transfers, preferring 64 KiB writes" {
 }
 
 test "fileids stay inodes on the export root's file system, and differ elsewhere" {
+    const table: exports.Table = .{};
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var nfs: Nfs = .init(testing.allocator, &table, &files, @splat(0));
     var r: Request = undefined;
+    r.n = &nfs;
+    r.ctx = .{ .io = testing.io, .from = try .parse("10.1.2.3", 800), .protocol = .tcp };
     r.root_dev = 5;
-    try testing.expectEqual(2, r.fileid(5, 2));
-    const b = r.fileid(6, 2);
-    const c = r.fileid(7, 2);
+    try testing.expectEqual(2, try r.fileid(5, 2));
+    const b = try r.fileid(6, 2);
+    const c = try r.fileid(7, 2);
     try testing.expect(b != 2 and c != 2 and b != c);
     // Distinct inodes on one other file system stay distinct.
-    try testing.expect(r.fileid(6, 3) != b);
+    try testing.expect(try r.fileid(6, 3) != b);
+    // Folded by the file system's stable ID, once known, not its device.
+    try files.volumes.by_dev.put(testing.allocator, 6, 7);
+    try testing.expectEqual(c, try r.fileid(6, 2));
     r.root_dev = null;
-    try testing.expectEqual(2, r.fileid(6, 2));
+    try testing.expectEqual(2, try r.fileid(6, 2));
 }
 
 test "read-only exports refuse writes" {
@@ -3349,4 +3344,115 @@ test "case-variant names reach a nested export only under its rule" {
     try testing.expectEqual(Status.acces, try mntStatus(&f, on_disk));
     f.from = try .parse("10.9.9.9", 800);
     try testing.expectEqual(Status.ok, try mntStatus(&f, on_disk));
+}
+
+/// Whether this server finds files by handle through the kernel: always on
+/// macOS (`fsgetpath`), on Linux with `CAP_DAC_READ_SEARCH`.
+fn kernelResolves() bool {
+    if (builtin.os.tag.isDarwin()) return true;
+    if (builtin.os.tag != .linux) return false;
+    const caps = sys.effectiveCapabilities() catch return false;
+    return caps & (1 << 2) != 0;
+}
+
+/// A server restarted: the same exports, nothing cached.
+const Restarted = struct {
+    files: Files,
+    nfs: Nfs,
+
+    fn init(r: *Restarted, f: *Fixture) void {
+        r.files = .init(testing.allocator);
+        r.nfs = .init(testing.allocator, &f.table, &r.files, "znfsd-r\x00".*);
+    }
+
+    fn getattr(r: *Restarted, f: *Fixture, h: [fh.size]u8) !Status {
+        var args: [128]u8 = undefined;
+        var d: xdr.Decoder = .init(try f.call(r.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
+        return d.enumeration(Status);
+    }
+};
+
+/// Drops the kernel's caches of names and inodes, where it may (Linux, as
+/// root with `/proc/sys` writable), so files found by handle come back
+/// without their directories unless the handle carries them.
+fn dropCaches() bool {
+    if (builtin.os.tag != .linux) return false;
+    const fd = std.c.open("/proc/sys/vm/drop_caches", .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+    if (fd < 0) return false;
+    defer sys.closeFd(fd);
+    std.c.sync();
+    return std.c.write(fd, "2", 1) == 1;
+}
+
+test "handles outlive the server, and changes made on it, but not their files" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    const dir = (try f.lookup(try f.rootHandle(), "dir")).ok;
+    const art = (try f.lookup(dir, "art")).ok;
+    const kernel = kernelResolves();
+    const found: Status = if (kernel) .ok else .stale;
+
+    var r: Restarted = undefined;
+    r.init(&f);
+    defer r.files.deinit();
+    try testing.expectEqual(found, try r.getattr(&f, art));
+    try testing.expectEqual(found, try r.getattr(&f, dir));
+    if (dropCaches()) {
+        // Found through its directory, which its kernel handle carries.
+        var again: Restarted = undefined;
+        again.init(&f);
+        defer again.files.deinit();
+        try testing.expectEqual(found, try again.getattr(&f, art));
+    }
+
+    // Moved on the server into another directory: found where it went, by
+    // a server that knew where it was, and one that didn't.
+    try f.tmp.dir.rename("share/dir/art", f.tmp.dir, "share/art", io);
+    try testing.expectEqual(found, try r.getattr(&f, art));
+    try testing.expectEqual(found, try f.getattr(art));
+    var fresh: Restarted = undefined;
+    fresh.init(&f);
+    defer fresh.files.deinit();
+    try testing.expectEqual(found, try fresh.getattr(&f, art));
+    if (dropCaches()) {
+        // Gone from the kernel's caches, a file is found only through the
+        // directory its kernel handle names, which it has left.
+        var cold: Restarted = undefined;
+        cold.init(&f);
+        defer cold.files.deinit();
+        try testing.expectEqual(Status.stale, try cold.getattr(&f, art));
+        // A server that knew where it went still finds it.
+        try testing.expectEqual(Status.ok, try f.getattr(art));
+    }
+
+    // Removed, then remade: another file, whatever its inode number.
+    try f.tmp.dir.deleteFile(io, "share/art");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/art", .data = "" });
+    try testing.expectEqual(Status.stale, try r.getattr(&f, art));
+    try testing.expectEqual(Status.stale, try f.getattr(art));
+}
+
+test "handles to files on a file system mounted in an export outlive the server" {
+    if (builtin.os.tag != .linux or !kernelResolves()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    var buf: [sys.max_path + 1]u8 = undefined;
+    const point = try std.fmt.bufPrintSentinel(&buf, "{s}/dir", .{f.root}, 0);
+    const linux = std.os.linux;
+    if (linux.errno(linux.mount("none", point, "tmpfs", 0, 0)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.umount2(point, linux.MNT.DETACH);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/dir/hal", .data = "9000" });
+    const dir = (try f.lookup(try f.rootHandle(), "dir")).ok;
+    const hal = (try f.lookup(dir, "hal")).ok;
+    try testing.expect(!std.mem.eql(u8, dir[8..16], (try f.lookup(try f.rootHandle(), "hal")).ok[8..16]));
+
+    var r: Restarted = undefined;
+    r.init(&f);
+    defer r.files.deinit();
+    try testing.expectEqual(Status.ok, try r.getattr(&f, hal));
+    try testing.expectEqual(Status.ok, try r.getattr(&f, dir));
 }

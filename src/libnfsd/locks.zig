@@ -9,7 +9,7 @@ const quota = @import("quota.zig");
 
 /// A file, by filesystem ID and inode.
 pub const File = struct {
-    fsid: [16]u8,
+    fsid: u64,
     inode: u64,
 };
 
@@ -515,8 +515,8 @@ pub const Locks = struct {
 
 const testing = std.testing;
 
-const file_a: File = .{ .fsid = @splat(1), .inode = 7 };
-const file_b: File = .{ .fsid = @splat(1), .inode = 8 };
+const file_a: File = .{ .fsid = 1, .inode = 7 };
+const file_b: File = .{ .fsid = 1, .inode = 8 };
 const hal: Owner = .{ .host = "hal", .address = "192.168.213.12", .svid = 1, .oh = "x" };
 const art: Owner = .{ .host = "art", .address = "192.168.213.11", .svid = 2, .oh = "y" };
 
@@ -678,7 +678,7 @@ test "many locks on many files stay quick" {
     l.limits = .{ .per_address = 1 << 20, .total = 1 << 20, .reserve = 0, .reserve_each = 0 };
     // Each is its own file's; coalescing and lookups touch only that file's.
     for (0..20000) |i| {
-        const f: File = .{ .fsid = @splat(1), .inode = i };
+        const f: File = .{ .fsid = 1, .inode = i };
         try testing.expect(try l.acquire(io, f, hal, true, .fromLength(0, 10)));
         try testing.expect(try l.acquire(io, f, hal, true, .fromLength(10, 10)));
     }

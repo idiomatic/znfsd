@@ -14,6 +14,7 @@ const exports = @import("exports.zig");
 const fh = @import("fh.zig");
 const sys = @import("sys.zig");
 const quota = @import("quota.zig");
+const Files = @import("files.zig").Files;
 
 pub const prog: u32 = 100005;
 /// MNTPATHLEN: the protocol's own bound on dirpath, so a longer one is
@@ -44,10 +45,7 @@ pub const Status = enum(u32) {
     serverfault = 10006,
 };
 
-/// A stable ID for an export, carried in its file handles.
-pub fn exportId(path: []const u8) u32 {
-    return std.hash.Fnv1a_32.hash(path);
-}
+const exportId = exports.exportId;
 
 pub const Record = struct {
     host: []const u8,
@@ -69,14 +67,16 @@ pub const Mount = struct {
     store: ?Store = null,
     /// Exported paths must be canonical.
     table: *const exports.Table,
+    /// For making handles: the path cache's file systems.
+    files: *Files,
     mutex: Io.Mutex = .init,
     records: std.ArrayList(Record) = .empty,
     /// Mount records per address and in all; MNT of a path not yet
     /// recorded is refused past them, so no host can grow them unbounded.
     limits: quota.Limits = .{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 },
 
-    pub fn init(gpa: std.mem.Allocator, table: *const exports.Table) Mount {
-        return .{ .gpa = gpa, .table = table };
+    pub fn init(gpa: std.mem.Allocator, table: *const exports.Table, files: *Files) Mount {
+        return .{ .gpa = gpa, .table = table, .files = files };
     }
 
     /// Replaces the export table while serving. The old table must outlive
@@ -150,7 +150,7 @@ pub const Mount = struct {
         const m: *Mount = @ptrCast(@alignCast(ptr));
         return m.handleCall(ctx, call, results) catch |err| switch (err) {
             error.Truncated, error.TooLong, error.Invalid => .garbage_args,
-            error.WriteFailed, error.OutOfMemory, error.Canceled => .system_err,
+            error.WriteFailed, error.OutOfMemory, error.Canceled, error.ResumeFailed => .system_err,
         };
     }
 
@@ -283,7 +283,9 @@ pub const Mount = struct {
             .known => {},
             .full => return .serverfault,
         }
-        out.* = fh.Handle.fromAttr(exportId(match.path), attr).encode();
+        var h: fh.Handle = undefined;
+        if (try m.files.handleOf(ctx.io, exportId(match.path), z[0..spelled.len :0], &attr, &h) != .SUCCESS) return .acces;
+        out.* = h.encode();
         return .ok;
     }
 
@@ -381,7 +383,9 @@ test "mount, list, and unmount" {
         .{ .path = share, .client = try .parse("10.1.0.0/16"), .options = .{} },
     };
     const table: exports.Table = .{ .rules = &rules };
-    var m: Mount = .init(testing.allocator, &table);
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
     defer m.deinit();
 
     const lab = try net.IpAddress.parse("10.1.2.3", 700);
@@ -497,7 +501,9 @@ test "a stranger's UMNT removes its record without resolving the path" {
 
     const rules = [_]exports.Rule{.{ .path = "/srv/share", .client = try .parse("10.0.0.0/8"), .options = .{} }};
     const table: exports.Table = .{ .rules = &rules };
-    var m: Mount = .init(testing.allocator, &table);
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
     defer m.deinit();
     // A record from before a rule change. Resolving its path would follow
     // the link elsewhere; a stranger's is only trimmed, so it matches.
@@ -518,7 +524,9 @@ test "mount records are limited per address and in all" {
     defer testing.allocator.free(share);
     const rules = [_]exports.Rule{.{ .path = share, .client = .any, .options = .{} }};
     const table: exports.Table = .{ .rules = &rules };
-    var m: Mount = .init(testing.allocator, &table);
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
     defer m.deinit();
     m.limits = .{ .per_address = 2, .total = 3, .reserve = 1, .reserve_each = 1 };
 

@@ -1414,10 +1414,10 @@ test "a connection the embedder accepted carries MOUNT and NFS" {
     defer testing.allocator.free(root);
     const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{ .squash = .none } }};
     const table: exports.Table = .{ .rules = &rules };
-    var mount: mount_mod.Mount = .init(testing.allocator, &table);
-    defer mount.deinit();
     var files: files_mod.Files = .init(testing.allocator);
     defer files.deinit();
+    var mount: mount_mod.Mount = .init(testing.allocator, &table, &files);
+    defer mount.deinit();
     var nfs: nfs_mod.Nfs = .init(testing.allocator, &table, &files, "znfsd-t\x00".*);
 
     const programs = [_]Program{ mount.program(), nfs.program() };

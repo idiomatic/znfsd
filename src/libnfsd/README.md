@@ -43,10 +43,10 @@ pub fn main(init: std.process.Init) !void {
     }};
     const table: libnfsd.exports.Table = .{ .rules = &rules };
 
-    var mount: libnfsd.mount.Mount = .init(gpa, &table);
-    defer mount.deinit();
     var files: libnfsd.files.Files = .init(gpa);
     defer files.deinit();
+    var mount: libnfsd.mount.Mount = .init(gpa, &table, &files);
+    defer mount.deinit();
     // Different at each start.
     var verifier: [8]u8 = undefined;
     const now = std.Io.Clock.real.now(io).nanoseconds;
@@ -180,7 +180,7 @@ Without hooks, file handles go stale and mounts and monitors are forgotten when 
 | `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
 | `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, and `forget`, of a name or address |
 
-File handles are 36 bytes: format version, export ID (a hash of the export path), file-system ID (the device number), inode, and generation (on Linux, a hash of the birth time, as `statx` reports no generation). A handle resolves to its file's last-known path through the handle's export, from memory or else `files.Store`, while that path's device and inode still match and it lies in that export; otherwise it's stale, except for export roots. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
+File handles are 64 bytes: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID (from the file system's UUID where it has one, else the device number; `volumes.Volumes`), inode, generation (on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS), and on Linux the kernel's own handle (`name_to_handle_at`). A handle resolves through its export: to its file's last-known path, from memory or else `files.Store`, while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, as the server (`open_by_handle_at` on Linux, which needs `CAP_DAC_READ_SEARCH`; `fsgetpath` on macOS), if that lies in the export. Otherwise it's stale. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
 
 ## Other transports
 
@@ -194,10 +194,11 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 | --- | --- |
 | `service` | `run`, `Config`, `Registration`, `Ports`, `Diagnostic`: listening, registering, serving |
 | `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, `Observer` |
-| `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Map`, `Ids`: the export table and its matching |
-| `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record`, `exportId` |
+| `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Map`, `Ids`, `exportId`: the export table and its matching |
+| `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record` |
 | `nfs` | `Nfs` (NFS v3), `Creds`, `Status`, and protocol constants |
-| `files` | `Files`, the path cache, and its `Store`, `Key`, and `Entry` |
+| `files` | `Files`, the path cache and handle resolution, and its `Store`, `Key`, and `Entry` |
+| `volumes` | `Volumes`: file systems' stable IDs, and where to find files on them by handle |
 | `fh` | `Handle`: encoding and decoding file handles |
 | `nlm` | `Nlm` (NLM v4), its grace period and limits |
 | `nsm` | `Nsm` (NSM v1), `Host`, `Store`, `Rebooted`, `notify`, `nextState` |
@@ -221,7 +222,6 @@ Everything public is reachable, but the types and calls this guide names are the
 ## Not yet
 
 * **Host-name matching:** `host` and `*.domain` clients match only a caller's name, which nothing resolves yet (planned: forward-confirmed reverse DNS, cached), so such rules match no one. Use addresses or CIDRs.
-* **Opening by handle:** `open_by_handle_at` on Linux and `fsgetpath` on macOS, so handles outlive changes made on the server itself; and volume UUIDs as file-system IDs.
 * NFS v4, and file-system backends other than the local one; see [DEVELOPMENT.md](../../DEVELOPMENT.md).
 
 ## Testing

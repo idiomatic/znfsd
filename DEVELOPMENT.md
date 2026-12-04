@@ -2,7 +2,7 @@
 
 How to work on znfsd. [AGENTS.md](AGENTS.md) is the specification; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
-Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching and opening by handle. At `0c1cdd0`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, and recovered its locks after a server restart and a client crash; macOS 27.2 passed basic, special, and lock, but its own `rpc.statd` drops a restart's notice, so it doesn't reclaim; Windows 11 mounted, wrote, locked, and shared; its large-directory listings, cut short then, are fixed since (untested on Windows). The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings) open; the [Routine](#routine) table's other tasks haven't been done.
+Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching. At `0c1cdd0`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, and recovered its locks after a server restart and a client crash; macOS 27.2 passed basic, special, and lock, but its own `rpc.statd` drops a restart's notice, so it doesn't reclaim; Windows 11 mounted, wrote, locked, and shared; its large-directory listings, cut short then, are fixed since (untested on Windows). The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings), fixed since; the [Routine](#routine) table's other tasks haven't been done.
 
 ## Requirements
 
@@ -210,7 +210,7 @@ The database passed `integrity_check` after every kill and crash, and the NSM st
 | UMNT, MNT | SIGKILL after the reply | Held: the record gone, then present |
 | VM crash after CREATE (EXCLUSIVE), MKDIR, RENAME, REMOVE, a FILE_SYNC WRITE, and UNSTABLE WRITEs then COMMIT | Twice | Held: each change on disk, the data whole |
 | VM crash after SETATTR (mode and mtime), and after the EXCLUSIVE CREATE's SETATTR | Once each | Failed: the mode and times reverted; fixed since: SETATTR syncs |
-| VM crash: handles from those replies | Twice | Failed: their stored paths were lost (fixed since: the WAL is synced before those replies); and after the second and third reboots every handle on `/srv/crash` was stale, the mount root's too; [findings](#crash-consistency-findings) |
+| VM crash: handles from those replies | Twice | Failed: their stored paths were lost (fixed since: the WAL is synced before those replies, and the kernel finds files by handle); and after the second and third reboots every handle on `/srv/crash` was stale, the mount root's too, as Btrfs gave the mount a new device number at each boot (38, then 37, then 39), the handles' filesystem ID then; fixed since: filesystem IDs come from UUIDs (not yet rechecked in a VM) |
 | VM crash right after a lock was granted | Once | Failed: the new monitor was lost, so no notice; fixed since: new monitors are checkpointed before the reply |
 | Monitors and mount records written over 30 s before a VM crash | Each crash | Held, and the lock reclaimed after the first |
 
@@ -222,41 +222,18 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changes the database's integrity, which held throughout.
 
-* **macOS generations may depend on who stats:** macOS reports `st_gen` only to root, so a root server acting as a caller may read 0 where it read the real generation as itself, and a handle made one way would then go stale checked the other (inferred from the crash-fix work; unchecked). Read the generation as the server, or not at all, on macOS.
-* **Handles don't survive a reboot on btrfs:** a handle's filesystem ID is the device number, and btrfs gives each mount an anonymous one that changed at boot (38, then 37, then 39), so after two of three VM reboots every handle on `/srv/crash` was stale, the client's mount root included (`ls: cannot access '/mnt/crash': Stale file handle`), until the client remounted; the ext4 loop export's 7:0 held. Linux's nfsd identifies file systems by UUID for this reason. [Opening by handle](#opening-by-handle)'s filesystem ID (`f_fsid` from the UUID) fixes it; not small.
+None open.
 
 ## To do
 
 * Host-name matching: forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients
-* Opening by handle: see [below](#opening-by-handle)
 
 ## Opening by handle
 
-Planned, so handles outlive restarts (Humboldt's guests keep no path cache across one) and changes made on the server itself. When it ships, these replace [AGENTS.md](AGENTS.md)'s File handles and Handle resolution lines.
+Built; [AGENTS.md](AGENTS.md) specifies it. What's left:
 
-* File handles: ≤64 bytes: format version (1), flags (1), export ID (4), filesystem ID (8), inode (8), incarnation (4), and, where available, the kernel's handle: type (1), length (1), bytes (≤34); format version 1 dropped
-* Filesystem ID: the first available of: Linux `f_fsid` where derived from the file system's UUID (ext4, XFS, Btrfs, ZFS); the GPT partition GUID; the HFS+ volume UUID; macOS the volume UUID, hashed; the device number
-* Filesystem ID collisions: the first mounted keeps the ID; later ones use their device numbers
-* Incarnation: the generation where readable, else a hash of the birth time, else 0
-* Kernel handle: `name_to_handle_at` with flags 0, wherever a handle is made
-* File systems: each export's root and every mount beneath it, by filesystem ID: Linux a descriptor through the mount beneath the export; macOS its `fsid_t`; found at start and on export changes, and rescanned on a miss
-* Handle resolution, confined to the handle's export: the last-known path, cached or stored, if inode and incarnation match; else `open_by_handle_at` (Linux, as root) or `fsgetpath` (macOS), then the file's current path, which, unless deleted, becomes the last-known path; else `NFS3ERR_STALE`
-* Locks and fileid folding: by filesystem ID and inode; the path cache by export too
-* Handles survive replugging only at the same export path, and, without kernel handles (Linux HFS+), restarts only through stored paths
-
-### Deferred
-
-* `--run-as` on Linux: keep `CAP_DAC_READ_SEARCH` to open by handle
-
-### Testing
-
-* Linux, as root, with nested mounts (ZFS or loop-mounted ext4) in an export: after a restart every handle resolves; a deleted and recreated file's old handle is stale
-* Removable GPT media with ext4 and HFS+ partitions, on Linux and macOS: after replugging under another device name, handles resolve
-
-### Unresolved
-
-* Linux `hfsplus`: does `f_fsid` follow the device number; does it support `name_to_handle_at`; does it report birth time?
-* The GPT partition GUID without udev: sysfs `PARTUUID`?
+* **Deferred:** `--run-as` on Linux keeping `CAP_DAC_READ_SEARCH` (an ambient or retained capability), so a server that drops root still finds files by handle
+* **Unverified:** removable media replugged under another device name (GPT ext4 and HFS+, on Linux and macOS); Linux `hfsplus` (whether its `f_fsid` follows the device number, it supports `name_to_handle_at`, and it reports birth times); XFS's `FS_IOC_GETFSUUID` (ext4 was tried); ZFS and F2FS
 
 ## File-system backends
 

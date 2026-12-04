@@ -144,12 +144,12 @@ pub fn serve(
     };
     defer socket.close(io);
 
-    var mount: libnfsd.mount.Mount = .init(gpa, table);
+    var files: libnfsd.files.Files = .init(gpa);
+    defer files.deinit();
+    var mount: libnfsd.mount.Mount = .init(gpa, table, &files);
     defer mount.deinit();
     for (try db.mounts(arena)) |m| try mount.restore(io, m.host, m.path);
     mount.store = db.mountStore();
-    var files: libnfsd.files.Files = .init(gpa);
-    defer files.deinit();
     db.io = io;
     files.store = db.filesStore();
     var verifier: [8]u8 = undefined;
@@ -415,7 +415,7 @@ const Daemon = struct {
         switch (verb) {
             .list => {
                 if (args.len > 1) return usage(err, "lock list [PATH]");
-                const only: ?libnfsd.locks.File = if (args.len == 1) fileOf(args[0]) orelse return 0 else null;
+                const only: ?libnfsd.locks.File = if (args.len == 1) try fileOf(d.io, d.files, args[0]) orelse return 0 else null;
                 var rows: std.ArrayList([4][]const u8) = .empty;
                 for (try d.nlm.locks.snapshot(d.io, arena)) |l| {
                     if (only) |f| if (!std.meta.eql(f, l.file)) continue;
@@ -433,7 +433,7 @@ const Daemon = struct {
             .del => {
                 if (args.len < 1 or args.len > 2) return usage(err, "lock del HOST [PATH]");
                 const released = if (args.len == 2) released: {
-                    const file = fileOf(args[1]) orelse {
+                    const file = try fileOf(d.io, d.files, args[1]) orelse {
                         try err.print("znfsd: {s}: no such file\n", .{args[1]});
                         return 1;
                     };
@@ -578,7 +578,7 @@ fn usage(err: *Io.Writer, text: []const u8) !u8 {
 }
 
 /// The lock table's key for the file at `path`.
-fn fileOf(path: []const u8) ?libnfsd.locks.File {
+fn fileOf(io: Io, files: *libnfsd.files.Files, path: []const u8) !?libnfsd.locks.File {
     var buf: [libnfsd.sys.max_path]u8 = undefined;
     var canonical: []const u8 = undefined;
     if (libnfsd.sys.canonical(path, &buf, &canonical) != .SUCCESS) return null;
@@ -586,8 +586,8 @@ fn fileOf(path: []const u8) ?libnfsd.locks.File {
     @memcpy(z[0..canonical.len], canonical);
     z[canonical.len] = 0;
     var attr: libnfsd.sys.Attr = undefined;
-    if (libnfsd.sys.lstat(z[0..canonical.len :0], &attr) != .SUCCESS) return null;
-    const h: libnfsd.fh.Handle = .fromAttr(0, attr);
+    var h: libnfsd.fh.Handle = undefined;
+    if (try files.handleOf(io, 0, z[0..canonical.len :0], &attr, &h) != .SUCCESS) return null;
     return .{ .fsid = h.fsid, .inode = h.inode };
 }
 

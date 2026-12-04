@@ -554,11 +554,11 @@ pub const Db = struct {
     /// A `files.Key` as the text parameters `?1` to `?3`.
     const HandleKey = struct {
         export_id: [10]u8,
-        fsid: [32]u8,
+        fsid: [16]u8,
         inode: [20]u8,
 
         fn texts(k: *HandleKey, key: libnfsd.files.Key) [3][]const u8 {
-            k.fsid = std.fmt.bytesToHex(key.fsid, .lower);
+            k.fsid = std.fmt.bytesToHex(std.mem.toBytes(std.mem.nativeToBig(u64, key.fsid)), .lower);
             return .{
                 std.fmt.bufPrint(&k.export_id, "{d}", .{key.export_id}) catch unreachable,
                 &k.fsid,
@@ -826,7 +826,7 @@ test "file handle paths persist and move with renamed directories" {
     const s = db.filesStore();
     const key = struct {
         fn of(export_id: u32, inode: u64) libnfsd.files.Key {
-            return .{ .export_id = export_id, .fsid = @splat(7), .inode = inode };
+            return .{ .export_id = export_id, .fsid = 7, .inode = inode };
         }
     }.of;
     s.remember(s.ptr, key(1, 42), "/srv/a/b");
@@ -865,7 +865,7 @@ test "file handle paths stored before exports were serve any export" {
     var db: Db = try .open(path);
     try db.exec("DROP TABLE file_handles");
     try db.exec("CREATE TABLE file_handles (fsid TEXT NOT NULL, inode INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (fsid, inode))");
-    try db.exec("INSERT INTO file_handles VALUES ('07070707070707070707070707070707', 42, '/srv/old')");
+    try db.exec("INSERT INTO file_handles VALUES ('0000000000000007', 42, '/srv/old')");
     try db.exec("PRAGMA user_version = 6");
     db.close();
 
@@ -873,7 +873,7 @@ test "file handle paths stored before exports were serve any export" {
     defer db.close();
     const s = db.filesStore();
     var out: [64]u8 = undefined;
-    const key: libnfsd.files.Key = .{ .export_id = 9, .fsid = @splat(7), .inode = 42 };
+    const key: libnfsd.files.Key = .{ .export_id = 9, .fsid = 7, .inode = 42 };
     try testing.expectEqualStrings("/srv/old", out[0..s.lookup(s.ptr, key, &out).?]);
     // The export's own path comes first.
     s.remember(s.ptr, key, "/srv/new");
@@ -1005,7 +1005,7 @@ test "a renamed directory's path and its children's are stored together, and the
     const store = db.filesStore();
     const key = struct {
         fn of(inode: u64) libnfsd.files.Key {
-            return .{ .export_id = 1, .fsid = @splat(0), .inode = inode };
+            return .{ .export_id = 1, .fsid = 0, .inode = inode };
         }
     }.of;
     store.remember(store.ptr, key(1), "/srv/box");

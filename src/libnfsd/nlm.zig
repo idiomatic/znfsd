@@ -824,8 +824,8 @@ const Fixture = struct {
         errdefer f.files.deinit();
         f.nfs = .init(testing.allocator, &f.table, &f.files, @splat(0));
         var attr: sys.Attr = undefined;
-        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &attr));
-        const h: fh.Handle = .fromAttr(@import("mount.zig").exportId(f.root), attr);
+        var h: fh.Handle = undefined;
+        try testing.expectEqual(sys.E.SUCCESS, try f.files.handleOf(io, exports.exportId(f.root), hal_path, &attr, &h));
         try f.files.remember(io, h, hal_path);
         f.handle = h.encode();
         f.locks = .init(testing.allocator);

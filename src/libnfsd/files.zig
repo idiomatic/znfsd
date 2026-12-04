@@ -5,13 +5,16 @@
 
 const std = @import("std");
 const Io = std.Io;
+const builtin = @import("builtin");
 const fh = @import("fh.zig");
+const exports = @import("exports.zig");
 const sys = @import("sys.zig");
+pub const Volumes = @import("volumes.zig").Volumes;
 
 /// A file as reached through one export: what a path is kept by.
 pub const Key = struct {
     export_id: u32,
-    fsid: [16]u8,
+    fsid: u64,
     inode: u64,
 
     pub fn of(h: fh.Handle) Key {
@@ -47,6 +50,7 @@ pub const Store = struct {
 
 pub const Files = struct {
     gpa: std.mem.Allocator,
+    volumes: Volumes,
     store: ?Store = null,
     mutex: Io.Mutex = .init,
     paths: std.AutoHashMapUnmanaged(Key, []u8) = .empty,
@@ -56,29 +60,52 @@ pub const Files = struct {
     pub const Error = std.mem.Allocator.Error || Io.Cancelable || sys.ResumeError;
 
     pub fn init(gpa: std.mem.Allocator) Files {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .volumes = .init(gpa) };
     }
 
     pub fn deinit(f: *Files) void {
+        f.volumes.deinit();
         var it = f.paths.valueIterator();
         while (it.next()) |p| f.gpa.free(p.*);
         f.paths.deinit(f.gpa);
     }
 
-    /// Locks `mutex`. A request acting as its caller waits for it as the
-    /// server, so an `Io` that runs another task on this thread meanwhile,
-    /// or moves this one to another, runs nothing as the wrong identity.
     fn lock(f: *Files, io: Io) (Io.Cancelable || sys.ResumeError)!void {
-        if (f.mutex.tryLock()) return;
-        const caller = sys.pause();
-        f.mutex.lock(io) catch |err| {
-            sys.@"resume"(caller) catch {};
-            return err;
-        };
-        sys.@"resume"(caller) catch |err| {
-            f.mutex.unlock(io);
-            return err;
-        };
+        return sys.lockAsServer(&f.mutex, io);
+    }
+
+    /// The handle, in the export `export_id`, of `dir`'s entry `name`,
+    /// statted as `attr`: its file system's stable ID, and on Linux the
+    /// kernel's handle.
+    pub fn handleAt(f: *Files, io: Io, export_id: u32, dir: sys.Fd, name: [*:0]const u8, attr: sys.Attr) Volumes.Error!fh.Handle {
+        var h: fh.Handle = .of(export_id, try f.volumes.idOf(io, attr, dir, name), attr);
+        var k: sys.KernelHandle = undefined;
+        if (sys.kernelHandle(dir, name, &k)) h.kernel = k;
+        return h;
+    }
+
+    /// Stats `path`, reached without following links, into `attr`, and
+    /// makes its handle in the export `export_id`.
+    pub fn handleOf(f: *Files, io: Io, export_id: u32, path: [*:0]const u8, attr: *sys.Attr, h: *fh.Handle) Volumes.Error!sys.E {
+        var parent: sys.Parent = undefined;
+        const e = parent.open(path);
+        if (e != .SUCCESS) return e;
+        defer sys.closeFd(parent.fd);
+        const se = sys.statAt(parent.fd, parent.name, attr);
+        if (se != .SUCCESS) return se;
+        h.* = try f.handleAt(io, export_id, parent.fd, parent.name, attr.*);
+        return .SUCCESS;
+    }
+
+    /// Whether the file at `path`, reached without following links and
+    /// statted into `attr`, is `h`'s.
+    pub fn isHandles(f: *Files, io: Io, h: fh.Handle, path: [*:0]const u8, attr: *sys.Attr) Volumes.Error!bool {
+        var parent: sys.Parent = undefined;
+        if (parent.open(path) != .SUCCESS) return false;
+        defer sys.closeFd(parent.fd);
+        if (sys.statAt(parent.fd, parent.name, attr) != .SUCCESS) return false;
+        if (attr.ino != h.inode or attr.gen != h.generation) return false;
+        return try f.volumes.idOf(io, attr.*, parent.fd, parent.name) == h.fsid;
     }
 
     /// Records `path` as where `h`'s file is.
@@ -208,52 +235,126 @@ pub const Files = struct {
 
     /// A last-known path of a file, through any export, copied into
     /// `arena`, for showing.
-    pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: [16]u8, inode: u64) !?[]const u8 {
+    pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: u64, inode: u64) !?[]const u8 {
         try f.lock(io);
         defer f.mutex.unlock(io);
         var it = f.paths.iterator();
         while (it.next()) |kv| {
             const k = kv.key_ptr.*;
-            if (k.inode == inode and std.mem.eql(u8, &k.fsid, &fsid)) return try arena.dupe(u8, kv.value_ptr.*);
+            if (k.inode == inode and k.fsid == fsid) return try arena.dupe(u8, kv.value_ptr.*);
         }
         return null;
     }
 
     pub const ResolveError = error{Stale} || Io.Cancelable || sys.ResumeError;
 
-    /// Copies `h`'s path into `out`, NUL-terminated, and stats it without
-    /// following links; the file there must still be `h`'s.
-    pub fn resolve(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
-        const cached = cached: {
-            try f.lock(io);
-            defer f.mutex.unlock(io);
-            const p = f.paths.get(Key.of(h)) orelse break :cached false;
-            if (p.len > sys.max_path) return error.Stale;
-            @memcpy(out[0..p.len], p);
-            out[p.len] = 0;
-            break :cached true;
-        };
-        const len = if (cached)
-            std.mem.indexOfScalar(u8, out, 0).?
-        else if (f.store) |s| lookup: {
+    /// Finds `h`'s file in its export in `table`, copying its path into
+    /// `out`, NUL-terminated, and statting it into `attr` without following
+    /// links: its last-known path, if it's still there; else, if it's an
+    /// export root, the rule's path; else its stored path; else where the
+    /// kernel finds it by handle (`byKernel`), if that lies in the export.
+    pub fn resolve(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
+        if (try f.cached(io, h, out)) |path| {
+            if (try f.isHandles(io, h, path, attr)) return path;
+        }
+        if (try f.exportRoot(io, h, table, out, attr)) |path| return path;
+        if (f.store) |s| {
             const caller = sys.pause();
             const found = s.lookup(s.ptr, Key.of(h), out[0..sys.max_path]);
             try sys.@"resume"(caller);
-            break :lookup found orelse return error.Stale;
-        } else return error.Stale;
-        out[len] = 0;
-        const path = out[0..len :0];
-        if (sys.lstatSafe(path, attr) != .SUCCESS) return error.Stale;
-        if (attr.ino != h.inode or !h.eql(fh.Handle.fromAttr(h.export_id, attr.*))) return error.Stale;
-        if (!cached) f.remember(io, h, path) catch |err| switch (err) {
-            error.ResumeFailed => |e| return e,
-            error.OutOfMemory, error.Canceled => {},
+            if (found) |len| {
+                out[len] = 0;
+                const path = out[0..len :0];
+                if (try f.isHandles(io, h, path, attr)) {
+                    try f.cacheQuietly(io, h, path);
+                    return path;
+                }
+            }
+        }
+        if (try f.byKernel(io, h, table, out)) |path| {
+            const in = table.exportOf(path);
+            if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr)) {
+                try f.cacheQuietly(io, h, path);
+                return path;
+            }
+        }
+        return error.Stale;
+    }
+
+    /// Caches a path found, as long as memory allows.
+    fn cacheQuietly(f: *Files, io: Io, h: fh.Handle, path: []const u8) (Io.Cancelable || sys.ResumeError)!void {
+        f.remember(io, h, path) catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => |e| return e,
         };
-        return path;
+    }
+
+    /// `h`'s last-known path, copied into `out`.
+    fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) (Io.Cancelable || sys.ResumeError)!?[:0]const u8 {
+        try f.lock(io);
+        defer f.mutex.unlock(io);
+        const p = f.paths.get(Key.of(h)) orelse return null;
+        if (p.len > sys.max_path) return null;
+        @memcpy(out[0..p.len], p);
+        out[p.len] = 0;
+        return out[0..p.len :0];
+    }
+
+    /// The export root `h` names, as its rule spells it, so root handles
+    /// always resolve, even before any lookup.
+    fn exportRoot(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError!?[:0]const u8 {
+        for (table.rules) |rule| {
+            if (exports.exportId(rule.path) != h.export_id or rule.path.len > sys.max_path) continue;
+            @memcpy(out[0..rule.path.len], rule.path);
+            out[rule.path.len] = 0;
+            const path = out[0..rule.path.len :0];
+            if (!try f.isHandles(io, h, path, attr)) continue;
+            try f.cacheQuietly(io, h, path);
+            return path;
+        }
+        return null;
+    }
+
+    /// Where the kernel finds `h`'s file now, as the server: on Linux by
+    /// its kernel handle (`open_by_handle_at`, which needs
+    /// `CAP_DAC_READ_SEARCH`), then its path from `/proc/self/fd`; on
+    /// macOS by inode (`fsgetpath`). Unchecked: the caller checks it lies
+    /// in the export and is the file.
+    fn byKernel(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8) (Io.Cancelable || sys.ResumeError)!?[:0]const u8 {
+        switch (builtin.os.tag) {
+            .linux => if (h.kernel == null) return null,
+            .macos, .ios, .tvos, .watchos, .visionos => {},
+            else => return null,
+        }
+        const root = table.exportWithId(h.export_id) orelse return null;
+        const caller = sys.pause();
+        const found = f.byKernelAsServer(io, h, table.rules, root, out);
+        try sys.@"resume"(caller);
+        return found;
+    }
+
+    fn byKernelAsServer(f: *Files, io: Io, h: fh.Handle, rules: []const exports.Rule, root: []const u8, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
+        var candidates: [4]Volumes.Candidate = undefined;
+        const n = try f.volumes.candidates(io, h.fsid, rules, root, &candidates);
+        defer for (candidates[0..n]) |c| if (c.fd >= 0) sys.closeFd(c.fd);
+        for (candidates[0..n]) |c| {
+            var path: [:0]const u8 = undefined;
+            if (builtin.os.tag == .linux) {
+                var fd: sys.Fd = undefined;
+                if (sys.openByHandle(c.fd, &h.kernel.?, &fd) != .SUCCESS) continue;
+                defer sys.closeFd(fd);
+                if (sys.fdPath(fd, out, &path) != .SUCCESS) continue;
+            } else if (sys.pathById(c.fsid, h.inode, out, &path) != .SUCCESS) continue;
+            if (std.mem.endsWith(u8, path, " (deleted)")) continue;
+            return path;
+        }
+        return null;
     }
 };
 
 const testing = std.testing;
+/// No exports, so nothing resolves but through the path cache.
+const no_exports: exports.Table = .{};
 
 test "remember many at once, storing only what changed" {
     const io = testing.io;
@@ -279,7 +380,7 @@ test "remember many at once, storing only what changed" {
     var files: Files = .init(testing.allocator);
     defer files.deinit();
     files.store = .{ .ptr = &counting, .remember = Counting.remember, .rememberMany = Counting.many, .lookup = Counting.lookup, .renamePrefix = Counting.rename };
-    const fsid: [16]u8 = @splat(3);
+    const fsid: u64 = 3;
     const first = [_]Entry{
         .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 1 }, .path = "/srv/a" },
         .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 2 }, .path = "/srv/b" },
@@ -303,16 +404,16 @@ test "renaming a directory moves the paths beneath it" {
     defer files.deinit();
     const h = struct {
         fn of(ino: u64) fh.Handle {
-            return .{ .export_id = 1, .fsid = @splat(0), .inode = ino, .generation = 0 };
+            return .{ .export_id = 1, .fsid = 0, .inode = ino, .generation = 0 };
         }
     }.of;
     try files.remember(io, h(1), "/srv/a");
     try files.remember(io, h(2), "/srv/a/b/c");
     try files.remember(io, h(3), "/srv/ab");
     try files.renamePrefix(io, "/srv/a", "/srv/z");
-    try testing.expectEqualStrings("/srv/a", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 1 }).?);
-    try testing.expectEqualStrings("/srv/z/b/c", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 2 }).?);
-    try testing.expectEqualStrings("/srv/ab", files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 3 }).?);
+    try testing.expectEqualStrings("/srv/a", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 1 }).?);
+    try testing.expectEqualStrings("/srv/z/b/c", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 2 }).?);
+    try testing.expectEqualStrings("/srv/ab", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 3 }).?);
 
     // A path grown past the limit is forgotten, not kept to overflow later.
     var deep: [sys.max_path - 8]u8 = @splat('d');
@@ -321,11 +422,11 @@ test "renaming a directory moves the paths beneath it" {
     var long: [256]u8 = @splat('n');
     @memcpy(long[0..5], "/srv/");
     try files.renamePrefix(io, "/srv/z", &long);
-    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 4 }) == null);
-    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = @splat(0), .inode = 2 }) != null);
+    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 4 }) == null);
+    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 2 }) != null);
     var out: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
-    try testing.expectError(error.Stale, files.resolve(io, h(4), &out, &attr));
+    try testing.expectError(error.Stale, files.resolve(io, h(4), &no_exports, &out, &attr));
 }
 
 test "resolve while the inode matches, and go stale after replacement" {
@@ -338,16 +439,15 @@ test "resolve while the inode matches, and go stale after replacement" {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{root_buf[0..root_len]}, 0);
     defer testing.allocator.free(path);
 
-    var attr: sys.Attr = undefined;
-    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
-    const h: fh.Handle = .fromAttr(1, attr);
-
     var files: Files = .init(testing.allocator);
     defer files.deinit();
+    var attr: sys.Attr = undefined;
+    var h: fh.Handle = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, 1, path, &attr, &h));
     var out: [sys.max_path + 1]u8 = undefined;
-    try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
+    try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
     try files.remember(io, h, path);
-    try testing.expectEqualStrings(path, try files.resolve(io, h, &out, &attr));
+    try testing.expectEqualStrings(path, try files.resolve(io, h, &no_exports, &out, &attr));
 
     // A new file at the same path is a different file.
     try tmp.dir.deleteFile(io, "hal");
@@ -355,7 +455,7 @@ test "resolve while the inode matches, and go stale after replacement" {
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
     var now: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
-    if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
+    if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
 }
 
 test "a file remade with its inode number reused is a different file" {
@@ -374,14 +474,14 @@ test "a file remade with its inode number reused is a different file" {
     // does, so there's nothing to tell apart.
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
     var attr: sys.Attr = undefined;
-    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
-    const h: fh.Handle = .fromAttr(1, attr);
+    var h: fh.Handle = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, 1, path, &attr, &h));
     try files.remember(io, h, path);
     try tmp.dir.deleteFile(io, "hal");
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "skynet" });
     var now: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
-    if (now.ino == h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
+    if (now.ino == h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
 }
 
 test "a file keeps a path per export" {
@@ -390,7 +490,7 @@ test "a file keeps a path per export" {
     defer files.deinit();
     const in = struct {
         fn export_(id: u32) fh.Handle {
-            return .{ .export_id = id, .fsid = @splat(0), .inode = 7, .generation = 0 };
+            return .{ .export_id = id, .fsid = 0, .inode = 7, .generation = 0 };
         }
     }.export_;
     try files.remember(io, in(1), "/srv/a/hal");

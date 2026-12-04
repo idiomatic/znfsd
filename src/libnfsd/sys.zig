@@ -32,8 +32,12 @@ pub const Attr = struct {
     atime: Timespec,
     mtime: Timespec,
     ctime: Timespec,
-    /// Inode generation, or 0 when unknown.
+    /// Inode generation, or 0 when unknown: on Linux, a hash of the birth
+    /// time; on macOS, none, as APFS and HFS+ never reuse inode numbers.
     gen: u32,
+    /// On Linux, the mount's ID (unique where the kernel offers one), so a
+    /// device number reused by a later mount is told apart; else 0.
+    mnt: u64 = 0,
 };
 
 /// `stat` without following a final symbolic link, but following any
@@ -54,14 +58,14 @@ pub fn lstatSafe(path: [*:0]const u8, attr: *Attr) E {
 
 /// The directory holding a path's last component, opened for lookups
 /// only, and that component (`.` when the path ends in `/`).
-const Parent = struct {
+pub const Parent = struct {
     fd: Fd,
     name: [:0]const u8,
     dir_buf: [max_path + 1]u8,
 
     /// Opens the directory refusing symbolic links on the way; `path` must
     /// be absolute and outlive `name`.
-    fn open(p: *Parent, path: [*:0]const u8) E {
+    pub fn open(p: *Parent, path: [*:0]const u8) E {
         const full = std.mem.span(path);
         const slash = std.mem.lastIndexOfScalar(u8, full, '/') orelse return .INVAL;
         const dir = if (slash + 1 == full.len) full else if (slash == 0) "/" else full[0..slash];
@@ -95,6 +99,8 @@ fn statAtFlags(dir: c.fd_t, path: [*:0]const u8, flags: u32, attr: *Attr) E {
             .SIZE = true,
             .BLOCKS = true,
             .BTIME = true,
+            .MNT_ID = true,
+            .MNT_ID_UNIQUE = true,
         };
         if (c.statx(dir, path, c.AT.SYMLINK_NOFOLLOW | flags, mask, &stx) != 0) return errno();
         attr.* = .{
@@ -111,6 +117,7 @@ fn statAtFlags(dir: c.fd_t, path: [*:0]const u8, flags: u32, attr: *Attr) E {
             .mtime = .{ .sec = stx.mtime.sec, .nsec = stx.mtime.nsec },
             .ctime = .{ .sec = stx.ctime.sec, .nsec = stx.ctime.nsec },
             .gen = if (stx.mask.BTIME) birthGen(stx.btime.sec, stx.btime.nsec) else 0,
+            .mnt = if (stx.mask.MNT_ID or stx.mask.MNT_ID_UNIQUE) stx.mnt_id else 0,
         };
         return .SUCCESS;
     }
@@ -145,7 +152,10 @@ fn fromStat(st: c.Stat) Attr {
         .atime = .from(st.atime()),
         .mtime = .from(st.mtime()),
         .ctime = .from(st.ctime()),
-        .gen = if (@hasField(c.Stat, "gen")) st.gen else 0,
+        // macOS reports `st_gen` only to root, so a root server acting as
+        // a caller would read 0 where it read the generation as itself;
+        // APFS and HFS+ never reuse inode numbers, so it adds nothing.
+        .gen = 0,
     };
 }
 
@@ -669,6 +679,22 @@ pub fn @"resume"(paused: ?Acting) ResumeError!void {
     if (paused) |*a| if (become(a.identity()) != .SUCCESS) return error.ResumeFailed;
 }
 
+/// Locks `m`. A thread acting as a caller waits for it as the server, so
+/// an `Io` that runs another task on this thread meanwhile, or moves this
+/// one to another, runs nothing as the wrong identity.
+pub fn lockAsServer(m: *std.Io.Mutex, io: std.Io) (std.Io.Cancelable || ResumeError)!void {
+    if (m.tryLock()) return;
+    const caller = pause();
+    m.lock(io) catch |err| {
+        @"resume"(caller) catch {};
+        return err;
+    };
+    @"resume"(caller) catch |err| {
+        m.unlock(io);
+        return err;
+    };
+}
+
 pub fn isRoot() bool {
     return switch (builtin.os.tag) {
         .linux => std.os.linux.geteuid() == 0,
@@ -811,6 +837,269 @@ pub const DirReader = struct {
 pub fn nobody() struct { uid: u32, gid: u32 } {
     if (c.getpwnam("nobody")) |pw| return .{ .uid = pw.uid, .gid = pw.gid };
     return .{ .uid = 65534, .gid = 65534 };
+}
+
+/// The most bytes of a kernel file handle a handle of ours carries.
+pub const max_kernel_handle = 36;
+
+/// A Linux file handle, from `name_to_handle_at`, for `open_by_handle_at`.
+pub const KernelHandle = struct {
+    /// The file system's handle type, with the kernel's flags for
+    /// connectable (`FILEID_IS_CONNECTABLE`) and directory handles.
+    type: u32,
+    len: u8,
+    bytes: [max_kernel_handle]u8,
+
+    /// The type bits a handle of ours can carry: its low byte (file
+    /// systems' types are all below 256) and the two flags.
+    pub const type_bits: u32 = 0x300ff;
+};
+
+/// `struct file_handle`, with room for what a handle of ours carries.
+const RawHandle = extern struct {
+    bytes: u32,
+    type: i32,
+    f: [max_kernel_handle]u8,
+};
+
+/// Asks for a handle encoding the file's directory too (Linux 6.13+).
+const AT_HANDLE_CONNECTABLE = 0x002;
+
+/// The kernel's handle for `dir`'s entry `name`, not following a final
+/// link: connectable where the file system offers it, so a file the kernel
+/// no longer caches opens connected through its directory (a plain handle
+/// opens it with no path), else plain. False where there's none that fits
+/// (macOS; file systems without handles; types or sizes ours can't carry).
+pub fn kernelHandle(dir: Fd, name: [*:0]const u8, out: *KernelHandle) bool {
+    if (builtin.os.tag != .linux) return false;
+    const linux = std.os.linux;
+    for ([_]usize{ AT_HANDLE_CONNECTABLE, 0 }) |flags| {
+        var raw: RawHandle = .{ .bytes = max_kernel_handle, .type = 0, .f = undefined };
+        var mount_id: i32 = 0;
+        const rc = linux.syscall5(.name_to_handle_at, @bitCast(@as(isize, dir)), @intFromPtr(name), @intFromPtr(&raw), @intFromPtr(&mount_id), flags);
+        if (linux.errno(rc) != .SUCCESS) continue;
+        const t: u32 = @bitCast(raw.type);
+        if (t & ~KernelHandle.type_bits != 0 or raw.bytes > max_kernel_handle) continue;
+        out.* = .{ .type = t, .len = @intCast(raw.bytes), .bytes = @splat(0) };
+        @memcpy(out.bytes[0..raw.bytes], raw.f[0..raw.bytes]);
+        return true;
+    }
+    return false;
+}
+
+/// Opens the file `h` names, for paths and metadata only (`O_PATH`), on
+/// the file system of `mount_fd`, a directory opened for reading:
+/// `open_by_handle_at`, which needs `CAP_DAC_READ_SEARCH`.
+pub fn openByHandle(mount_fd: Fd, h: *const KernelHandle, fd: *Fd) E {
+    if (builtin.os.tag != .linux) return .NOSYS;
+    const linux = std.os.linux;
+    var raw: RawHandle = .{ .bytes = h.len, .type = @bitCast(h.type), .f = h.bytes };
+    const o: c.O = .{ .PATH = true, .CLOEXEC = true };
+    const rc = linux.syscall3(.open_by_handle_at, @bitCast(@as(isize, mount_fd)), @intFromPtr(&raw), @as(u32, @bitCast(o)));
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) return e;
+    fd.* = @intCast(rc);
+    return .SUCCESS;
+}
+
+/// The path the kernel gives `fd`'s file, from `/proc/self/fd`: where it
+/// was reached, ` (deleted)` appended once it's removed, or only its name
+/// for a file reached by handle without its directory (a plain handle to
+/// a file the kernel no longer caches); callers check it.
+pub fn fdPath(fd: Fd, out: *[max_path + 1]u8, result: *[:0]const u8) E {
+    var link_buf: [32]u8 = undefined;
+    const link = std.fmt.bufPrintSentinel(&link_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+    const n = c.readlink(link, out, max_path);
+    if (n < 0) return errno();
+    out[@intCast(n)] = 0;
+    result.* = out[0..@intCast(n) :0];
+    return .SUCCESS;
+}
+
+extern "c" fn fsgetpath(buf: [*]u8, size: usize, fsid: *const [2]i32, objid: u64) isize;
+
+/// The path of the file with inode `ino` on the volume `fsid` (`statfs`'s
+/// `f_fsid`), from macOS's `fsgetpath`, as the file system knows it now.
+pub fn pathById(fsid: [2]i32, ino: u64, out: *[max_path + 1]u8, result: *[:0]const u8) E {
+    if (!builtin.os.tag.isDarwin()) return .NOSYS;
+    const n = fsgetpath(out, out.len, &fsid, ino);
+    if (n < 0) return errno();
+    const len = std.mem.indexOfScalar(u8, out[0..@intCast(n)], 0) orelse return .NAMETOOLONG;
+    result.* = out[0..len :0];
+    return .SUCCESS;
+}
+
+/// What identifies a file system: its device number and mount (Linux),
+/// an ID from its UUID where it has one, and on macOS, `f_fsid`.
+pub const Volume = struct {
+    dev: u64,
+    mnt: u64,
+    /// From the file system's UUID, stable across reboots and device
+    /// renumbering; null where there's none.
+    uuid_id: ?u64,
+    /// macOS's `f_fsid`, for `fsgetpath`.
+    fsid: [2]i32,
+};
+
+/// Opens, for `volumeOf`, `dir`'s entry `name` if it's a directory, else
+/// `dir` itself, on the same file system unless the entry is a mount of
+/// its own (on Linux, it's opened for paths only instead, so even those
+/// count). A directory is opened for reading where it can be, for XFS.
+pub fn openForVolume(dir: Fd, name: [*:0]const u8, is_dir: bool, fd: *Fd) E {
+    if (builtin.os.tag == .linux) {
+        if (is_dir and openIn(dir, name, .{ .DIRECTORY = true }, 0, fd) == .SUCCESS) return .SUCCESS;
+        return openIn(dir, name, .{ .PATH = true }, 0, fd);
+    }
+    const O_EXEC: u32 = 0x40000000; // with O_DIRECTORY, O_SEARCH
+    const search: c.O = @bitCast(@as(u32, @bitCast(c.O{ .DIRECTORY = true })) | O_EXEC);
+    return openIn(dir, if (is_dir) name else ".", search, 0, fd);
+}
+
+/// Linux's `struct statfs` on 64-bit systems.
+const LinuxStatfs = extern struct {
+    type: isize,
+    bsize: isize,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
+    namelen: isize,
+    frsize: isize,
+    flags: isize,
+    spare: [4]isize,
+};
+
+/// File systems whose Linux `f_fsid` comes from their UUID: ext2, 3, and
+/// 4; Btrfs (each subvolume its own); ZFS; and F2FS.
+const uuid_fsid_types = [_]u32{ 0xEF53, 0x9123683E, 0x2FC12FC1, 0xF2F52010 };
+/// XFS, whose `f_fsid` is its device number; its UUID comes by ioctl.
+const xfs_type = 0x58465342;
+/// `FS_IOC_GETFSUUID`: `_IOR(0x15, 0, struct fsuuid2)`, 17 bytes.
+const FS_IOC_GETFSUUID = 0x80111500;
+
+extern "c" fn fgetattrlist(fd: Fd, list: *const anyopaque, buf: *anyopaque, size: usize, options: u32) c_int;
+
+/// The volume holding the directory open at `dir`: opened for search
+/// (`O_PATH` or `O_SEARCH`) suffices, but on Linux XFS's UUID needs it
+/// opened for reading.
+pub fn volumeOf(dir: Fd, out: *Volume) E {
+    var a: Attr = undefined;
+    const se = fstat(dir, &a);
+    if (se != .SUCCESS) return se;
+    out.* = .{ .dev = a.dev, .mnt = a.mnt, .uuid_id = null, .fsid = .{ 0, 0 } };
+    if (builtin.os.tag == .linux) {
+        comptime std.debug.assert(@sizeOf(usize) == 8);
+        const linux = std.os.linux;
+        var s: LinuxStatfs = undefined;
+        const e = linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, dir)), @intFromPtr(&s)));
+        if (e != .SUCCESS) return e;
+        const t: u32 = @truncate(@as(usize, @bitCast(s.type)));
+        const fsid: u64 = @as(u64, @as(u32, @bitCast(s.fsid[1]))) << 32 | @as(u32, @bitCast(s.fsid[0]));
+        if (std.mem.indexOfScalar(u32, &uuid_fsid_types, t) != null and fsid != 0) {
+            out.uuid_id = fsid;
+        } else if (t == xfs_type) {
+            var u: extern struct { len: u8, uuid: [16]u8 } = .{ .len = 16, .uuid = @splat(0) };
+            if (linux.errno(linux.syscall3(.ioctl, @bitCast(@as(isize, dir)), FS_IOC_GETFSUUID, @intFromPtr(&u))) == .SUCCESS and u.len > 0)
+                out.uuid_id = std.hash.Wyhash.hash(xfs_type, u.uuid[0..@min(u.len, 16)]);
+        }
+    } else if (builtin.os.tag.isDarwin()) {
+        var s: MacStatfs = undefined;
+        if (macFstatfs(dir, &s) != 0) return errno();
+        out.fsid = s.fsid;
+        const AttrList = extern struct {
+            bitmapcount: u16 = 5, // ATTR_BIT_MAP_COUNT
+            reserved: u16 = 0,
+            commonattr: u32 = 0,
+            volattr: u32 = 0x80000000 | 0x00040000, // ATTR_VOL_INFO | ATTR_VOL_UUID
+            dirattr: u32 = 0,
+            fileattr: u32 = 0,
+            forkattr: u32 = 0,
+        };
+        var buf: extern struct { len: u32 align(1), uuid: [16]u8 align(1) } = undefined;
+        if (fgetattrlist(dir, &AttrList{}, &buf, @sizeOf(@TypeOf(buf)), 0) == 0 and buf.len >= 20 and !std.mem.allEqual(u8, &buf.uuid, 0))
+            out.uuid_id = std.hash.Wyhash.hash(0, &buf.uuid);
+    }
+    return .SUCCESS;
+}
+
+/// The mount points, in the order mounted: Linux's `/proc/self/mountinfo`,
+/// macOS's `getfsstat`. Owned by `gpa`.
+pub fn mountPoints(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![][:0]u8 {
+    var out: std.ArrayList([:0]u8) = .empty;
+    errdefer {
+        for (out.items) |p| gpa.free(p);
+        out.deinit(gpa);
+    }
+    if (builtin.os.tag == .linux) {
+        const fd = c.open("/proc/self/mountinfo", .{ .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (fd < 0) return error.Unexpected;
+        defer closeFd(fd);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        while (true) {
+            try text.ensureUnusedCapacity(gpa, 16384);
+            const r = c.read(fd, text.unusedCapacitySlice().ptr, text.unusedCapacitySlice().len);
+            if (r < 0) {
+                if (errno() == .INTR) continue;
+                return error.Unexpected;
+            }
+            if (r == 0) break;
+            text.items.len += @intCast(r);
+        }
+        var lines = std.mem.splitScalar(u8, text.items, '\n');
+        while (lines.next()) |line| {
+            // ID, parent ID, major:minor, root, mount point, ...
+            var fields = std.mem.splitScalar(u8, line, ' ');
+            for (0..4) |_| _ = fields.next() orelse break;
+            const escaped = fields.next() orelse continue;
+            const point = try unescapeMountPoint(gpa, escaped);
+            out.append(gpa, point) catch |err| {
+                gpa.free(point);
+                return err;
+            };
+        }
+    } else if (builtin.os.tag.isDarwin()) {
+        const MNT_NOWAIT = 2;
+        const n = getfsstat(null, 0, MNT_NOWAIT);
+        if (n < 0) return error.Unexpected;
+        const all = try gpa.alloc(MacStatfs, @intCast(n + 8));
+        defer gpa.free(all);
+        const got = getfsstat(all.ptr, @intCast(all.len * @sizeOf(MacStatfs)), MNT_NOWAIT);
+        if (got < 0) return error.Unexpected;
+        for (all[0..@intCast(got)]) |*s| {
+            const point = try gpa.dupeSentinel(u8, std.mem.sliceTo(&s.mntonname, 0), 0);
+            out.append(gpa, point) catch |err| {
+                gpa.free(point);
+                return err;
+            };
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+const getfsstat_symbol = if (builtin.os.tag.isDarwin() and builtin.cpu.arch == .x86_64) "getfsstat$INODE64" else "getfsstat";
+const getfsstat = @extern(*const fn (?[*]MacStatfs, c_int, c_int) callconv(.c) c_int, .{ .name = getfsstat_symbol });
+
+/// A mount point as `/proc/self/mountinfo` writes it, its spaces, tabs,
+/// newlines, and backslashes as octal escapes.
+fn unescapeMountPoint(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![:0]u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(gpa, text.len + 1);
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\\' and i + 4 <= text.len) {
+            if (std.fmt.parseInt(u8, text[i + 1 .. i + 4], 8)) |b| {
+                out.appendAssumeCapacity(b);
+                i += 4;
+                continue;
+            } else |_| {}
+        }
+        out.appendAssumeCapacity(text[i]);
+        i += 1;
+    }
+    return out.toOwnedSliceSentinel(gpa, 0);
 }
 
 extern "c" fn realpath(noalias path: [*:0]const u8, noalias resolved: [*]u8) ?[*:0]u8;
@@ -1001,7 +1290,7 @@ test "reverting restores all the server's groups and its own IDs" {
 }
 
 /// This thread's effective capabilities, from `/proc`.
-fn effectiveCapabilities() !u64 {
+pub fn effectiveCapabilities() !u64 {
     const linux = std.os.linux;
     const rc = linux.open("/proc/thread-self/status", .{}, 0);
     if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
@@ -1098,4 +1387,10 @@ test "lstat a directory and a missing path" {
     try testing.expectEqual(posix.S.IFDIR, attr.mode & posix.S.IFMT);
     try testing.expect(attr.ino != 0);
     try testing.expectEqual(E.NOENT, lstat("/skynet/does/not/exist", &attr));
+}
+
+test "mount points unescape as mountinfo escapes them" {
+    const p = try unescapeMountPoint(testing.allocator, "/srv/hal\\0409000\\134x\\");
+    defer testing.allocator.free(p);
+    try testing.expectEqualStrings("/srv/hal 9000\\x\\", p);
 }

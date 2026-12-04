@@ -14,6 +14,7 @@ pub const sys = @import("sys.zig");
 pub const fh = @import("fh.zig");
 pub const mount = @import("mount.zig");
 pub const files = @import("files.zig");
+pub const volumes = @import("volumes.zig");
 pub const nfs = @import("nfs.zig");
 pub const quota = @import("quota.zig");
 pub const locks = @import("locks.zig");
