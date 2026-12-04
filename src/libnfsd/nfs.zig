@@ -932,7 +932,7 @@ const Request = struct {
         };
         var mapped = s;
         r.inward(&mapped);
-        const st = r.applySattr(f, mapped, guard);
+        const st = try r.applySattr(f, mapped, guard);
         var post: sys.Attr = undefined;
         const have_post = sys.lstatSafe(f.path, &post) == .SUCCESS;
         try r.status(st);
@@ -940,7 +940,7 @@ const Request = struct {
     }
 
     /// Checks and applies `s` to `f`'s file.
-    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) Status {
+    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) sys.ResumeError!Status {
         if (f.match.rule.options.read_only) return .rofs;
         if (guard) |g| if (g.sec != f.attr.ctime.sec or g.nsec != f.attr.ctime.nsec) return .not_sync;
         const c = r.creds(f.match.rule);
@@ -963,6 +963,7 @@ const Request = struct {
         }
 
         const kind = ftype(f.attr.mode);
+        const more = s.mode != null or s.uid != null or s.gid != null or s.atime != .omit or s.mtime != .omit;
         // Only truncation needs the file open; the rest goes through its
         // directory, which works whatever the file's own mode.
         if (s.size) |size| {
@@ -972,10 +973,11 @@ const Request = struct {
             if (e != .SUCCESS) return .fromErrno(e);
             defer sys.closeFd(fd);
             e = sys.truncateFd(fd, size);
-            if (e == .SUCCESS) e = sys.sync(fd);
+            // Synced below otherwise, with the rest.
+            if (e == .SUCCESS and !more) e = sys.sync(fd);
             if (e != .SUCCESS) return .fromErrno(e);
         }
-        if (s.mode == null and s.uid == null and s.gid == null and s.atime == .omit and s.mtime == .omit) return .ok;
+        if (!more) return .ok;
         var parent: Parent = undefined;
         const pe = Request.openParent(f, &parent);
         if (pe != .ok) return pe;
@@ -992,7 +994,43 @@ const Request = struct {
             const e = sys.setTimesIn(parent.fd, parent.name, s.atime, s.mtime);
             if (e != .SUCCESS) return .fromErrno(e);
         }
-        return .ok;
+        // RFC 1813 §4.7: the change reaches storage before the reply, as
+        // Linux's server's `commit_metadata` does.
+        return if (try syncChanged(f, kind, parent.fd) == .SUCCESS) .ok else .io;
+    }
+
+    /// Flushes `f`'s changed attributes to stable storage. A file is opened
+    /// as COMMIT opens it, the owner override included; a directory as the
+    /// caller, else, lacking read permission, as the server, as only its
+    /// sync needs it open. What can't be opened (links, devices, and FIFOs,
+    /// unsafe to open, or what the server can't read either) is flushed
+    /// through `parent`'s file system.
+    fn syncChanged(f: Found, kind: Ftype, parent: sys.Fd) sys.ResumeError!sys.E {
+        var fd: sys.Fd = undefined;
+        var now: sys.Attr = undefined;
+        var e: sys.E = undefined;
+        switch (kind) {
+            .reg => {
+                e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
+                if (e == .ACCES) e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &now);
+            },
+            .dir => {
+                e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
+                if (e == .ACCES) {
+                    const caller = sys.pause();
+                    e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
+                    sys.@"resume"(caller) catch |err| {
+                        if (e == .SUCCESS) sys.closeFd(fd);
+                        return err;
+                    };
+                }
+            },
+            else => return sys.syncFileSystem(parent),
+        }
+        if (e == .ACCES or e == .PERM) return sys.syncFileSystem(parent);
+        if (e != .SUCCESS) return e;
+        defer sys.closeFd(fd);
+        return sys.sync(fd);
     }
 
     const Parent = struct {
@@ -2618,6 +2656,74 @@ test "directory changes reach stable storage before their replies" {
         try testing.expect(!sys.sync_log.fail_next);
         sys.sync_log = .{};
     }
+}
+
+test "attribute changes reach stable storage before their replies" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    sys.sync_log = .{};
+    defer sys.sync_log = .{};
+    const share_ino = try inodeIn(&f, ".");
+
+    var e = a.start(root);
+    try e.string("art");
+    try e.u32_(1); // GUARDED
+    try sattrMode(e, null);
+    const art = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+    e = a.start(root);
+    try e.string("box");
+    try sattrMode(e, null);
+    const box = try createdHandle(try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+    e = a.start(root);
+    try e.string("soft");
+    try sattrMode(e, null);
+    try e.string("art");
+    const soft = try createdHandle(try f.call(nfs, @backingInt(Proc.symlink), a.bytes()));
+    sys.sync_log = .{};
+
+    // A file's mode, even one its owner can't open, and a directory's,
+    // even one its owner can't read, flush the file or directory.
+    for ([_]u32{ 0o640, 0 }) |mode| {
+        e = a.start(art);
+        try sattrMode(e, mode);
+        try e.boolean(false); // no guard
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+        try expectSynced(&.{try inodeIn(&f, "art")});
+    }
+    for ([_]u32{ 0o750, 0o300 }) |mode| {
+        e = a.start(box);
+        try sattrMode(e, mode);
+        try e.boolean(false);
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+        // Unreadable to a server that isn't root, its file system is,
+        // through its directory.
+        const unreadable = mode == 0o300 and std.c.geteuid() != 0;
+        try expectSynced(&.{if (unreadable) share_ino else try inodeIn(&f, "box")});
+    }
+    // A link's times flush its file system, through its directory.
+    e = a.start(soft);
+    for (0..3) |_| try e.boolean(false); // mode, uid, gid
+    try e.boolean(false); // size
+    try e.u32_(1); // atime: now
+    try e.u32_(1); // mtime: now
+    try e.boolean(false);
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+    try expectSynced(&.{share_ino});
+
+    // A failed sync answers IO, with wcc data.
+    e = a.start(art);
+    try sattrMode(e, 0o600);
+    try e.boolean(false);
+    sys.sync_log.fail_next = true;
+    var d = try expectStatus(.io, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+    try testing.expect(try d.boolean());
+    _ = try d.fixedOpaque(24);
+    try testing.expect(try d.boolean());
+    try testing.expect(!sys.sync_log.fail_next);
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {

@@ -147,7 +147,7 @@ A lock needs the access Linux's server opens the file with: an exclusive lock, w
 
 File handles identify a file by filesystem and inode rather than path, so they survive renames made through NFS. They find the file through its last-known path, so one renamed directly on the host goes stale until opening by handle, planned in [DEVELOPMENT.md](DEVELOPMENT.md), is built. Exports cross into file systems mounted inside them; since a client sees the whole mount as one device, files there get inode numbers with their file system's ID folded in, so tools that spot hard links by device and inode (`tar`, `rsync -H`, backups) don't mistake files in two file systems for one.
 
-Writes reach storage before the reply, except those a client sends as unstable, which reach it by the client's next COMMIT (on `fsync` or close), as Linux's kernel server does for `sync` exports. If znfsd restarts in between, clients see that and send those writes again. Creating, removing, renaming, and linking reach storage before the reply too, so a crash loses no name a client was told of.
+Writes reach storage before the reply, except those a client sends as unstable, which reach it by the client's next COMMIT (on `fsync` or close), as Linux's kernel server does for `sync` exports. If znfsd restarts in between, clients see that and send those writes again. Creating, removing, renaming, linking, and changing attributes (modes, owners, and times) reach storage before the reply too, so a crash loses no name a client was told of.
 
 ## Limits
 

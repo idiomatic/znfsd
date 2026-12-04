@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* SETATTR syncs what it changed before replying, as RFC 1813 asks and Linux's server does: the file or directory, or for a link, device, or FIFO, its file system (Linux) or directory (macOS), so a server crash no longer reverts modes, owners, and times a client was told were set, nor leaves a file made by EXCLUSIVE CREATE with the verifier as its mtime; a failed sync answers IO
 * A newly monitored host reaches the disk (a WAL checkpoint) before its LOCK's reply, so a server crash right after no longer loses it, leaving the client holding a lock the restarted server forgot and never telling it to reclaim; once per host
 * The paths CREATE, MKDIR, SYMLINK, MKNOD, and RENAME store for their handles reach the disk (the database's WAL synced) before the reply, so a server crash right after no longer leaves those handles stale while the files are on disk; a renamed directory's path and its descendants' are stored in one transaction. Each costs one sync more (about 0.2 ms on ext4, 4 ms on APFS); libnfsd's `files.Store` gains optional `moveDir` and `sync`
 * SETATTR syncs what it changed before replying, as RFC 1813 asks and Linux's server does: the file or directory, or for a link, device, or FIFO, its file system (Linux) or directory (macOS), so a server crash no longer reverts modes, owners, and times a client was told were set, nor leaves a file made by EXCLUSIVE CREATE with the verifier as its mtime; a failed sync answers IO

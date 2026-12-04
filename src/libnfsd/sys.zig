@@ -286,19 +286,36 @@ fn check(rc: c_int) E {
 /// cache, so it asks for `F_FULLFSYNC` first, falling back to `fsync` on
 /// file systems that refuse.
 pub fn sync(fd: Fd) E {
-    if (builtin.is_test) {
-        var a: Attr = undefined;
-        sync_log.add(if (fstat(fd, &a) == .SUCCESS) a.ino else 0);
-        if (sync_log.fail_next) {
-            sync_log.fail_next = false;
-            return .IO;
-        }
-    }
+    if (logSync(fd)) |e| return e;
     if (builtin.os.tag.isDarwin()) {
         const F_FULLFSYNC = 51;
         if (c.fcntl(fd, F_FULLFSYNC) == 0) return .SUCCESS;
     }
     return check(c.fsync(fd));
+}
+
+/// Flushes the file system holding `fd` to stable storage, for a change to
+/// a file that can't be opened safely to sync it (a link, device, or FIFO):
+/// `syncfs` on Linux, where a directory's sync carries only what changed
+/// with it; on macOS, which has none, `fd` itself, a directory, which
+/// carries it only if APFS commits the whole volume with it (inferred).
+pub fn syncFileSystem(fd: Fd) E {
+    if (builtin.os.tag != .linux) return sync(fd);
+    if (logSync(fd)) |e| return e;
+    const linux = std.os.linux;
+    return linux.errno(linux.syscall1(.syncfs, @bitCast(@as(isize, fd))));
+}
+
+/// In tests, logs a sync of `fd`'s file, and fails it if asked to.
+fn logSync(fd: Fd) ?E {
+    if (!builtin.is_test) return null;
+    var a: Attr = undefined;
+    sync_log.add(if (fstat(fd, &a) == .SUCCESS) a.ino else 0);
+    if (sync_log.fail_next) {
+        sync_log.fail_next = false;
+        return .IO;
+    }
+    return null;
 }
 
 pub fn truncateFd(fd: Fd, size: u64) E {
