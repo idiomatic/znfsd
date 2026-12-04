@@ -179,7 +179,7 @@ Without hooks, file handles go stale and mounts and monitors are forgotten when 
 | `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
 | `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, and `forget`, of a name or address |
 
-File handles are 36 bytes: format version, export ID (a hash of the export path), file-system ID (the device number), inode, and generation. A handle resolves to its file's last-known path through the handle's export, from memory or else `files.Store`, while that path's device and inode still match and it lies in that export; otherwise it's stale, except for export roots. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
+File handles are 36 bytes: format version, export ID (a hash of the export path), file-system ID (the device number), inode, and generation (on Linux, a hash of the birth time, as `statx` reports no generation). A handle resolves to its file's last-known path through the handle's export, from memory or else `files.Store`, while that path's device and inode still match and it lies in that export; otherwise it's stale, except for export roots. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
 
 ## Other transports
 

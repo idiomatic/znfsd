@@ -94,6 +94,7 @@ fn statAtFlags(dir: c.fd_t, path: [*:0]const u8, flags: u32, attr: *Attr) E {
             .INO = true,
             .SIZE = true,
             .BLOCKS = true,
+            .BTIME = true,
         };
         if (c.statx(dir, path, c.AT.SYMLINK_NOFOLLOW | flags, mask, &stx) != 0) return errno();
         attr.* = .{
@@ -109,7 +110,7 @@ fn statAtFlags(dir: c.fd_t, path: [*:0]const u8, flags: u32, attr: *Attr) E {
             .atime = .{ .sec = stx.atime.sec, .nsec = stx.atime.nsec },
             .mtime = .{ .sec = stx.mtime.sec, .nsec = stx.mtime.nsec },
             .ctime = .{ .sec = stx.ctime.sec, .nsec = stx.ctime.nsec },
-            .gen = 0,
+            .gen = if (stx.mask.BTIME) birthGen(stx.btime.sec, stx.btime.nsec) else 0,
         };
         return .SUCCESS;
     }
@@ -117,6 +118,17 @@ fn statAtFlags(dir: c.fd_t, path: [*:0]const u8, flags: u32, attr: *Attr) E {
     if (c.fstatat(dir, path, &st, c.AT.SYMLINK_NOFOLLOW | flags) != 0) return errno();
     attr.* = fromStat(st);
     return .SUCCESS;
+}
+
+/// A generation from a birth time, for Linux, whose `statx` has none: a
+/// file removed and remade with its inode number reused is born later, so
+/// handles to the old one go stale. Never 0, which means unknown.
+fn birthGen(sec: i64, nsec: u32) u32 {
+    var b: [12]u8 = undefined;
+    std.mem.writeInt(i64, b[0..8], sec, .little);
+    std.mem.writeInt(u32, b[8..12], nsec, .little);
+    const g: u32 = @truncate(std.hash.Wyhash.hash(0, &b));
+    return if (g == 0) 1 else g;
 }
 
 fn fromStat(st: c.Stat) Attr {

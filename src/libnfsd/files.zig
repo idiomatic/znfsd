@@ -312,6 +312,32 @@ test "resolve while the inode matches, and go stale after replacement" {
     if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
 }
 
+test "a file remade with its inode number reused is a different file" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{root_buf[0..root_len]}, 0);
+    defer testing.allocator.free(path);
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var out: [sys.max_path + 1]u8 = undefined;
+
+    // ext4, XFS, and Btrfs reuse a freed inode number at once; APFS never
+    // does, so there's nothing to tell apart.
+    try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
+    const h: fh.Handle = .fromAttr(1, attr);
+    try files.remember(io, h, path);
+    try tmp.dir.deleteFile(io, "hal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "skynet" });
+    var now: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
+    if (now.ino == h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &out, &attr));
+}
+
 test "a file keeps a path per export" {
     const io = testing.io;
     var files: Files = .init(testing.allocator);
