@@ -184,5 +184,4 @@ test {
     _ = control;
     _ = daemon;
     _ = @import("activity.zig");
-    _ = @import("web.zig");
 }

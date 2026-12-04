@@ -94,7 +94,6 @@ pub const Serve = struct {
     mount_port: ?u16 = null,
     stat_port: ?u16 = null,
     lock_port: ?u16 = null,
-    web: ?[]const u8 = null,
     no_portmap: bool = false,
     /// `GROUP:CLIENT[,CLIENT ...]`, unparsed.
     groups: []const []const u8 = &.{},
@@ -105,7 +104,7 @@ pub const Serve = struct {
 };
 
 /// `serve` options that take a value.
-const ServeOption = enum { @"nfs-port", @"mount-port", @"stat-port", @"lock-port", web, group, map };
+const ServeOption = enum { @"nfs-port", @"mount-port", @"stat-port", @"lock-port", group, map };
 
 pub const ServeError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
 
@@ -134,7 +133,6 @@ pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError
             .@"mount-port" => s.mount_port = try parsePort(value),
             .@"stat-port" => s.stat_port = try parsePort(value),
             .@"lock-port" => s.lock_port = try parsePort(value),
-            .web => s.web = value,
             .group => try groups.append(arena, value),
             .map => try maps.append(arena, value),
         }

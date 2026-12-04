@@ -188,9 +188,9 @@ Past a lock limit, the request is refused (`denied_nolocks`); past a mount limit
 
 Two limits remain. Over UDP, a source address can be forged, so whatever is keyed by address (lock owners, releases, and these limits) holds only as far as the network stops spoofing, as for any NFS v3 server using AUTH_SYS. And many addresses together (eight IPv6 /64s, of which one /48 holds 65536) can still fill the connection caps.
 
-## Activity monitor
+## Activity
 
-While serving, znfsd shows live activity at <http://127.0.0.1:8049>: clients, calls by procedure with their timing, exports, mounts, locks, and the latest calls, refreshed each second. `--web [ADDR:]PORT` moves it, and `znfsd activity` prints the same snapshot as JSON, for scripts. There's no login, so it listens only on loopback by default, where any local user can read it, though the control socket is yours alone. Whatever it's bound to, it answers only requests whose `Host` names its address and port (any IP address, when bound to all, as `--web 0.0.0.0:8049`), or `localhost` and the port where loopback reaches it, so a web page elsewhere can't reach it by DNS rebinding; browse to it by address, not by a host name. Bound beyond loopback, it shows anyone who can reach it your clients, exports, mounts, and locks, and `serve` warns of this at startup.
+While serving, `znfsd activity` prints a snapshot of live activity as JSON: clients, calls by procedure with their timing, the latest calls, exports, mounts, and locks. It goes through the control socket, so only you (and root) can read it. For a live view, run it again, as often as you like.
 
 ## How it was made
 

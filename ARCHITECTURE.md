@@ -20,12 +20,11 @@ All of it is built, except what's marked planned: matching clients by host name 
 ┌──────┴─────────────────────────────┴─────────────┐
 │ znfsd                                            │
 │   CLI · config and state files · control socket  │
-│   web monitor                                    │
 └──────────────────────────────────────────────────┘
 ```
 
 * **libnfsd** implements the protocols and server logic. It has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, and state-storage hooks.
-* **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, serves the control socket, and runs the admin web server.
+* **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, and serves the control socket.
 
 ## RPC programs
 
@@ -94,9 +93,9 @@ Networking, waiting, and concurrency go through `std.Io`. libnfsd's file-system 
 
 Everything that waits goes through `std.Io`, so libnfsd runs on whatever implementation its embedder chooses, given it runs a task acting as a caller on one thread (below). znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a server: `std.Io.Evented` stubs TCP listen and accept on Linux (io_uring) and also UDP bind on macOS (Grand Central Dispatch). Switching later touches only znfsd's `main`.
 
-## Activity monitor
+## Activity
 
-libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. A small HTTP/1.1 server, GET only, serves a page, its script and style, and a JSON snapshot that adds exports, mounts, and locks; the page polls it each second. It refuses requests whose `Host` doesn't name its bound address and port as an IP literal (any, when bound to all addresses), or `localhost` and the port when loopback reaches it, against DNS rebinding, and every response forbids caching and sets `Content-Security-Policy: default-src 'self'`. `znfsd activity` returns the same snapshot over the control socket. It serves at most 64 connections at once, closing more at once, and shuts each down after 10 seconds. A taken web port only warns. Plans for web administration are in [DEVELOPMENT.md](DEVELOPMENT.md).
+libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. `znfsd activity` returns a JSON snapshot of them over the control socket, adding exports, mounts, and locks. There's no web server in the daemon; plans for a web admin, as a separate process, are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Privileges
 

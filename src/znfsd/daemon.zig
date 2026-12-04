@@ -17,7 +17,6 @@ const durable = @import("durable.zig");
 const commands = @import("commands.zig");
 const control = @import("control.zig");
 const activity_ = @import("activity.zig");
-const web = @import("web.zig");
 
 pub fn serve(
     io: Io,
@@ -29,7 +28,17 @@ pub fn serve(
     socket_path: []const u8,
     stderr: *Io.Writer,
 ) !u8 {
-    const options = try cli.parseServe(arena, invocation.command.args);
+    const options = cli.parseServe(arena, invocation.command.args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownOption, error.MissingValue, error.BadPort => {
+            try stderr.print("znfsd: serve: {s}\nusage: {s}", .{ switch (err) {
+                error.UnknownOption => "unknown option",
+                error.MissingValue => "option needs a value",
+                else => "port not a number from 0 to 65535",
+            }, serveSynopsis() });
+            return 2;
+        },
+    };
 
     var binds: std.ArrayList(net.IpAddress) = .empty;
     for (invocation.globals.binds) |text| {
@@ -220,31 +229,12 @@ pub fn serve(
     config.after_bind = started.hook();
     config.observer = d.activity.observer();
 
-    // The activity monitor: wanted, not needed, so a taken port only warns.
-    const web_address = web.parseAddress(options.web orelse "127.0.0.1:8049") catch {
-        try stderr.print("znfsd: --web {s}: not [ADDR:]PORT\n", .{options.web.?});
-        return 2;
-    };
-    var web_server: ?net.Server = web_address.listen(io, .{ .reuse_address = true }) catch |err| blk: {
-        try stderr.print("znfsd: activity monitor: {f}: {t}\n", .{ web_address, err });
-        try stderr.flush();
-        break :blk null;
-    };
-    defer if (web_server) |*w| w.deinit(io);
-    if (web_server != null and !web.isLoopback(web_address)) {
-        try stderr.print("znfsd: activity monitor at {f} has no login: anyone who reaches it can read clients, exports, mounts, and locks\n", .{web_address});
-        try stderr.flush();
-    }
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
     var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler(), control.default_deadline });
     var caller: libnfsd.callback.Caller = .{};
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &caller, &status, state, started.recovering, if (locking) previous else &.{}, number, &started.registered });
-    var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
-        try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
-    else
-        null;
     // SIGHUP rereads the config file; the others stop.
     var signal: c_int = 0;
     while (true) {
@@ -253,7 +243,6 @@ pub fn serve(
         _ = d.reload(stderr) catch {};
         stderr.flush() catch {};
     }
-    if (monitor) |*m| m.cancel(io) catch {};
     notifier.cancel(io);
     _ = controller.cancel(io) catch {};
     _ = service.cancel(io);
@@ -290,7 +279,7 @@ const Daemon = struct {
     files: *libnfsd.files.Files,
     nlm: *libnfsd.nlm.Nlm,
     nsm: *libnfsd.nsm.Nsm,
-    /// The table in force, for the activity monitor.
+    /// The table in force, for `activity`.
     table: *const exports.Table,
     activity: activity_.Activity,
 
@@ -325,13 +314,8 @@ const Daemon = struct {
         return table;
     }
 
-    fn provider(d: *Daemon) web.Provider {
-        return .{ .ptr = d, .write = writeSnapshot };
-    }
-
-    /// The activity monitor's snapshot: activity, exports, mounts, and locks.
-    fn writeSnapshot(ptr: *anyopaque, arena: std.mem.Allocator, w: *Io.Writer) anyerror!void {
-        const d: *Daemon = @ptrCast(@alignCast(ptr));
+    /// `activity`'s snapshot: activity, exports, mounts, and locks.
+    fn writeSnapshot(d: *Daemon, arena: std.mem.Allocator, w: *Io.Writer) !void {
         const Row3 = struct { path: []const u8, client: []const u8, options: []const u8 };
         const LockRow = struct { host: []const u8, path: []const u8, range: []const u8, kind: []const u8 };
         const table = @atomicLoad(*const exports.Table, &d.table, .acquire);
@@ -656,6 +640,12 @@ const Drop = struct {
 };
 
 extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
+
+/// `serve`'s synopsis: the usage text's global options and `serve`.
+fn serveSynopsis() []const u8 {
+    const text = @embedFile("usage.txt");
+    return text[0..std.mem.indexOf(u8, text, "    stop").?];
+}
 
 fn usage(err: *Io.Writer, text: []const u8) !u8 {
     try err.print("znfsd: usage: znfsd {s}\n", .{text});

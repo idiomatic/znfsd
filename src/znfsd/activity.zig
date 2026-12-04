@@ -1,4 +1,4 @@
-//! What the server has been doing, for the activity monitor: calls by
+//! What the server has been doing, for `znfsd activity`: calls by
 //! procedure and by client, and the latest calls.
 
 const std = @import("std");

@@ -85,11 +85,9 @@ NFS v3 server daemon with few options and sensible defaults.
 * Limit: a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a rename on the server, or a path aged out of memory, handles to all but export roots are stale until clients look the files up again
 * Limit: Linux finds a file the kernel no longer caches (after a reboot, or under memory pressure) only through the directory its connectable handle names, so one moved to another directory since its handle was made goes stale, and a plain handle finds such a file with no path at all, so stale too; tmpfs keeps every file cached
 * Control: Unix socket at `--socket`, mode 0600, its path at most `sockaddr_un`'s less its NUL (103 bytes on macOS, 107 on Linux), longer ones refused; the daemon answers only peers running as its user or root; a command uses a socket, and its peer, only as itself, root, or the socket's owner when the socket's directory is theirs or root's and others can't write it (as for `--run-as`), so nobody else's socket can pass for the daemon; `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else, binding first and checking and removing what's there through its directory opened once; at exit, removes it through that directory only if still the file bound (device and inode); a peer has 5 s to send its request, and 5 s to take the reply
-* Admin web server: `--web`, default `127.0.0.1:8049`; live activity monitor only, no auth; answers only a Host naming its bound address and port as an IP literal (any, bound to all), or `localhost` and the port where loopback reaches it, against DNS rebinding; warns at startup when bound beyond loopback; at most 64 connections at once, each closed after 10 s
-* Limit: on loopback, any local user can read the monitor, though the control socket is the owner's alone; and 64 connections renewed every 10 s keep it unavailable; it only shows activity, which `activity` also gets through the control socket, and a login is deferred (admin users)
-* `activity`: the monitor's snapshot as JSON, from the running daemon
-* Monitor tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
-* Monitor errors: RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it
+* `activity`: a snapshot of live activity as JSON, from the running daemon through the control socket: clients, calls by procedure with their timing, the latest calls, exports, mounts, and locks; no web monitor (a web admin, deferred, would be a separate process reading it, in [DEVELOPMENT.md](DEVELOPMENT.md))
+* Activity tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
+* Activity errors: RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it
 
 ## Config and state files
 
@@ -137,14 +135,13 @@ NFS v3 server daemon with few options and sensible defaults.
 znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
       [--config PATH] [--state PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
-          [--web [ADDR:]PORT]
           [--no-portmap]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
           [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     stop
     reload                                     # rereads the config file
-    activity                                   # the monitor's JSON snapshot
+    activity                                   # live activity, as JSON
 
     export list [PATH]
     export add  PATH CLIENT [OPTION ...]

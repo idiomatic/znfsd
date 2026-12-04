@@ -63,7 +63,7 @@ start)
 	# FILE (strace's -P), so the call doesn't happen.
 	mkdir -p "$STATE"
 	systemctl start rpcbind
-	args="--state $STATEFILE --config $CONFIG --socket $SOCK serve --web 127.0.0.1:8049 $EXPORT:rw:$CLIENTS $EXT:rw:$CLIENTS"
+	args="--state $STATEFILE --config $CONFIG --socket $SOCK serve $EXPORT:rw:$CLIENTS $EXT:rw:$CLIENTS"
 	echo "=== start $(date +%T.%N) ${1:+inject $1 #$2 on $3}" >>"$LOG"
 	if [ $# -eq 3 ]; then
 		# shellcheck disable=SC2086
