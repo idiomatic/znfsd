@@ -239,6 +239,16 @@ pub const Nlm = struct {
         return n.grace_end.load(.monotonic) > Io.Clock.awake.now(io).nanoseconds;
     }
 
+    /// Returns once the grace period has ended, rechecking each second, as
+    /// it can end sooner than first set.
+    pub fn awaitGraceEnd(n: *Nlm, io: Io) Io.Cancelable!void {
+        while (true) {
+            const left = n.grace_end.load(.monotonic) - Io.Clock.awake.now(io).nanoseconds;
+            if (left <= 0) return;
+            try io.sleep(.fromNanoseconds(@min(left, std.time.ns_per_s)), .awake);
+        }
+    }
+
     /// For NSM: a client host restarted, so its locks and waits go.
     pub fn rebooted(n: *Nlm) nsm_.Rebooted {
         const S = struct {

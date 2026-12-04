@@ -221,7 +221,8 @@ pub fn serve(
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
     var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler(), control.default_deadline });
-    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &status, started.recovering, if (locking) previous else &.{}, state, &started.registered });
+    var caller: libnfsd.callback.Caller = .{};
+    var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &caller, &status, started.recovering, if (locking) previous else &.{}, state, &started.registered });
     var monitor: ?Io.Future(Io.Cancelable!void) = if (web_server) |*w|
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
     else
@@ -593,28 +594,23 @@ fn fileOf(path: []const u8) ?libnfsd.locks.File {
 /// After a restart, tells the hosts that held locks, once our services are
 /// `registered`, retrying those that don't answer; the grace period runs
 /// on from the end of the first round.
-/// A host stays in the database until told, or until retries run out, so
-/// a crash meanwhile doesn't lose it; one that locked again meanwhile stays.
-fn notifyRestart(io: Io, gpa: std.mem.Allocator, status: *libnfsd.nsm.Nsm, recovering: ?*libnfsd.nlm.Nlm, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
-    const told = gpa.alloc(bool, hosts.len * 2) catch return;
+/// Hosts stay in the database until the grace period ends, told or not,
+/// so if the daemon stops before they reclaim, the next start tells them
+/// again and opens another; one that locked again meanwhile stays.
+fn notifyRestart(io: Io, gpa: std.mem.Allocator, caller: *libnfsd.callback.Caller, status: *libnfsd.nsm.Nsm, recovering: ?*libnfsd.nlm.Nlm, hosts: []const libnfsd.nsm.Host, state: u32, registered: *Io.Event) void {
+    const told = gpa.alloc(bool, hosts.len) catch return;
     defer gpa.free(told);
     @memset(told, false);
-    // Whether each host is dropped from the database yet.
-    const dropped = told[hosts.len..];
-    var caller: libnfsd.callback.Caller = .{};
     registered.wait(io) catch return;
     var answered: usize = 0;
     for (0..5) |attempt| {
         if (attempt > 0) io.sleep(.fromSeconds(2), .awake) catch return;
-        answered += libnfsd.nsm.notify(io, &caller, hosts, state, told[0..hosts.len]);
+        answered += libnfsd.nsm.notify(io, caller, hosts, state, told);
         if (attempt == 0) if (recovering) |n| n.noticesSent(io);
-        for (hosts, told[0..hosts.len], dropped) |h, t, *d| if (t and !d.*) {
-            status.dropRecorded(io, h) catch {};
-            d.* = true;
-        };
-        if (answered == hosts.len) return;
+        if (answered == hosts.len) break;
     }
-    for (hosts, dropped) |h, d| if (!d) status.dropRecorded(io, h) catch {};
+    if (recovering) |n| n.awaitGraceEnd(io) catch return;
+    for (hosts) |h| status.dropRecorded(io, h) catch {};
 }
 
 fn sameClient(a: exports.Client, b: exports.Client) bool {
@@ -682,4 +678,67 @@ test "a second serve leaves the running daemon's state alone" {
     try testing.expectStringStartsWith(err.buffered(), "znfsd: another znfsd is running");
     try testing.expectEqual(3, try db.advanceNsmState());
     try testing.expectEqual(1, (try db.monitors(arena)).len);
+}
+
+test "hosts told of a restart stay stored until the grace period ends" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db: dbm.Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
+    defer db.close();
+    const store = db.nsmStore();
+    store.monitor(store.ptr, .{ .name = "art", .address = "127.0.0.1" });
+    const hosts = try db.monitors(arena);
+
+    // art's statd, at a remembered port, answers its notice.
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const statd = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer statd.close(io);
+    var caller: libnfsd.callback.Caller = .{};
+    caller.remember(io, loopback, libnfsd.nsm.prog, libnfsd.nsm.vers, statd.address.getPort());
+    var answered: Io.Event = .unset;
+    const Statd = struct {
+        fn run(io_: Io, s: net.Socket, done: *Io.Event) void {
+            var in_buf: [512]u8 = undefined;
+            const in = s.receive(io_, &in_buf) catch return;
+            var answer: [24]u8 = undefined;
+            @memcpy(answer[0..4], in.data[0..4]);
+            @memcpy(answer[4..24], &(.{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0))));
+            s.send(io_, &in.from, &answer) catch return;
+            done.set(io_);
+        }
+    };
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Statd.run, .{ io, statd, &answered });
+
+    var status: libnfsd.nsm.Nsm = .init(testing.allocator, 3);
+    defer status.deinit();
+    status.store = store;
+    const table: exports.Table = .{};
+    var files: libnfsd.files.Files = .init(testing.allocator);
+    defer files.deinit();
+    var nfs: libnfsd.nfs.Nfs = .init(testing.allocator, &table, &files, @splat(0));
+    var locks: libnfsd.locks.Locks = .init(testing.allocator);
+    defer locks.deinit();
+    var nlm: libnfsd.nlm.Nlm = .init(testing.allocator, &nfs, &locks, &status);
+    defer nlm.deinit(io);
+    nlm.startGrace(io);
+    var registered: Io.Event = .is_set;
+    var notifier = try io.concurrent(notifyRestart, .{ io, testing.allocator, &caller, &status, &nlm, hosts, 3, &registered });
+    defer notifier.cancel(io);
+
+    // Told, but stored still, should the daemon stop before art reclaims.
+    try answered.wait(io);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try testing.expectEqual(1, (try db.monitors(arena)).len);
+    // Dropped once the grace period ends.
+    nlm.grace_end.store(0, .monotonic);
+    notifier.await(io);
+    try testing.expectEqual(0, (try db.monitors(arena)).len);
 }

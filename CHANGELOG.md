@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* After a restart, hosts monitored before stay in the database until the grace period ends, told or not, rather than going as each answers its notice, so if znfsd stops before they reclaim, its next start tells them again and opens another grace period, rather than letting another client take their locks first; libnfsd's `Nlm.awaitGraceEnd` says when to drop them
 * On Linux, a file handle's generation is a hash of the file's birth time, not 0, so a handle to a removed file no longer reaches a new file given its inode number (as ext4 and XFS do at once, at the same path or another); handles issued before go stale once, so clients remount
 * WRITE replies carry no pre-op attributes, as Linux's server sends none: they were the handle's lookup, taken before the write, so with WRITEs in flight together they needn't have been the file's state just before this one, as RFC 1813 asks
 * FSINFO prefers 64 KiB writes (`wtpref`), keeping 1 MiB as the most, so macOS clients asking for 1 MiB write at 64 KiB and skip their client's stall: 1 GiB in about 3 s rather than 207 s from a macOS 27.2 VM. Linux clients without a `wsize` now write 64 KiB too, as fast in tests but at about twice the server's CPU; `wsize=1048576` keeps 1 MiB. Windows is unchanged
