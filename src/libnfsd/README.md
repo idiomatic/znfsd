@@ -1,6 +1,6 @@
 # libnfsd
 
-An embeddable NFS v3 server, with MOUNT, NLM (locking), NSM (status monitoring), and a portmapper of its own, in Zig 0.17. [znfsd](../znfsd) is built on it. This guide is for embedding it; [ARCHITECTURE.md](../../ARCHITECTURE.md) covers how it works inside.
+An embeddable NFS v3 server, with MOUNT, NLM (locking), NSM (status monitoring), and a portmapper for hosts without one, in Zig 0.17. [znfsd](../znfsd) is built on it. This guide is for embedding it; [ARCHITECTURE.md](../../ARCHITECTURE.md) covers how it works inside.
 
 libnfsd keeps no state on disk. You supply the export table, an `std.Io`, and an allocator, and optionally hooks that keep mount records and monitored hosts across restarts; file handles need none.
 
@@ -78,9 +78,8 @@ pub fn main(init: std.process.Init) !void {
 |---|---|---|
 | `binds` | | addresses to listen on; ports are ignored |
 | `ports` | nfs 2049, mount 20048, stat 32765, lock 32803 | per service |
-| `portmap` | `.auto` | `.auto`: register with a portmapper that answers, else start one when root, else fail with `error.NoPortmapper`; `.off`: neither |
-| `portmap_address` | `127.0.0.1:111` | where to look for an existing portmapper |
-| `portmap_port` | 111 | the port for a portmapper of its own |
+| `portmap` | `.auto` | `.auto`: register with the portmapper, failing with `error.NoPortmapper` if none answers; `.off`: don't register |
+| `portmap_address` | `127.0.0.1:111` | where to find the portmapper |
 | `max_record` | 1 MiB + 4 KiB | largest TCP record |
 | `max_calls` | 16 | calls answered at once on one TCP connection |
 | `after_bind` | | runs once every port is bound and registered, before any request; return false (with `diag` set) to stop |
@@ -89,6 +88,31 @@ pub fn main(init: std.process.Init) !void {
 Each `Registration` pairs a program with the service whose port it uses: `mount.program()` with `.mount`, `nfs.program()` with `.nfs`, `nlm.program()` with `.lock`, and `nsm.program()` with `.stat`. A taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; `diag` says which.
 
 On macOS, the probe for a portmapper first wakes launchd's on-demand `rpcbind`.
+
+## A portmapper of your own
+
+`service.run` never serves a portmapper. For hosts without one, run `service.Portmapper` beside it, as `znfsd portmap` does in a process of its own: `bind` probes for a portmapper (failing with `error.PortmapperRunning` if one answers) and binds UDP and TCP; then, after anything that must come between, such as dropping root, `serve` serves `portmap.Server`'s table until canceled.
+
+```zig
+var table: libnfsd.portmap.Server = .init(gpa);
+defer table.deinit();
+var diag: libnfsd.service.Diagnostic = .{};
+var pmap: libnfsd.service.Portmapper = try .bind(io, gpa, &table, .{ .binds = &binds }, &diag);
+defer pmap.deinit(io);
+try pmap.serve(io, gpa);
+```
+
+`service.PortmapConfig`:
+
+| Field | Default | |
+|---|---|---|
+| `binds` | | addresses to listen on; ports are ignored |
+| `port` | 111 | 0 picks one, and skips the probe |
+| `probe_address` | `127.0.0.1:port` | where to look for a portmapper already running |
+| `max_record` | 64 KiB | largest TCP record, which a full table's DUMP fits |
+| `max_calls` | 16 | calls answered at once on one TCP connection |
+
+The table takes SET and UNSET only from loopback, holds at most `portmap.Server.max_mappings` (1024), and maps the portmapper itself once bound.
 
 ## Adopted connections
 
@@ -191,7 +215,7 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 
 | Module | Holds |
 | --- | --- |
-| `service` | `run`, `Config`, `Registration`, `Ports`, `Diagnostic`: listening, registering, serving |
+| `service` | `run`, `Config`, `Registration`, `Ports`, `Diagnostic`: listening, registering, serving; `Portmapper` and `PortmapConfig`: a portmapper of your own |
 | `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, `Observer` |
 | `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Map`, `Ids`, `exportId`: the export table and its matching |
 | `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record` |
@@ -204,7 +228,7 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 | `locks` | `Locks`, the byte-range lock table: `File`, `Owner`, `Range`, `Lock` |
 | `quota` | `Limits`, and `peerOf`, how addresses count against them |
 | `callback` | `Caller`: calls to clients, through their portmappers |
-| `portmap` | a portmapper v2 server and client |
+| `portmap` | portmapper v2: `Server`, the table and its program, and `Client`, for probing and registering |
 | `rpc`, `xdr` | ONC RPC messages, AUTH_SYS, record marking, and XDR |
 | `sys` | the file-system calls, identity switching (`become`, `revert`, `pause`, `resume`), and `canonical` |
 

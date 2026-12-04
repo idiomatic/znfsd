@@ -24,19 +24,19 @@ All of it is built, except what's marked planned: matching clients by host name 
 ```
 
 * **libnfsd** implements the protocols and server logic. It has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, and state-storage hooks.
-* **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, and serves the control socket.
+* **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, and serves the control socket. Its `portmap` command, for hosts without `rpcbind`, is another, separate process: libnfsd's `portmap.Server` served by `service.Portmapper`, with none of the daemon's files or socket.
 
 ## RPC programs
 
 | Program | Number | Version | Port |
 | --- | --- | --- | --- |
-| Portmapper | 100000 | 2 | 111 |
+| Portmapper (`znfsd portmap`, or the host's) | 100000 | 2 | 111 |
 | NFS | 100003 | 3 | 2049 |
 | MOUNT | 100005 | 1–3 (MNT in 3 only) | 20048 |
 | NLM | 100021 | 4 | 32803 |
 | NSM | 100024 | 1 | 32765 |
 
-Each program listens on TCP and UDP at every `--bind` address. When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. At startup, znfsd probes port 111; on macOS, it first connects to `/var/run/portmap.socket`, which makes launchd start the on-demand `rpcbind`, and retries for up to 15 seconds: launchd waits 10 seconds before relaunching a daemon that recently ran, and until `rpcbind` binds, pings fail at once rather than time out. It exits when idle, but stays while it holds registrations. If a portmapper answers, znfsd registers with it; otherwise it serves its own when root, or exits. With `--no-portmap`, it skips the portmapper entirely and serves only NFS and MOUNT on their fixed ports. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services.
+Each program listens on TCP and UDP at every `--bind` address. When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. At startup, znfsd probes port 111; on macOS, it first connects to `/var/run/portmap.socket`, which makes launchd start the on-demand `rpcbind`, and retries for up to 15 seconds: launchd waits 10 seconds before relaunching a daemon that recently ran, and until `rpcbind` binds, pings fail at once rather than time out. It exits when idle, but stays while it holds registrations. If a portmapper answers, znfsd registers with it, and unregisters at exit; otherwise it exits, naming `znfsd portmap`. `serve` never runs a portmapper itself, so it never holds port 111, a restart of it doesn't take every other program's registrations down with its portmapper, and one `serve` serves the same way as root or not. `znfsd portmap` probes the same way before binding, and refuses to start where one answers; its table, in memory, takes SET and UNSET only from loopback, at most 1024 mappings, so a DUMP fits its 64 KiB TCP records; its TCP connections count in the same limits as the daemon's. With `--no-portmap`, it skips the portmapper entirely and serves only NFS and MOUNT on their fixed ports. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services.
 
 Embedders can also adopt connections they accepted themselves (vsock, say): `server.serveConnection` serves each with every program given, dispatched by program number, with no listener or portmapper.
 

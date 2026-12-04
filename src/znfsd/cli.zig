@@ -11,13 +11,13 @@ pub const Globals = struct {
     binds: []const []const u8 = &.{},
 };
 
-pub const Noun = enum { serve, stop, reload, activity, help, @"export", group, map, mount, lock };
+pub const Noun = enum { serve, portmap, stop, reload, activity, help, @"export", group, map, mount, lock };
 
 pub const Verb = enum { list, add, set, del };
 
 pub const Command = struct {
     noun: Noun,
-    /// Null for `serve`, `stop`, `reload`, `activity`, and `help`.
+    /// Null for `serve`, `portmap`, `stop`, `reload`, `activity`, and `help`.
     verb: ?Verb = null,
     /// Arguments after the command, unparsed.
     args: []const []const u8 = &.{},
@@ -72,7 +72,7 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     const noun = std.meta.stringToEnum(Noun, args[i]) orelse return error.UnknownCommand;
     i += 1;
     switch (noun) {
-        .serve, .stop, .reload, .activity, .help => return .{
+        .serve, .portmap, .stop, .reload, .activity, .help => return .{
             .globals = globals,
             .command = .{ .noun = noun, .args = args[i..] },
             .words = words,
@@ -143,6 +143,22 @@ pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError
     return s;
 }
 
+pub const Portmap = struct {
+    port: u16 = 111,
+};
+
+pub fn parsePortmap(args: []const []const u8) ServeError!Portmap {
+    var p: Portmap = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (!std.mem.eql(u8, args[i], "--port")) return error.UnknownOption;
+        i += 1;
+        if (i == args.len) return error.MissingValue;
+        p.port = try parsePort(args[i]);
+    }
+    return p;
+}
+
 fn parsePort(text: []const u8) error{BadPort}!u16 {
     return std.fmt.parseInt(u16, text, 10) catch error.BadPort;
 }
@@ -165,7 +181,7 @@ fn allows(noun: Noun, verb: Verb) bool {
         .@"export" => true,
         .group, .map => verb != .set,
         .mount, .lock => verb == .list or verb == .del,
-        .serve, .stop, .reload, .activity, .help => false,
+        .serve, .portmap, .stop, .reload, .activity, .help => false,
     };
 }
 
@@ -223,6 +239,22 @@ test "serve options, repeated groups and maps, and exports" {
     try testing.expectEqualStrings("/srv/home", s.exports[1]);
     try testing.expectError(error.BadPort, parseServe(arena.allocator(), &.{ "--lock-port", "70000" }));
     try testing.expectError(error.UnknownOption, parseServe(arena.allocator(), &.{"--skynet"}));
+}
+
+test "portmap takes global binds and --run-as, and --port" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const inv = try parse(arena.allocator(), &.{ "--run-as", "art", "--bind", "127.0.0.1", "portmap", "--port", "1111" });
+    try testing.expectEqual(Noun.portmap, inv.command.noun);
+    try testing.expectEqual(null, inv.command.verb);
+    try testing.expectEqualStrings("art", inv.globals.run_as.?);
+    try testing.expectEqualStrings("127.0.0.1", inv.globals.binds[0]);
+    try testing.expectEqual(1111, (try parsePortmap(inv.command.args)).port);
+    try testing.expectEqual(111, (try parsePortmap(&.{})).port);
+    try testing.expectError(error.UnknownOption, parsePortmap(&.{"--no-portmap"}));
+    try testing.expectError(error.UnknownOption, parsePortmap(&.{"/srv"}));
+    try testing.expectError(error.MissingValue, parsePortmap(&.{"--port"}));
+    try testing.expectError(error.BadPort, parsePortmap(&.{ "--port", "skynet" }));
 }
 
 test "reload takes no verb, and --config a path" {

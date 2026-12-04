@@ -5,6 +5,7 @@ znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
           [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
+    portmap [--port PORT]                      # for hosts without rpcbind
     stop
     reload                                     # rereads the config file
     activity                                   # live activity, as JSON

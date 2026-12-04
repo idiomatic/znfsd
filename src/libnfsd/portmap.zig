@@ -1,5 +1,6 @@
 //! Portmapper version 2 (RFC 1833, section 3): a server for hosts without
-//! one, and a client for probing and registering with an existing one.
+//! one, run by `service.runPortmap`, and a client for probing and
+//! registering with an existing one.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -56,11 +57,15 @@ pub const Mapping = struct {
     }
 };
 
-/// The portmapper's table and RPC program.
+/// The portmapper's table and RPC program; `service.runPortmap` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
     mutex: Io.Mutex = .init,
     mappings: std.ArrayList(Mapping) = .empty,
+
+    /// Mappings held at most; SET past them answers false. A full table's
+    /// DUMP takes 20 KiB.
+    pub const max_mappings = 1024;
 
     pub fn init(gpa: std.mem.Allocator) Server {
         return .{ .gpa = gpa };
@@ -75,13 +80,14 @@ pub const Server = struct {
     }
 
     /// Adds a mapping unless one for its program, version, and protocol
-    /// exists; returns whether it was added.
+    /// exists, or the table is full; returns whether it was added.
     pub fn set(s: *Server, io: Io, m: Mapping) error{ OutOfMemory, Canceled }!bool {
         try s.mutex.lock(io);
         defer s.mutex.unlock(io);
         for (s.mappings.items) |existing| {
             if (existing.prog == m.prog and existing.vers == m.vers and existing.prot == m.prot) return false;
         }
+        if (s.mappings.items.len >= max_mappings) return false;
         try s.mappings.append(s.gpa, m);
         return true;
     }
@@ -293,6 +299,17 @@ test "serve and use a portmapper on loopback" {
     try testing.expect(try client.unset(100003, 3));
     try testing.expectEqual(0, try client.getport(100003, 3, .udp));
     try testing.expect(!try client.unset(100003, 3));
+}
+
+test "the table holds at most max_mappings" {
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    for (0..Server.max_mappings) |i| {
+        try testing.expect(try s.set(testing.io, .{ .prog = 400000 + @as(u32, @intCast(i)), .vers = 1, .prot = .udp, .port = 1 }));
+    }
+    try testing.expect(!try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }));
+    try testing.expect(try s.unset(testing.io, 400000, 1));
+    try testing.expect(try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }));
 }
 
 test "only local callers change the table" {

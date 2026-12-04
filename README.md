@@ -1,6 +1,6 @@
 # znfsd
 
-znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. One process provides everything a v3 client needs: NFS, mountd, statd, lockd, and, when no portmapper is running, a portmapper too. It has few options, and its defaults are sensible.
+znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. One process provides everything a v3 client needs: NFS, mountd, statd, and lockd; it registers them with the host's portmapper, and on hosts without one, `znfsd portmap` runs one. It has few options, and its defaults are sensible.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
@@ -148,11 +148,22 @@ An export argument is `PATH[:OPTIONS[:CLIENTS]]`. Clients come last so IPv6 addr
 
 ## Running unprivileged
 
-As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the state file and the config file first, and each one's directory if that holds nothing else (the defaults don't), as replacing a file needs its directory writable, so give `--state` and `--config` directories of their own; the daemon then rewrites the state file, and commands sent to it edit the config file, as USER. znfsd refuses either file if it's a symbolic or hard link, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
+With `--run-as USER`, znfsd binds its ports and then drops to USER, accessing files as that user. USER gets the state file and the config file first, and each one's directory if that holds nothing else (the defaults don't), as replacing a file needs its directory writable, so give `--state` and `--config` directories of their own; the daemon then rewrites the state file, and commands sent to it edit the config file, as USER. znfsd refuses either file if it's a symbolic or hard link, which USER could otherwise aim at files root owns. With or without root, it needs a portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
 
 As root, each request acts as its caller, after squashing and maps, so the OS checks access and new files belong to the caller; on Linux, a caller other than root gets none of root's capabilities, so squashed users can't write past quotas or into root's reserved blocks. Unprivileged (or with `--run-as`), files are reached as znfsd's own user, and clients can't set owners, so a root client's `cp -a` loses ownership. Either way, as Linux's server does, a file's owner may open it whatever its mode (a program keeps writing a file it made read-only), on read-write exports only, since this briefly changes the mode.
 
-On hosts with no portmapper at all, `--no-portmap` skips registration altogether. Clients must then name the ports, and file locking is off:
+## Hosts without a portmapper
+
+`serve` registers with the host's portmapper and exits if none answers. Most hosts have one: macOS starts its `rpcbind` on demand, and znfsd wakes it; Linux distributions ship `rpcbind` (`systemctl start rpcbind`, or `rc-service rpcbind start` on Alpine). Where there's none, as in an Alpine container, run znfsd's own, as root, before `serve`:
+
+```sh
+znfsd portmap &
+znfsd serve /srv/media
+```
+
+`znfsd portmap` serves portmapper version 2 on port 111 (`--port` changes it, for testing, as clients and `serve` look on 111) at the `--bind` addresses, all by default, and stops on SIGINT or SIGTERM. Like `rpcbind`, it lets only local programs register. It refuses to start where a portmapper already answers, rather than split registrations between two, and with `--run-as USER` it drops to USER once its ports are bound. It's a process of its own, sharing nothing with `serve` but the binary, and it keeps registrations only in memory: if it restarts, restart `serve` too, so it registers again.
+
+Where you'd rather run no portmapper at all, `--no-portmap` skips registration altogether. Clients must then name the ports, and file locking is off:
 
 ```sh
 znfsd serve --no-portmap ~/scratch

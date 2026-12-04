@@ -4,7 +4,7 @@ NFS v3 server daemon with few options and sensible defaults.
 
 ## Scope
 
-* Services: NFS v3, mountd, statd, lockd, and portmapper, all integrated
+* Services: NFS v3, mountd, statd, and lockd, all integrated; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
 * Hosts: recent Linux and macOS
 * Clients: macOS 15.8+, Linux 6.12+, Windows 10+
 * `libnfsd`: embeddable implementation with state-storage hooks
@@ -13,9 +13,15 @@ NFS v3 server daemon with few options and sensible defaults.
 
 ## Behavior
 
-* Portmapper: register with an incumbent if a probe finds one; otherwise start one when root, else fail
+* Portmapper: `serve` registers with one a probe finds at `127.0.0.1:111`, else fails, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`; it never serves one, so it holds no port 111 and needs no root for it
 * Portmapper probe on macOS: first wake launchd's on-demand `rpcbind` by connecting to `/var/run/portmap.socket`, then retry briefly
-* `--no-portmap`: neither register nor start a portmapper; clients must name ports, and NLM and NSM are off
+* `--no-portmap`: don't register; clients must name ports, and NLM and NSM are off
+* `portmap`: serves portmapper v2 (RFC 1833) on UDP and TCP at each `--bind` address, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0; nothing else of the daemon's (no control socket, config, or state); binding 111 needs root
+* `portmap` refusal: exit 1 if a portmapper already answers at `127.0.0.1:PORT` (probed as `serve` probes, waking macOS's `rpcbind` for 111), as two would split registrations, or if a port is taken
+* `portmap` table: SET and UNSET only from loopback; at most 1024 mappings, SET past them answering false, so DUMP fits 64 KiB; maps itself, as `rpcbind` does; in memory only
+* Limit: a restarted `znfsd portmap` has forgotten `serve`'s registrations, so restart `serve` after it; `rpcbind` keeps them across restarts only with `-w`, and a warm start would need a file of its own
+* `portmap` TCP: the TCP connection limits below, records at most 64 KiB
+* `portmap --run-as USER`: drops root once its ports are bound; nothing given to USER
 * Host NFS services (e.g., macOS `nfsd`, Linux kernel `nfsd`/`lockd`): fail on any port or RPC registration collision
 * Exports: always sync, crossmnt, no subtree check, AUTH_SYS
 * MNT: ACCES unless the path lies, reached without links, inside an export admitting the caller, so it tells nothing of other paths
@@ -139,6 +145,7 @@ znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
           [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
+    portmap [--port PORT]                      # for hosts without rpcbind
     stop
     reload                                     # rereads the config file
     activity                                   # live activity, as JSON

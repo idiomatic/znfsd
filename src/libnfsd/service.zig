@@ -1,14 +1,11 @@
-//! A running set of RPC programs: their listeners, and their portmapper
-//! registrations or the portmapper itself.
+//! A running set of RPC programs: their listeners and their portmapper
+//! registrations; and a portmapper of its own, for hosts without one.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const server = @import("server.zig");
 const portmap = @import("portmap.zig");
-
-const log = std.log.scoped(.libnfsd);
 
 pub const Ports = struct {
     nfs: u16 = 2049,
@@ -29,12 +26,11 @@ pub const Config = struct {
     /// Addresses to listen on; their ports are ignored.
     binds: []const net.IpAddress,
     ports: Ports = .{},
-    /// `.off` neither registers nor starts a portmapper.
+    /// `.auto` registers with the portmapper at `portmap_address`, failing
+    /// with `error.NoPortmapper` if none answers; `.off` doesn't register.
     portmap: enum { auto, off } = .auto,
-    /// Where to look for an existing portmapper.
+    /// Where to find the portmapper.
     portmap_address: net.IpAddress = .{ .ip4 = .loopback(portmap.port) },
-    /// Port for a portmapper of our own.
-    portmap_port: u16 = portmap.port,
     /// Largest TCP record accepted.
     max_record: usize = 1024 * 1024 + 4096,
     /// Calls answered at once on one TCP connection.
@@ -56,8 +52,10 @@ pub const Error = error{
     PortInUse,
     /// A program is already registered with the portmapper.
     AlreadyRegistered,
-    /// No portmapper answers, and we can't start one without root.
+    /// No portmapper answers, for `run` to register with.
     NoPortmapper,
+    /// A portmapper already answers, where `Portmapper.bind` would serve one.
+    PortmapperRunning,
     /// The portmapper refused a registration.
     RegistrationRefused,
     /// `Config.after_bind` failed, and said why in the diagnostic.
@@ -110,50 +108,102 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
         }
     }
 
-    // A portmapper of our own, or registrations with an existing one.
-    var own: ?portmap.Server = null;
-    defer if (own) |*o| o.deinit();
     var registered = false;
     defer if (registered) unregister(io, config, registrations);
     if (config.portmap == .auto) {
-        if (probe(io, config.portmap_address)) {
-            try register(io, config, registrations, listeners.items, diag);
-            registered = true;
-        } else if (isRoot()) {
-            own = .init(gpa);
-            const pmap = &own.?;
-            const programs = try arena.dupe(server.Program, &.{pmap.program()});
-            for (binds) |bind| {
-                try listeners.append(arena, try listen(io, bind, config.portmap_port, programs, "portmap", diag));
-            }
-            for (listeners.items) |l| for (l.programs) |p| {
-                var v = p.low;
-                while (v <= p.high) : (v += 1) {
-                    _ = try pmap.set(io, .{ .prog = p.prog, .vers = v, .prot = .udp, .port = l.port });
-                    _ = try pmap.set(io, .{ .prog = p.prog, .vers = v, .prot = .tcp, .port = l.port });
-                }
-            };
-            log.info("started a portmapper on port {d}", .{config.portmap_port});
-        } else {
-            diag.set("no portmapper answers at {f}, and starting one needs root; use --no-portmap to run without", .{config.portmap_address});
+        if (!probe(io, config.portmap_address)) {
+            diag.set("no portmapper answers at {f}", .{config.portmap_address});
             return error.NoPortmapper;
         }
+        try register(io, config, registrations, listeners.items, diag);
+        registered = true;
     }
 
     if (config.after_bind) |hook| if (!hook.call(hook.ptr, diag)) return error.AfterBindFailed;
+    try serveAll(io, gpa, listeners.items, .{
+        .max_record = config.max_record,
+        .max_calls = config.max_calls,
+        .observer = config.observer,
+    });
+}
 
+fn serveAll(io: Io, gpa: std.mem.Allocator, listeners: []Listener, options: server.ConnectionOptions) (Io.ConcurrentError || Io.Cancelable)!void {
     var group: Io.Group = .init;
     defer group.cancel(io);
-    for (listeners.items) |*l| {
-        try group.concurrent(io, server.serveUdp, .{ io, gpa, l.programs, l.udp, config.observer });
-        try group.concurrent(io, server.serveTcp, .{ io, gpa, l.programs, &l.tcp, .{
-            .max_record = config.max_record,
-            .max_calls = config.max_calls,
-            .observer = config.observer,
-        } });
+    for (listeners) |*l| {
+        try group.concurrent(io, server.serveUdp, .{ io, gpa, l.programs, l.udp, options.observer });
+        try group.concurrent(io, server.serveTcp, .{ io, gpa, l.programs, &l.tcp, options });
     }
     try group.await(io);
 }
+
+pub const PortmapConfig = struct {
+    /// Addresses to listen on; their ports are ignored.
+    binds: []const net.IpAddress,
+    port: u16 = portmap.port,
+    /// Where to look for a portmapper already running; null: loopback at
+    /// `port`, unless it's 0 (ephemeral, for tests), where none can be.
+    probe_address: ?net.IpAddress = null,
+    /// Largest TCP record accepted, and the most room a reply gets, which
+    /// a full table's DUMP fits.
+    max_record: usize = 64 * 1024,
+    /// Calls answered at once on one TCP connection.
+    max_calls: usize = 16,
+};
+
+/// A portmapper of its own, for hosts without one: `bind`, then, after
+/// anything that must come between (dropping root), `serve`.
+pub const Portmapper = struct {
+    arena_state: std.heap.ArenaAllocator,
+    listeners: []Listener,
+    options: server.ConnectionOptions,
+
+    /// Binds UDP and TCP at each address for `table`; fails with
+    /// `error.PortmapperRunning` if a portmapper already answers, as two
+    /// would split registrations between them.
+    pub fn bind(io: Io, gpa: std.mem.Allocator, table: *portmap.Server, config: PortmapConfig, diag: *Diagnostic) (Error || Io.Cancelable)!Portmapper {
+        const probe_address: ?net.IpAddress = config.probe_address orelse
+            if (config.port != 0) .{ .ip4 = .loopback(config.port) } else null;
+        if (probe_address) |address| if (probe(io, address)) {
+            diag.set("a portmapper already answers at {f}", .{address});
+            return error.PortmapperRunning;
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const programs = try arena.dupe(server.Program, &.{table.program()});
+        var listeners: std.ArrayList(Listener) = .empty;
+        errdefer for (listeners.items) |*l| {
+            l.udp.close(io);
+            l.tcp.deinit(io);
+        };
+        for (try effectiveBinds(arena, config.binds)) |address| {
+            try listeners.append(arena, try listen(io, address, config.port, programs, "portmap", diag));
+        }
+        // Itself, as `rpcbind` lists itself.
+        for (listeners.items) |l| for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
+            _ = try table.set(io, .{ .prog = portmap.prog, .vers = portmap.vers, .prot = prot, .port = l.port });
+        };
+        return .{
+            .arena_state = arena_state,
+            .listeners = listeners.items,
+            .options = .{ .max_record = config.max_record, .max_calls = config.max_calls },
+        };
+    }
+
+    /// Serves until canceled.
+    pub fn serve(p: *Portmapper, io: Io, gpa: std.mem.Allocator) (Io.ConcurrentError || Io.Cancelable)!void {
+        try serveAll(io, gpa, p.listeners, p.options);
+    }
+
+    pub fn deinit(p: *Portmapper, io: Io) void {
+        for (p.listeners) |*l| {
+            l.udp.close(io);
+            l.tcp.deinit(io);
+        }
+        p.arena_state.deinit();
+    }
+};
 
 /// Both unspecified addresses become one dual-stack `::`, since a TCP
 /// listener can't be made IPv6-only, and `::` then serves IPv4 too.
@@ -260,13 +310,6 @@ fn unregister(io: Io, config: Config, registrations: []const Registration) void 
         var v = r.program.low;
         while (v <= r.program.high) : (v += 1) _ = client.unset(r.program.prog, v) catch {};
     }
-}
-
-fn isRoot() bool {
-    return switch (builtin.os.tag) {
-        .linux => std.os.linux.geteuid() == 0,
-        else => std.c.geteuid() == 0,
-    };
 }
 
 const testing = std.testing;
@@ -388,6 +431,77 @@ test "a refused registration undoes the others" {
     try testing.expectEqual(0, try client.getport(400002, 1, .tcp));
 }
 
+test "a portmapper of its own serves UDP and TCP" {
+    const io = testing.io;
+    // A port free a moment ago, as the probe needs one known in advance.
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const free = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    var address = free.address;
+    free.close(io);
+
+    var table: portmap.Server = .init(testing.allocator);
+    defer table.deinit();
+    var diag: Diagnostic = .{};
+    var pmap: Portmapper = try .bind(io, testing.allocator, &table, .{ .binds = &.{loopback}, .port = address.getPort() }, &diag);
+    defer pmap.deinit(io);
+    var task = try io.concurrent(Portmapper.serve, .{ &pmap, io, testing.allocator });
+    defer _ = task.cancel(io) catch {};
+
+    var client: portmap.Client = try .init(io, address, .{ .raw = .fromMilliseconds(200), .clock = .awake });
+    defer client.deinit();
+    for (0..50) |_| {
+        client.ping() catch {
+            try io.sleep(.fromMilliseconds(50), .awake);
+            continue;
+        };
+        break;
+    } else return error.NotServing;
+    try testing.expectEqual(address.getPort(), try client.getport(portmap.prog, portmap.vers, .udp));
+    try testing.expect(try client.set(.{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 2049 }));
+
+    // GETPORT over TCP, in one record.
+    var call_buf: [128]u8 = undefined;
+    var w: Io.Writer = .fixed(&call_buf);
+    try w.writeInt(u32, 0, .big); // the record mark, filled in below
+    var args: [16]u8 = undefined;
+    var args_w: Io.Writer = .fixed(&args);
+    try portmap.Mapping.encode(.{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 0 }, .init(&args_w));
+    const call: rpc.Call = .{ .xid = 7, .prog = portmap.prog, .vers = portmap.vers, .proc = @backingInt(portmap.Proc.getport), .cred = .none, .verf = .none, .args = &args };
+    try call.encode(.init(&w));
+    std.mem.writeInt(u32, call_buf[0..4], 0x8000_0000 | @as(u32, @intCast(w.end - 4)), .big);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var out_buf: [64]u8 = undefined;
+    var out = stream.writer(io, &out_buf);
+    try out.interface.writeAll(w.buffered());
+    try out.interface.flush();
+    var in_buf: [64]u8 = undefined;
+    var in = stream.reader(io, &in_buf);
+    const reply = try in.interface.takeArray(4 + 28);
+    try testing.expectEqual(0x8000_0000 | 28, std.mem.readInt(u32, reply[0..4], .big));
+    try testing.expectEqual(2049, std.mem.readInt(u32, reply[28..32], .big));
+}
+
+test "a portmapper of its own refuses to start where one answers" {
+    const io = testing.io;
+    var incumbent: portmap.Server = .init(testing.allocator);
+    defer incumbent.deinit();
+    const programs = [_]server.Program{incumbent.program()};
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const udp = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer udp.close(io);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, server.serveUdp, .{ io, testing.allocator, &programs, udp, null });
+
+    var table: portmap.Server = .init(testing.allocator);
+    defer table.deinit();
+    var diag: Diagnostic = .{};
+    const config: PortmapConfig = .{ .binds = &.{loopback}, .port = 0, .probe_address = udp.address };
+    try testing.expectError(error.PortmapperRunning, Portmapper.bind(io, testing.allocator, &table, config, &diag));
+    try testing.expectStringStartsWith(diag.message(), "a portmapper already answers at 127.0.0.1:");
+}
+
 test "both unspecified addresses become one dual-stack address" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -400,8 +514,7 @@ test "both unspecified addresses become one dual-stack address" {
     try testing.expectEqual(1, (try effectiveBinds(arena.allocator(), &.{any4})).len);
 }
 
-test "no portmapper without root fails, unless off" {
-    if (isRoot()) return error.SkipZigTest;
+test "no portmapper fails, as root too, unless off" {
     const io = testing.io;
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
     const silent = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });

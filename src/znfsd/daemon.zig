@@ -40,23 +40,14 @@ pub fn serve(
         },
     };
 
-    var binds: std.ArrayList(net.IpAddress) = .empty;
-    for (invocation.globals.binds) |text| {
-        try binds.append(arena, net.IpAddress.parse(text, 0) catch {
-            try stderr.print("znfsd: --bind {s}: not an IP address\n", .{text});
-            return 2;
-        });
-    }
-    if (binds.items.len == 0) {
-        try binds.appendSlice(arena, &.{ .{ .ip4 = .unspecified(0) }, .{ .ip6 = .unspecified(0) } });
-    }
+    const binds = try parseBinds(arena, invocation.globals, stderr) orelse return 2;
     var ports: libnfsd.service.Ports = .{};
     if (options.nfs_port) |p| ports.nfs = p;
     if (options.mount_port) |p| ports.mount = p;
     if (options.stat_port) |p| ports.stat = p;
     if (options.lock_port) |p| ports.lock = p;
     var config: libnfsd.service.Config = .{
-        .binds = binds.items,
+        .binds = binds,
         .ports = ports,
         .portmap = if (options.no_portmap) .off else .auto,
     };
@@ -250,7 +241,9 @@ pub fn serve(
     switch (result) {
         .running, .canceled => return 0,
         .failed => |err| {
-            if (diag.len > 0) {
+            if (err == error.NoPortmapper) {
+                try stderr.print("znfsd: {s}; start the system's rpcbind, or `znfsd portmap` as root, or use --no-portmap to run without\n", .{diag.message()});
+            } else if (diag.len > 0) {
                 try stderr.print("znfsd: {s}\n", .{diag.message()});
             } else {
                 try stderr.print("znfsd: {t}\n", .{err});
@@ -426,7 +419,7 @@ const Daemon = struct {
                 // included.
                 return d.reloadLocked(err);
             },
-            .serve, .help => {
+            .serve, .portmap, .help => {
                 try err.print("znfsd: {t}: not a command for the daemon\n", .{c.noun});
                 return 2;
             },
@@ -570,14 +563,7 @@ const Drop = struct {
         if (std.fmt.bufPrintSentinel(&buf, "{s}", .{d.socket_path}, 0)) |z| {
             _ = std.c.fchownat(std.c.AT.FDCWD, z, d.uid, d.gid, std.c.AT.SYMLINK_NOFOLLOW);
         } else |_| {}
-        if (initgroups(d.name, @bitCast(d.gid)) != 0 or std.c.setgid(d.gid) != 0 or std.c.setuid(d.uid) != 0) {
-            diag.set("--run-as {s}: can't drop root", .{d.name});
-            return false;
-        }
-        if (std.c.setuid(0) == 0) {
-            diag.set("--run-as {s}: root wasn't dropped", .{d.name});
-            return false;
-        }
+        if (!become(d.name, d.uid, d.gid, diag)) return false;
         // Files are now reached as the user, who can't give them to others.
         if (d.nfs) |n| n.root = false;
         return true;
@@ -639,12 +625,42 @@ const Drop = struct {
     }
 };
 
+/// The `--bind` addresses, else `0.0.0.0` and `::`; null, reported to
+/// `stderr`, if one isn't an IP address.
+pub fn parseBinds(arena: std.mem.Allocator, globals: cli.Globals, stderr: *Io.Writer) !?[]const net.IpAddress {
+    var binds: std.ArrayList(net.IpAddress) = .empty;
+    for (globals.binds) |text| {
+        try binds.append(arena, net.IpAddress.parse(text, 0) catch {
+            try stderr.print("znfsd: --bind {s}: not an IP address\n", .{text});
+            return null;
+        });
+    }
+    if (binds.items.len == 0) {
+        try binds.appendSlice(arena, &.{ .{ .ip4 = .unspecified(0) }, .{ .ip6 = .unspecified(0) } });
+    }
+    return binds.items;
+}
+
+/// Drops root for the user `name`, for good: its groups, then its GID and
+/// UID; checks that root can't be taken back.
+pub fn become(name: [:0]const u8, uid: u32, gid: u32, diag: *libnfsd.service.Diagnostic) bool {
+    if (initgroups(name, @bitCast(gid)) != 0 or std.c.setgid(gid) != 0 or std.c.setuid(uid) != 0) {
+        diag.set("--run-as {s}: can't drop root", .{name});
+        return false;
+    }
+    if (std.c.setuid(0) == 0) {
+        diag.set("--run-as {s}: root wasn't dropped", .{name});
+        return false;
+    }
+    return true;
+}
+
 extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 
 /// `serve`'s synopsis: the usage text's global options and `serve`.
 fn serveSynopsis() []const u8 {
     const text = @embedFile("usage.txt");
-    return text[0..std.mem.indexOf(u8, text, "    stop").?];
+    return text[0..std.mem.indexOf(u8, text, "    portmap").?];
 }
 
 fn usage(err: *Io.Writer, text: []const u8) !u8 {

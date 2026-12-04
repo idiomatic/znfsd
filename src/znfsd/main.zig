@@ -11,6 +11,7 @@ const config = @import("config.zig");
 const commands = @import("commands.zig");
 const control = @import("control.zig");
 const daemon = @import("daemon.zig");
+const portmapper = @import("portmapper.zig");
 
 const usage = @embedFile("usage.txt");
 
@@ -63,6 +64,8 @@ fn run(
         try stdout.writeAll(usage);
         return 0;
     }
+    // Shares nothing with the daemon: no control socket or files.
+    if (c.noun == .portmap) return portmapper.run(io, gpa, arena, invocation, stderr);
     const socket = invocation.globals.socket orelse control.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
         try stderr.print("znfsd: no control socket path: {t}; use --socket PATH\n", .{err});
         return 2;
@@ -132,7 +135,7 @@ fn run(
             const ctx: commands.Context = .{ .io = io, .config = config_path, .arena = arena, .out = stdout, .err = stderr };
             return commands.run(ctx, c.noun, c.verb.?, c.args);
         },
-        .help, .serve => unreachable,
+        .help, .serve, .portmap => unreachable,
     }
 }
 
@@ -183,5 +186,6 @@ test {
     _ = commands;
     _ = control;
     _ = daemon;
+    _ = portmapper;
     _ = @import("activity.zig");
 }
