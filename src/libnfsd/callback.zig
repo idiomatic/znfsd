@@ -64,10 +64,11 @@ pub const Caller = struct {
                     else => break,
                 };
                 if (!in.from.eql(&target)) continue;
-                if (in.data.len < 24 or std.mem.readInt(u32, in.data[0..4], .big) != encoded.xid) continue;
-                const accepted_success: [20]u8 = .{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0));
-                if (!std.mem.eql(u8, in.data[4..24], &accepted_success)) return error.BadReply;
-                return in.data[24..];
+                switch (rpc.decodeReply(in.data, encoded.xid)) {
+                    .other => continue,
+                    .failed => return error.BadReply,
+                    .results => |results| return results,
+                }
             }
         }
         // It may have moved.

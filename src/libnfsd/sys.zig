@@ -1084,7 +1084,7 @@ const getfsstat = @extern(*const fn (?[*]MacStatfs, c_int, c_int) callconv(.c) c
 
 /// A mount point as `/proc/self/mountinfo` writes it, its spaces, tabs,
 /// newlines, and backslashes as octal escapes.
-fn unescapeMountPoint(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![:0]u8 {
+pub fn unescapeMountPoint(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![:0]u8 {
     var out: std.ArrayList(u8) = try .initCapacity(gpa, text.len + 1);
     errdefer out.deinit(gpa);
     var i: usize = 0;

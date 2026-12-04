@@ -396,3 +396,67 @@ test "a state file znfsd didn't write is refused" {
     }
     try testing.expectStringEndsWith(diag.message(), "state:2: not a line znfsd writes; it isn't znfsd's state file, or was damaged");
 }
+
+test "fuzz state file" {
+    var prng: std.Random.DefaultPrng = .init(0x9000);
+    var input: [8192]u8 = undefined;
+    for (0..300) |_| {
+        const len = prng.random().uintLessThan(usize, input.len);
+        prng.random().bytes(input[0..len]);
+        var smith: testing.Smith = .{ .in = input[0..len] };
+        try stateOne({}, &smith);
+    }
+    try testing.fuzz({}, stateOne, .{});
+}
+
+/// A state file with no file behind it, for parsing and rendering.
+fn scratchState() State {
+    return .{ .io = testing.io, .gpa = testing.allocator, .file = .{ .dir = -1, .path = "state", .name = "state" } };
+}
+
+fn freeHosts(s: *State) void {
+    for (s.hosts.keys()) |k| testing.allocator.free(k);
+    s.hosts.deinit(testing.allocator);
+}
+
+/// Monitored hosts' names come from clients, as any bytes NLM and NSM
+/// take (up to 1024): every set of hosts reads back as written, and any
+/// text is read or refused without failing otherwise.
+fn stateOne(_: void, smith: *testing.Smith) anyerror!void {
+    var s = scratchState();
+    defer freeHosts(&s);
+    s.number = @truncate(smith.value(u64));
+    for (0..smith.value(u64) % 4) |_| {
+        var name_buf: [libnfsd.nlm.max_string]u8 = undefined;
+        const name = name_buf[0 .. smith.value(u64) % (name_buf.len + 1)];
+        smith.bytes(name);
+        var ip6: [16]u8 = undefined;
+        smith.bytes(&ip6);
+        const address: std.Io.net.IpAddress = if (smith.value(u64) % 2 == 0)
+            .{ .ip4 = .{ .bytes = ip6[0..4].*, .port = 0 } }
+        else
+            .{ .ip6 = .{ .bytes = ip6, .port = 0 } };
+        var address_buf: [64]u8 = undefined;
+        const k = try key(testing.allocator, .{ .name = name, .address = nsm.addressText(address, &address_buf) });
+        const gop = try s.hosts.getOrPut(testing.allocator, k);
+        if (gop.found_existing) testing.allocator.free(k);
+    }
+    var text: Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try s.render(&text.writer);
+
+    var diag: durable.Diagnostic = .{};
+    var back = scratchState();
+    defer freeHosts(&back);
+    try back.parse(text.written(), &diag);
+    try testing.expectEqual(s.number, back.number);
+    try testing.expectEqual(s.hosts.count(), back.hosts.count());
+    for (s.hosts.keys()) |k| try testing.expect(back.hosts.contains(k));
+
+    var raw_buf: [512]u8 = undefined;
+    const raw = raw_buf[0 .. smith.value(u64) % (raw_buf.len + 1)];
+    smith.bytes(raw);
+    var other = scratchState();
+    defer freeHosts(&other);
+    other.parse(raw, &diag) catch |e| try testing.expectEqual(error.Failed, e);
+}

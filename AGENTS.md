@@ -10,6 +10,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * **`libnfsd`:** embeddable implementation with state-storage hooks
 * **`znfsd`:** CLI daemon built on `libnfsd`
 * **Adopted connections:** libnfsd's `server.serveConnection` serves a stream the embedder accepted (any address family), every given program on it, until the peer closes it or the task is canceled, then closes it; AUTH_SYS taken as given
+* **Trust:** untrusted: network hosts, their AUTH_SYS claims past what export rules admit, hosts answering the server's calls, mount points' names, and local users other than the daemon's user and root; trusted: those two, the CLI, the config file, the state file as znfsd's own (its names as clients gave them), embedders, and the kernel; [SECURITY.md](SECURITY.md) lists each parser of untrusted input with its bounds and fuzz target
 
 ## Network and portmapper
 

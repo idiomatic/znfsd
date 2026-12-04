@@ -1,8 +1,10 @@
 //! Fuzz tests: untrusted bytes through TCP record marking, through
 //! `server.serveConnection`, and through `server.dispatch` to every
 //! program, each message to be answered or dropped without crashing,
-//! leaking, or logging an error. `zig build test` runs fixed pseudorandom
-//! inputs; `zig build test --fuzz` searches.
+//! leaking, or logging an error; replies to the server's own calls; and
+//! Linux's mount points. `zig build test` runs fixed pseudorandom inputs;
+//! `zig build test --fuzz` searches. znfsd's state file has its own, in
+//! [state.zig](../znfsd/state.zig).
 
 const std = @import("std");
 const Io = std.Io;
@@ -53,6 +55,62 @@ fn recordOne(_: void, smith: *Smith) anyerror!void {
         rpc.record.read(&reader, testing.allocator, &message, max) catch break;
         try testing.expect(message.items.len <= max);
     }
+}
+
+test "fuzz replies" {
+    try fuzz({}, replyOne);
+}
+
+/// A datagram where the server awaits a reply to its own call (a
+/// portmapper's, or SM_NOTIFY's), at times with the awaited XID and an
+/// accepted SUCCESS header, then decoded as the portmapper client decodes
+/// GETPORT's port and SET's and UNSET's answer.
+fn replyOne(_: void, smith: *Smith) anyerror!void {
+    var buf: [128]u8 = undefined;
+    const xid = word(smith);
+    const message = bytes(smith, &buf);
+    if (message.len >= 4 and !rarely(smith, 4)) std.mem.writeInt(u32, message[0..4], xid, .big);
+    if (message.len >= 24 and !rarely(smith, 4)) message[4..24].* = .{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0));
+    switch (rpc.decodeReply(message, xid)) {
+        .other => try testing.expect(message.len < 24 or std.mem.readInt(u32, message[0..4], .big) != xid),
+        .failed => try testing.expect(message.len >= 24),
+        .results => |results| {
+            try testing.expectEqual(message.len - 24, results.len);
+            var d: xdr.Decoder = .init(results);
+            _ = d.u32_() catch {};
+            d = .init(results);
+            _ = d.boolean() catch {};
+        },
+    }
+}
+
+test "fuzz mount points" {
+    try fuzz({}, mountPointOne);
+}
+
+/// Linux's mount points, which USB volume labels and FUSE mounts let
+/// others name: any text unescapes without failing, and a path escaped as
+/// `/proc/self/mountinfo` escapes it reads back as itself.
+fn mountPointOne(_: void, smith: *Smith) anyerror!void {
+    var buf: [256]u8 = undefined;
+    const text = bytes(smith, &buf);
+    const raw = try sys.unescapeMountPoint(testing.allocator, text);
+    defer testing.allocator.free(raw);
+    try testing.expect(raw.len <= text.len);
+
+    // The kernel's `seq_path` escapes ` \t\n\\` as `\ooo`; paths hold no NUL.
+    for (text) |*b| if (b.* == 0) {
+        b.* = '/';
+    };
+    var escaped: [256 * 4]u8 = undefined;
+    var w: Io.Writer = .fixed(&escaped);
+    for (text) |b| switch (b) {
+        ' ', '\t', '\n', '\\' => try w.print("\\{o:0>3}", .{b}),
+        else => try w.writeByte(b),
+    };
+    const back = try sys.unescapeMountPoint(testing.allocator, w.buffered());
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(text, back);
 }
 
 test "fuzz connection" {

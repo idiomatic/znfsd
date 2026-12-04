@@ -59,13 +59,24 @@ zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd
 
 ## Fuzzing
 
-[fuzz.zig](src/libnfsd/fuzz.zig) feeds untrusted bytes to TCP record marking, to `server.serveConnection`, and to `server.dispatch`. Connections get records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing. Dispatch runs with all five programs over a scratch export whose options (read-only, squash, map) vary per input; each of its inputs makes up to eight calls, raw or built from parts: file handles taken from earlier replies, likely names, numbers, and bytes. An input fails on a panic, a leak, or an error log. NLM's `_MSG` procedures are skipped, since their callbacks wait on the caller's portmapper. `zig build test` replays 300 fixed pseudorandom inputs per target; to search:
+Every parser of untrusted input has a target, listed with its bounds in [SECURITY.md](SECURITY.md#parsers-of-untrusted-input):
+
+| Target | Where | Feeds |
+| --- | --- | --- |
+| `fuzz record marking` | [fuzz.zig](src/libnfsd/fuzz.zig) | `rpc.record.read`: fragments of any length against a random record limit |
+| `fuzz connection` | [fuzz.zig](src/libnfsd/fuzz.zig) | `server.serveConnection`: records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing |
+| `fuzz dispatch` | [fuzz.zig](src/libnfsd/fuzz.zig) | `server.dispatch` over TCP and UDP, with all five programs over a scratch export whose options (read-only, squash, map) vary per input; each input makes up to eight calls, raw or built from parts: file handles taken from earlier replies, likely names, numbers, and bytes. NLM's `_MSG` procedures are skipped, since their callbacks wait on the caller's portmapper |
+| `fuzz replies` | [fuzz.zig](src/libnfsd/fuzz.zig) | `rpc.decodeReply`, as the portmapper client and NSM's notices read replies to the server's calls, at times with the awaited XID and a SUCCESS header, then GETPORT's and SET's results |
+| `fuzz mount points` | [fuzz.zig](src/libnfsd/fuzz.zig) | `sys.unescapeMountPoint`: any text, and any path escaped as Linux's `/proc/self/mountinfo` escapes it, which must read back as itself |
+| `fuzz state file` | [state.zig](src/znfsd/state.zig) | The state file: hosts with any names (up to 1024 bytes) and addresses must read back as written, and any text is read or refused |
+
+An input fails on a panic, a leak, or an error log. `zig build test` replays 300 fixed pseudorandom inputs per target; to search, name one:
 
 ```sh
-zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"   # or "fuzz connection"
+zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"
 ```
 
-Run it on Linux as root too (a throwaway VM), where acting as callers, `openat2`, and `fchmodat2` come into play. Smith replays inputs eight bytes per value and maps out-of-range values to the minimum, so the harness draws whole `u64`s and reduces them itself, with zero (exhausted input) meaning the common choice.
+Run `fuzz dispatch` and `fuzz connection` on Linux as root too (a throwaway VM), where acting as callers, `openat2`, and `fchmodat2` come into play. Smith replays inputs eight bytes per value and maps out-of-range values to the minimum, so the harness draws whole `u64`s and reduces them itself, with zero (exhausted input) meaning the common choice.
 
 ## Test tiers
 

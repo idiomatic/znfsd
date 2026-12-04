@@ -7,6 +7,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 ### Added
 
 * `zig build check` type-checks libnfsd, znfsd, and their tests for macOS and Linux (musl and glibc) on x86_64 and aarch64 from any one host, emitting nothing
+* [SECURITY.md](SECURITY.md): who and what znfsd trusts, how to report a vulnerability, and every parser of untrusted input with its bounds and fuzz target; new fuzz targets for replies to the server's own calls (now read by one function, `rpc.decodeReply`), Linux's mount points, and the state file
 
 ### Changed
 

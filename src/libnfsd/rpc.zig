@@ -228,6 +228,28 @@ pub fn decodeCall(message: []const u8) Incoming {
     } };
 }
 
+/// What a datagram holds for a caller awaiting the reply to its call.
+pub const Answer = union(enum) {
+    /// Not a reply to the call: another's, or too short to tell; keep
+    /// waiting.
+    other,
+    /// The reply, but not an accepted SUCCESS with an AUTH_NONE verifier.
+    failed,
+    /// SUCCESS, with these results.
+    results: []const u8,
+};
+
+/// Reads `message` as the reply to our call `xid`, as the server's own
+/// calls (portmapper queries and registrations, NSM's SM_NOTIFY) await
+/// them.
+pub fn decodeReply(message: []const u8, xid: u32) Answer {
+    if (message.len < 24 or std.mem.readInt(u32, message[0..4], .big) != xid) return .other;
+    // REPLY, MSG_ACCEPTED, AUTH_NONE verifier, SUCCESS
+    const accepted_success: [20]u8 = .{ 0, 0, 0, 1 } ++ @as([16]u8, @splat(0));
+    if (!std.mem.eql(u8, message[4..24], &accepted_success)) return .failed;
+    return .{ .results = message[24..] };
+}
+
 /// TCP record marking (RFC 5531, section 11): each record is one or more
 /// fragments, each preceded by a 4-byte header whose top bit marks the last.
 pub const record = struct {
