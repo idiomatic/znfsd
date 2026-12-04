@@ -35,7 +35,8 @@ NFS v3 server daemon with few options and sensible defaults.
 * Names (filename3): decoded at any length; past `NAME_MAX` (255), NAMETOOLONG; MOUNT's dirpaths past MNTPATHLEN (1024), GARBAGE_ARGS, as its protocol bounds them
 * fileid: the inode on the export root's file system; elsewhere, the inode with the filesystem ID folded in
 * Commands: `add` is idempotent and merges options into an existing rule, `set` replaces a rule's options, and changes apply immediately; they go through the control socket when the daemon runs, else operate on the database directly
-* Database: WAL mode with a busy timeout
+* Database: WAL mode with a busy timeout, `synchronous = NORMAL` (commits reach the disk at checkpoints), and `checkpoint_fullfsync` (on macOS, checkpoints sync past the drive's cache, as files' syncs do)
+* Durable at once (`wal_checkpoint(FULL)`): the NSM state number at each start, and each newly monitored host before its LOCK's reply or its blocked lock's grant, so a server crash can't lose a host holding a lock, which would hear of no restart (once per host: a checkpoint took about 0.5 ms on ext4 and 12 ms on APFS, in-process)
 * `lock` commands: need the daemon; without it, `list` is empty and `del` fails
 * `mount` commands: work with or without the daemon
 * CLIENT keys: stored canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or member, as do `10.0.0.1/8` and `10.0.0.0/8`

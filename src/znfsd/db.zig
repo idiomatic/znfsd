@@ -113,8 +113,11 @@ pub const Db = struct {
         try db.exec("PRAGMA journal_mode = WAL");
         // WAL syncs at checkpoints, not each commit: a power loss can drop
         // the last commits, never corrupt, and the file-handle cache writes
-        // on every first lookup. The NSM state number is checkpointed.
+        // on every first lookup. The NSM state number and new monitors are
+        // checkpointed.
         try db.exec("PRAGMA synchronous = NORMAL");
+        // Checkpoints past the drive's cache on macOS, as `sys.sync` syncs.
+        try db.exec("PRAGMA checkpoint_fullfsync = ON");
         try db.exec("PRAGMA foreign_keys = ON");
         try db.exec("BEGIN IMMEDIATE");
         const version = try db.userVersion();
@@ -200,6 +203,18 @@ pub const Db = struct {
             db.remember();
             return error.Sqlite;
         }
+    }
+
+    /// Copies every commit from the WAL into the database, syncing the WAL
+    /// before and the database after, so they survive a power loss, which
+    /// `synchronous = NORMAL` doesn't promise of the last commits.
+    pub fn checkpoint(db: *Db) Error!void {
+        // Not inside another thread's batch, which would hold it back.
+        const io = db.io;
+        const wait = io != null and !in_batch;
+        if (wait) db.batch_mutex.lockUncancelable(io.?);
+        defer if (wait) db.batch_mutex.unlock(io.?);
+        try db.exec("PRAGMA wal_checkpoint(FULL)");
     }
 
     /// Runs `sql` with text parameters, ignoring any rows; returns how many
@@ -518,7 +533,7 @@ pub const Db = struct {
         const text = std.fmt.bufPrint(&buf, "{d}", .{state}) catch unreachable;
         _ = try db.run("INSERT INTO nsm (id, state) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET state = excluded.state", &.{text});
         // A repeated state number would make clients ignore our restart.
-        try db.exec("PRAGMA wal_checkpoint(FULL)");
+        try db.checkpoint();
         return state;
     }
 
@@ -547,7 +562,11 @@ pub const Db = struct {
         const S = struct {
             fn monitor(ptr: *anyopaque, host: libnfsd.nsm.Host) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
-                _ = d.run("INSERT INTO monitors (name, address) VALUES (?1, ?2) ON CONFLICT DO NOTHING", &.{ host.name, host.address }) catch {};
+                const added = d.run("INSERT INTO monitors (name, address) VALUES (?1, ?2) ON CONFLICT DO NOTHING", &.{ host.name, host.address }) catch return;
+                // Durable before the LOCK's reply, or a crash would lose the
+                // host, which then hears of no restart and holds a lock the
+                // server has forgotten. Once per host, so cheap.
+                if (added > 0) d.checkpoint() catch {};
             }
             fn unmonitor(ptr: *anyopaque, host: libnfsd.nsm.Host) void {
                 const d: *Db = @ptrCast(@alignCast(ptr));
@@ -874,4 +893,26 @@ test "monitors keyed by name alone are rekeyed by name and address" {
     const hosts = try db.monitors(arena);
     try testing.expectEqual(2, hosts.len);
     try testing.expectEqualStrings("192.168.213.11", hosts[0].address);
+}
+
+test "new monitors are in the database file, not only its WAL" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db: Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
+    defer db.close();
+    const store = db.nsmStore();
+    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+
+    // The database file alone, as a crash would leave it if the WAL's
+    // last commits never reached the disk.
+    try tmp.dir.copyFile("znfsd.db", tmp.dir, "crashed.db", io, .{});
+    var crashed: Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/crashed.db", .{dir}, 0));
+    defer crashed.close();
+    try testing.expectEqual(1, (try crashed.monitors(arena)).len);
 }
