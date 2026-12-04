@@ -36,14 +36,14 @@ sudo znfsd serve
 
 While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
 
-Where things live, unless `--config`, `--db`, and `--socket` say otherwise:
+Where things live, unless `--config`, `--state`, and `--socket` say otherwise:
 
 | | Root | Others |
 | --- | --- | --- |
 | Config file, Linux | `/etc/znfsd/znfsd.conf` | `$XDG_CONFIG_HOME/znfsd/znfsd.conf` (`~/.config` by default) |
 | Config file, macOS | `/etc/znfsd/znfsd.conf` | `~/Library/Application Support/znfsd/znfsd.conf` |
-| Database, Linux | `/var/lib/znfsd/znfsd.db` | `$XDG_STATE_HOME/znfsd/znfsd.db` (`~/.local/state` by default) |
-| Database, macOS | `/var/db/znfsd/znfsd.db` | `~/Library/Application Support/znfsd/znfsd.db` |
+| State file, Linux | `/var/lib/znfsd/state` | `$XDG_STATE_HOME/znfsd/state` (`~/.local/state` by default) |
+| State file, macOS | `/var/db/znfsd/state` | `~/Library/Application Support/znfsd/state` |
 | Socket, Linux | `/var/run/znfsd.sock` | `$XDG_RUNTIME_DIR/znfsd.sock` |
 | Socket, macOS | `/var/run/znfsd.sock` | `$TMPDIR/znfsd.sock` |
 
@@ -148,7 +148,7 @@ An export argument is `PATH[:OPTIONS[:CLIENTS]]`. Clients come last so IPv6 addr
 
 ## Running unprivileged
 
-As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the database's files and the config file first, and each one's directory if that holds nothing else of note (the defaults don't), so give `--db` and `--config` directories of their own; commands sent to the daemon then edit the config file as USER. znfsd refuses database files that are symbolic or hard links, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
+As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the state file and the config file first, and each one's directory if that holds nothing else (the defaults don't), as replacing a file needs its directory writable, so give `--state` and `--config` directories of their own; the daemon then rewrites the state file, and commands sent to it edit the config file, as USER. znfsd refuses either file if it's a symbolic or hard link, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
 
 As root, each request acts as its caller, after squashing and maps, so the OS checks access and new files belong to the caller; on Linux, a caller other than root gets none of root's capabilities, so squashed users can't write past quotas or into root's reserved blocks. Unprivileged (or with `--run-as`), files are reached as znfsd's own user, and clients can't set owners, so a root client's `cp -a` loses ownership. Either way, as Linux's server does, a file's owner may open it whatever its mode (a program keeps writing a file it made read-only), on read-write exports only, since this briefly changes the mode.
 
@@ -163,7 +163,7 @@ If the host's own NFS server or kernel lock manager already holds a port or RPC 
 
 ## State and recovery
 
-znfsd keeps exports, groups, and maps in its config file, and statd's monitor list in SQLite. Mount records live only in memory, so `showmount -a` and `znfsd mount list` show what clients mounted since the daemon started; no client relies on them, and NFS v3 already lets them go stale (a client that crashes leaves its records behind). Locks live only in memory: after a restart, once every service is up, znfsd notifies its clients, 64 at once, retrying those that don't answer, and they reclaim their locks during a grace period lasting about 90 seconds past the first round of notices (150 seconds at most). Locks coordinate NFS clients with each other; processes on the server itself don't see them.
+znfsd keeps exports, groups, and maps in its config file, and statd's monitor list and NSM state number in a small state file of its own, which it replaces whole each time, synced before it moves on: the state number before serving, and a newly monitored host before its lock is granted, so a crash can't make a client holding a lock miss the restart's notice. Hosts dropped from the list reach the file later (with the next write, at the end of a grace period, or at exit), so unlocking costs no disk sync; after a crash, a host that had unlocked may hear one restart notice too many, which does no harm. Edit the config file, never the state file: a state file znfsd can't read stops it from starting rather than risk repeating a state number. Mount records live only in memory, so `showmount -a` and `znfsd mount list` show what clients mounted since the daemon started; no client relies on them, and NFS v3 already lets them go stale (a client that crashes leaves its records behind). Locks live only in memory: after a restart, once every service is up, znfsd notifies its clients, 64 at once, retrying those that don't answer, and they reclaim their locks during a grace period lasting about 90 seconds past the first round of notices (150 seconds at most). Locks coordinate NFS clients with each other; processes on the server itself don't see them.
 
 A lock needs the access Linux's server opens the file with: an exclusive lock, write permission on a read-write export; a shared one, read permission; owners may lock their files whatever the mode. Clients are monitored by the name they give and the address they call from together, so when one restarts and says so, only its own locks go, not those of a neighbor behind the same NAT. `znfsd lock del HOST` releases a host's locks by hand, and `znfsd mount del HOST` forgets its mount records; each, given no path, also drops it from the monitor list, as does `mount del HOST PATH` once the host has no mounts or locks left.
 
@@ -173,7 +173,7 @@ Writes reach storage before the reply, except those a client sends as unstable, 
 
 ## Limits
 
-Whatever clients send, znfsd's memory and database stay bounded. Each limit applies per address (IPv6 by /64, which one subscriber typically holds) and in all; the lock and mount limits keep the last part of their total for addresses holding little, so a few busy hosts can't shut out the rest.
+Whatever clients send, znfsd's memory and state file stay bounded. Each limit applies per address (IPv6 by /64, which one subscriber typically holds) and in all; the lock and mount limits keep the last part of their total for addresses holding little, so a few busy hosts can't shut out the rest.
 
 | What | Per address | In all |
 | --- | --- | --- |

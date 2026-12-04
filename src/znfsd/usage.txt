@@ -1,5 +1,5 @@
-znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...] [--db PATH]
-      [--config PATH]
+znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
+      [--config PATH] [--state PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
           [--web [ADDR:]PORT]
           [--no-portmap]

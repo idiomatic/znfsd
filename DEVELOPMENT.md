@@ -9,7 +9,7 @@ Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) 
 * Zig 0.17+
 * A Linux or macOS host
 
-SQLite is vendored as its C amalgamation in [vendor/sqlite](vendor/sqlite/README.md) and built by `zig build`; there are no other external dependencies.
+There are no external dependencies.
 
 ## Routine
 
@@ -22,7 +22,7 @@ Each covers only what changed since the commit it last looked at.
 | Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [libnfsd's guide](src/libnfsd/README.md), and this file against current behavior and [AGENTS.md](AGENTS.md) | 2026-11-25 | `85de354` |
 | Interoperability | Connectathon (`cthon04`) and lock recovery (server restart, client crash) from current macOS, Linux, and Windows clients, per [Test tiers](#test-tiers) | 2026-11-25 | `0c1cdd0` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
-| Crash consistency | Kill the daemon at many points (mid-batch, mid-migration, during restart notices); check the database, the NSM state number, handles, and lock recovery afterward; crash the server's VM after replies and check what's on disk | 2026-12-04 | `84486ca` |
+| Crash consistency | Kill the daemon at many points (mid-write of the state and config files, during restart notices); check the state file, the config file, the NSM state number, handles, and lock recovery afterward; crash the server's VM after replies and check what's on disk | 2026-12-04 | `84486ca` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | Never | |
 | Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | Never | |
@@ -32,8 +32,7 @@ Each covers only what changed since the commit it last looked at.
 | Path | Contents |
 | --- | --- |
 | [src/libnfsd/](src/libnfsd) | Embeddable server: RPC, XDR, NFS v3, MOUNT, NLM, NSM, portmapper, limits, and state-storage hooks; file-system calls in [sys.zig](src/libnfsd/sys.zig), fuzzing in [fuzz.zig](src/libnfsd/fuzz.zig); [guide](src/libnfsd/README.md) |
-| [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), ephemeral exports ([ephemeral.zig](src/znfsd/ephemeral.zig)), the config file ([config.zig](src/znfsd/config.zig)), atomic file replacement ([durable.zig](src/znfsd/durable.zig)), SQLite storage ([db.zig](src/znfsd/db.zig)), commands ([commands.zig](src/znfsd/commands.zig)), the control socket ([control.zig](src/znfsd/control.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), and the activity monitor ([activity.zig](src/znfsd/activity.zig), [web.zig](src/znfsd/web.zig), and its page in [web/](src/znfsd/web)) |
-| [vendor/sqlite/](vendor/sqlite) | The SQLite amalgamation; see its [README.md](vendor/sqlite/README.md) |
+| [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), ephemeral exports ([ephemeral.zig](src/znfsd/ephemeral.zig)), the config file ([config.zig](src/znfsd/config.zig)), atomic file replacement ([durable.zig](src/znfsd/durable.zig)), the state file ([state.zig](src/znfsd/state.zig)), commands ([commands.zig](src/znfsd/commands.zig)), the control socket ([control.zig](src/znfsd/control.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), and the activity monitor ([activity.zig](src/znfsd/activity.zig), [web.zig](src/znfsd/web.zig), and its page in [web/](src/znfsd/web)) |
 | [tools/perf/](tools/perf/README.md) | Performance baseline scripts, for VMs; see its [README.md](tools/perf/README.md) |
 | [tools/crash/](tools/crash/README.md) | Crash-consistency scripts, for VMs; see its [README.md](tools/crash/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical |
@@ -188,7 +187,7 @@ Found by the [Performance](#performance) baseline; fixed ones leave this list.
 
 ## Crash consistency
 
-Audited on 2026-12-04 at `84486ca`; [tools/crash](tools/crash/README.md) holds the scripts and how to rerun them.
+Audited on 2026-12-04 at `84486ca`; [tools/crash](tools/crash/README.md) holds the scripts and how to rerun them. znfsd kept its state in SQLite then; it has since moved to a config file and a state file, each replaced whole through a synced temporary file and rename, and mount records to memory, none of which this audit covered: the next should kill between the temporary file's sync, the rename, and the directory's sync, for both files.
 
 * **VMs:** Fedora Cloud Base Generic 45-1.4 aarch64 (kernel 7.2.11-300.fc45), 3072 MB and 4 vCPUs each, server .10 and client .20 on the `znfsd` network, the client booted `selinux=0`
 * **znfsd:** `84486ca`, `zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe`, as root, registered with the VM's `rpcbind`, serving `/srv/crash` and `/srv/ext` read-write (default squash); for the migration, `a44563d` (schema version 6) built the same way
@@ -220,7 +219,7 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 ## Crash consistency findings
 
-Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changes the database's integrity, which held throughout.
+Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changed the SQLite database's integrity, which held throughout.
 
 None open.
 

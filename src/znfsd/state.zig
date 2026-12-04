@@ -1,0 +1,398 @@
+//! The state file: the NSM state number and the hosts monitored for
+//! holding locks, so each start advances the one and tells the others.
+//!
+//!     # znfsd's NSM state number and monitored hosts; znfsd rewrites it
+//!     state 7
+//!     monitor art 192.168.213.11
+//!
+//! A monitor's name is as the client gave it, with `%` and bytes outside
+//! printable ASCII, the space included, written `%XX`; its address is as
+//! `nsm.addressText` writes it. The file is replaced whole, through
+//! `durable`: the state number and each new host durably, before the start
+//! goes on or the LOCK's reply; dropped hosts with the next write, at the
+//! grace period's end, `forget`, and exit, as one kept by a crash only
+//! hears of the next restart once more.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const libnfsd = @import("libnfsd");
+const nsm = libnfsd.nsm;
+const durable = @import("durable.zig");
+
+const log = std.log.scoped(.znfsd);
+
+/// The largest state file read: 16384 hosts (`nsm.default_limits`) with
+/// names of 1024 bytes (`nlm.max_string`), each byte escaped.
+pub const max_size = 64 * 1024 * 1024;
+
+/// A new state file's mode; an existing one's is kept.
+pub const mode = 0o600;
+
+pub const State = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    file: durable.File,
+    /// The state number written.
+    number: u32 = 0,
+    /// The monitored hosts, keyed by `key`, owning their keys.
+    hosts: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Whether hosts were dropped since the last write.
+    dirty: bool = false,
+    mutex: Io.Mutex = .init,
+
+    /// Opens and reads the state file at `path`, creating its directory;
+    /// no file is state 0 with no hosts. A file znfsd didn't write is
+    /// refused, rather than risk repeating a state number.
+    pub fn open(io: Io, gpa: std.mem.Allocator, path: []const u8, diag: *durable.Diagnostic) !State {
+        // The file's path and name outlive the call, in `gpa`.
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const owned = try gpa.dupe(u8, path);
+        var file = durable.File.open(io, arena_state.allocator(), owned, .create, diag) catch |e| {
+            gpa.free(owned);
+            return switch (e) {
+                error.Missing => unreachable,
+                else => |x| x,
+            };
+        };
+        file.name = gpa.dupeSentinel(u8, file.name, 0) catch |e| {
+            file.close();
+            gpa.free(owned);
+            return e;
+        };
+        var s: State = .{ .io = io, .gpa = gpa, .file = file };
+        errdefer s.deinit();
+        const text = try file.read(arena_state.allocator(), max_size, diag) orelse return s;
+        try s.parse(text, diag);
+        return s;
+    }
+
+    pub fn deinit(s: *State) void {
+        for (s.hosts.keys()) |k| s.gpa.free(k);
+        s.hosts.deinit(s.gpa);
+        s.gpa.free(s.file.name);
+        s.gpa.free(s.file.path);
+        s.file.close();
+    }
+
+    fn parse(s: *State, text: []const u8, diag: *durable.Diagnostic) !void {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var number: usize = 0;
+        var seen_state = false;
+        while (lines.next()) |line| {
+            number += 1;
+            if (lines.index == null and line.len == 0) break;
+            if (line.len == 0 or line[0] == '#') continue;
+            var words = std.mem.splitScalar(u8, line, ' ');
+            const keyword = words.next().?;
+            if (std.mem.eql(u8, keyword, "state") and !seen_state) {
+                const value = words.next() orelse "";
+                s.number = std.fmt.parseInt(u32, value, 10) catch return bad(s, diag, number);
+                if (words.next() != null) return bad(s, diag, number);
+                seen_state = true;
+            } else if (std.mem.eql(u8, keyword, "monitor")) {
+                const name = words.next() orelse return bad(s, diag, number);
+                const address = words.next() orelse return bad(s, diag, number);
+                if (words.next() != null or address.len == 0) return bad(s, diag, number);
+                var buf: [libnfsd.nlm.max_string]u8 = undefined;
+                const decoded = decode(name, &buf) orelse return bad(s, diag, number);
+                const k = try key(s.gpa, .{ .name = decoded, .address = address });
+                const gop = s.hosts.getOrPut(s.gpa, k) catch |e| {
+                    s.gpa.free(k);
+                    return e;
+                };
+                if (gop.found_existing) s.gpa.free(k);
+            } else return bad(s, diag, number);
+        }
+        if (!seen_state) {
+            diag.set("{s}: no state number; it isn't znfsd's state file", .{s.file.path});
+            return error.Failed;
+        }
+    }
+
+    fn bad(s: *const State, diag: *durable.Diagnostic, line: usize) error{Failed} {
+        diag.set("{s}:{d}: not a line znfsd writes; it isn't znfsd's state file, or was damaged", .{ s.file.path, line });
+        return error.Failed;
+    }
+
+    /// Advances the state number, as at each start, and writes it durably
+    /// before returning it, since a repeated number would make clients
+    /// ignore the restart.
+    pub fn advance(s: *State, diag: *durable.Diagnostic) !u32 {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        const previous = s.number;
+        s.number = nsm.nextState(previous);
+        s.writeLocked(diag) catch |e| {
+            s.number = previous;
+            return e;
+        };
+        return s.number;
+    }
+
+    /// The monitored hosts, in `arena`.
+    pub fn monitors(s: *State, arena: std.mem.Allocator) ![]nsm.Host {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        const out = try arena.alloc(nsm.Host, s.hosts.count());
+        for (s.hosts.keys(), out) |k, *h| {
+            const host = unkey(k);
+            h.* = .{ .name = try arena.dupe(u8, host.name), .address = try arena.dupe(u8, host.address) };
+        }
+        return out;
+    }
+
+    /// Drops every host, durably, as when locking is off.
+    pub fn clear(s: *State, diag: *durable.Diagnostic) !void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (s.hosts.count() == 0) return;
+        for (s.hosts.keys()) |k| s.gpa.free(k);
+        s.hosts.clearRetainingCapacity();
+        s.dirty = true;
+        try s.writeLocked(diag);
+    }
+
+    /// Writes dropped hosts out, if any.
+    pub fn flush(s: *State) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (s.dirty) s.writeLogged();
+    }
+
+    fn writeLogged(s: *State) void {
+        var diag: durable.Diagnostic = .{};
+        s.writeLocked(&diag) catch |e| switch (e) {
+            error.Failed => log.warn("{s}", .{diag.message()}),
+            error.OutOfMemory => log.warn("{s}: out of memory", .{s.file.path}),
+        };
+    }
+
+    fn writeLocked(s: *State, diag: *durable.Diagnostic) durable.Error!void {
+        var text: Io.Writer.Allocating = .init(s.gpa);
+        defer text.deinit();
+        s.render(&text.writer) catch return error.OutOfMemory;
+        try s.file.replace(s.io, text.written(), mode, .durable, diag);
+        s.dirty = false;
+    }
+
+    fn render(s: *const State, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("# znfsd's NSM state number and monitored hosts; znfsd rewrites it\nstate {d}\n", .{s.number});
+        for (s.hosts.keys()) |k| {
+            const host = unkey(k);
+            try w.writeAll("monitor ");
+            for (host.name) |b| {
+                if (b <= ' ' or b >= 0x7f or b == '%') try w.print("%{X:0>2}", .{b}) else try w.writeByte(b);
+            }
+            try w.print(" {s}\n", .{host.address});
+        }
+    }
+
+    /// Keeps NSM's monitored hosts here. A new host is written durably
+    /// before `monitor` returns, so before its LOCK's reply: a crash then
+    /// can't lose a host holding a lock, which would hear of no restart.
+    pub fn store(s: *State) nsm.Store {
+        const S = struct {
+            fn monitor(ptr: *anyopaque, host: nsm.Host) void {
+                const st: *State = @ptrCast(@alignCast(ptr));
+                st.mutex.lockUncancelable(st.io);
+                defer st.mutex.unlock(st.io);
+                const k = key(st.gpa, host) catch return log.warn("{s}: out of memory", .{st.file.path});
+                const gop = st.hosts.getOrPut(st.gpa, k) catch {
+                    st.gpa.free(k);
+                    return log.warn("{s}: out of memory", .{st.file.path});
+                };
+                if (gop.found_existing) {
+                    st.gpa.free(k);
+                    return;
+                }
+                st.writeLogged();
+            }
+            fn unmonitor(ptr: *anyopaque, host: nsm.Host) void {
+                const st: *State = @ptrCast(@alignCast(ptr));
+                st.mutex.lockUncancelable(st.io);
+                defer st.mutex.unlock(st.io);
+                var buf: [2048]u8 = undefined;
+                var fba: std.heap.FixedBufferAllocator = .init(&buf);
+                const k = key(fba.allocator(), host) catch return;
+                const i = st.hosts.getIndex(k) orelse return;
+                st.gpa.free(st.hosts.keys()[i]);
+                st.hosts.swapRemoveAt(i);
+                st.dirty = true;
+            }
+            fn forget(ptr: *anyopaque, k: []const u8) void {
+                const st: *State = @ptrCast(@alignCast(ptr));
+                st.mutex.lockUncancelable(st.io);
+                defer st.mutex.unlock(st.io);
+                var i: usize = 0;
+                while (i < st.hosts.count()) {
+                    const host = unkey(st.hosts.keys()[i]);
+                    if (std.mem.eql(u8, host.name, k) or std.mem.eql(u8, host.address, k)) {
+                        st.gpa.free(st.hosts.keys()[i]);
+                        st.hosts.swapRemoveAt(i);
+                        st.dirty = true;
+                    } else i += 1;
+                }
+                if (st.dirty) st.writeLogged();
+            }
+        };
+        return .{ .ptr = s, .monitor = S.monitor, .unmonitor = S.unmonitor, .forget = S.forget };
+    }
+};
+
+/// A host as one string: its address, a NUL (which addresses hold none
+/// of), then its name.
+fn key(gpa: std.mem.Allocator, host: nsm.Host) ![]u8 {
+    return std.mem.concat(gpa, u8, &.{ host.address, "\x00", host.name });
+}
+
+fn unkey(k: []const u8) nsm.Host {
+    const nul = std.mem.indexOfScalar(u8, k, 0).?;
+    return .{ .address = k[0..nul], .name = k[nul + 1 ..] };
+}
+
+/// Undoes `%XX` escapes into `buf`; null if they're malformed or the name
+/// is too long.
+fn decode(text: []const u8, buf: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (n += 1) {
+        if (n == buf.len) return null;
+        if (text[i] == '%') {
+            if (i + 3 > text.len) return null;
+            buf[n] = std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16) catch return null;
+            i += 3;
+        } else {
+            if (text[i] <= ' ' or text[i] >= 0x7f) return null;
+            buf[n] = text[i];
+            i += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+/// The default path: per the user unless root, per the OS.
+pub fn defaultPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map, root: bool) error{ OutOfMemory, NoHome }![]const u8 {
+    const mac = builtin.os.tag.isDarwin();
+    if (root) return if (mac) "/var/db/znfsd/state" else "/var/lib/znfsd/state";
+    const home = environ.get("HOME") orelse return error.NoHome;
+    if (mac) return std.fmt.allocPrint(arena, "{s}/Library/Application Support/znfsd/state", .{home});
+    if (environ.get("XDG_STATE_HOME")) |dir| return std.fmt.allocPrint(arena, "{s}/znfsd/state", .{dir});
+    return std.fmt.allocPrint(arena, "{s}/.local/state/znfsd/state", .{home});
+}
+
+const testing = std.testing;
+const sys = libnfsd.sys;
+
+fn scratchPath(tmp: *testing.TmpDir, arena: std.mem.Allocator) ![]const u8 {
+    var buf: [sys.max_path]u8 = undefined;
+    return std.fmt.allocPrint(arena, "{s}/state/state", .{buf[0..try tmp.dir.realPath(testing.io, &buf)]});
+}
+
+test "the state number advances at each start, and monitored hosts survive a crash" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try scratchPath(&tmp, arena);
+    var diag: durable.Diagnostic = .{};
+
+    {
+        var s: State = try .open(testing.io, testing.allocator, path, &diag);
+        // A crash: no flush, and deinit writes nothing.
+        defer s.deinit();
+        try testing.expectEqual(1, try s.advance(&diag));
+        const store = s.store();
+        // One name at two addresses is two hosts; odd names are escaped.
+        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.66" });
+        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+        store.monitor(store.ptr, .{ .name = "hal 9000%\n", .address = "fd00::9" });
+        store.monitor(store.ptr, .{ .name = "", .address = "192.168.213.12" });
+        try testing.expectEqualStrings(
+            \\# znfsd's NSM state number and monitored hosts; znfsd rewrites it
+            \\state 1
+            \\monitor art 192.168.213.11
+            \\monitor art 192.168.213.66
+            \\monitor hal%209000%25%0A fd00::9
+            \\monitor  192.168.213.12
+            \\
+        , try tmp.dir.readFileAlloc(testing.io, "state/state", arena, .unlimited));
+    }
+
+    var s: State = try .open(testing.io, testing.allocator, path, &diag);
+    defer s.deinit();
+    try testing.expectEqual(3, try s.advance(&diag));
+    const hosts = try s.monitors(arena);
+    try testing.expectEqual(4, hosts.len);
+    try testing.expectEqualStrings("hal 9000%\n", hosts[2].name);
+    try testing.expectEqualStrings("", hosts[3].name);
+}
+
+test "new hosts are written durably at once; dropped ones wait for the next write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try scratchPath(&tmp, arena);
+    var diag: durable.Diagnostic = .{};
+    var s: State = try .open(testing.io, testing.allocator, path, &diag);
+    defer s.deinit();
+    _ = try s.advance(&diag);
+    const store = s.store();
+
+    sys.sync_log = .{};
+    defer sys.sync_log = .{};
+    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    var file_attr: sys.Attr = undefined;
+    try testing.expectEqual(.SUCCESS, sys.statAt(s.file.dir, s.file.name, &file_attr));
+    var dir_attr: sys.Attr = undefined;
+    try testing.expectEqual(.SUCCESS, sys.fstat(s.file.dir, &dir_attr));
+    // The new file, then its directory, before `monitor` returned.
+    try testing.expectEqualSlices(u64, &.{ file_attr.ino, dir_attr.ino }, sys.sync_log.synced());
+
+    sys.sync_log = .{};
+    store.monitor(store.ptr, .{ .name = "hal", .address = "192.168.213.12" });
+    store.unmonitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    try testing.expectEqual(2, sys.sync_log.synced().len);
+    var reread: State = try .open(testing.io, testing.allocator, path, &diag);
+    try testing.expectEqual(2, (try reread.monitors(arena)).len);
+    reread.deinit();
+    s.flush();
+    reread = try .open(testing.io, testing.allocator, path, &diag);
+    try testing.expectEqual(1, (try reread.monitors(arena)).len);
+    reread.deinit();
+
+    // Forgetting, by name or address, writes at once.
+    store.forget(store.ptr, "192.168.213.12");
+    reread = try .open(testing.io, testing.allocator, path, &diag);
+    try testing.expectEqual(0, (try reread.monitors(arena)).len);
+    reread.deinit();
+}
+
+test "a state file znfsd didn't write is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try scratchPath(&tmp, arena);
+    try tmp.dir.createDirPath(testing.io, "state");
+    var diag: durable.Diagnostic = .{};
+    for ([_][]const u8{
+        "monitor art 192.168.213.11\n",
+        "state 1\nstate 3\n",
+        "state -1\n",
+        "state 1\nmonitor art\n",
+        "state 1\nmonitor art%2 192.168.213.11\n",
+        "state 1\nmonitor art 192.168.213.11 extra\n",
+        "state 1\nskynet\n",
+    }) |text| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "state/state", .data = text });
+        try testing.expectError(error.Failed, State.open(testing.io, testing.allocator, path, &diag));
+    }
+    try testing.expectStringEndsWith(diag.message(), "state:2: not a line znfsd writes; it isn't znfsd's state file, or was damaged");
+}

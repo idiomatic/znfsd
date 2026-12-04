@@ -5,7 +5,7 @@ const std = @import("std");
 pub const Globals = struct {
     socket: ?[]const u8 = null,
     run_as: ?[]const u8 = null,
-    db: ?[]const u8 = null,
+    state: ?[]const u8 = null,
     config: ?[]const u8 = null,
     /// Repeatable; empty means the defaults, `0.0.0.0` and `::`.
     binds: []const []const u8 = &.{},
@@ -55,8 +55,8 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
             globals.socket = value;
         } else if (std.mem.eql(u8, option, "--run-as")) {
             globals.run_as = value;
-        } else if (std.mem.eql(u8, option, "--db")) {
-            globals.db = value;
+        } else if (std.mem.eql(u8, option, "--state")) {
+            globals.state = value;
         } else if (std.mem.eql(u8, option, "--config")) {
             globals.config = value;
         } else if (std.mem.eql(u8, option, "--bind")) {
@@ -242,6 +242,6 @@ test "activity takes no verb" {
 
 test "bad options and commands" {
     try testing.expectError(error.UnknownOption, parseTest(&.{ "--skynet", "x", "stop" }));
-    try testing.expectError(error.MissingValue, parseTest(&.{"--db"}));
+    try testing.expectError(error.MissingValue, parseTest(&.{"--state"}));
     try testing.expectError(error.UnknownCommand, parseTest(&.{"launch"}));
 }

@@ -5,7 +5,8 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const libnfsd = @import("libnfsd");
 const cli = @import("cli.zig");
-const dbm = @import("db.zig");
+const state = @import("state.zig");
+const durable = @import("durable.zig");
 const config = @import("config.zig");
 const commands = @import("commands.zig");
 const control = @import("control.zig");
@@ -73,9 +74,20 @@ fn run(
 
     if (c.noun == .serve) {
         const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
-        var db = try openDb(io, arena, invocation.globals, environ, stderr) orelse return 1;
-        defer db.close();
-        return daemon.serve(io, gpa, arena, invocation, &db, config_path, socket, stderr);
+        const state_path = invocation.globals.state orelse state.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
+            try stderr.print("znfsd: no state file path: {t}; use --state PATH\n", .{err});
+            return 2;
+        };
+        var diag: durable.Diagnostic = .{};
+        var saved = state.State.open(io, gpa, state_path, &diag) catch |err| switch (err) {
+            error.Failed => {
+                try stderr.print("znfsd: {s}\n", .{diag.message()});
+                return 1;
+            },
+            else => return err,
+        };
+        defer saved.deinit();
+        return daemon.serve(io, gpa, arena, invocation, &saved, config_path, socket, stderr);
     }
 
     // Other commands go to a running daemon, so changes apply at once.
@@ -132,33 +144,6 @@ fn configPath(arena: std.mem.Allocator, globals: cli.Globals, environ: *const st
     };
 }
 
-/// Opens the database at `--db` or the default path, creating its
-/// directory; reports failures and returns null.
-fn openDb(io: Io, arena: std.mem.Allocator, globals: cli.Globals, environ: *const std.process.Environ.Map, stderr: *Io.Writer) !?dbm.Db {
-    const path: [:0]const u8 = if (globals.db) |p| try arena.dupeSentinel(u8, p, 0) else dbm.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
-        try stderr.print("znfsd: no database path: {t}; use --db PATH\n", .{err});
-        return null;
-    };
-    if (std.fs.path.dirname(path)) |dir| Io.Dir.cwd().createDirPath(io, dir) catch |err| {
-        try stderr.print("znfsd: {s}: {t}\n", .{ dir, err });
-        return null;
-    };
-    // Each a file of its own, so a link can't aim writes at another file.
-    for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
-        const file = try std.fmt.allocPrintSentinel(arena, "{s}{s}", .{ path, suffix }, 0);
-        var attr: libnfsd.sys.Attr = undefined;
-        if (libnfsd.sys.lstat(file, &attr) != .SUCCESS) continue;
-        if (attr.mode & std.c.S.IFMT != std.c.S.IFREG or attr.nlink != 1) {
-            try stderr.print("znfsd: {s}: not a file of its own\n", .{file});
-            return null;
-        }
-    }
-    return dbm.Db.open(path) catch {
-        try stderr.print("znfsd: {s}: can't open the database\n", .{path});
-        return null;
-    };
-}
-
 test "without the daemon, lock and mount lists are empty and their del fails" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -192,9 +177,9 @@ test "a socket path too long is refused" {
 test {
     _ = cli;
     _ = @import("ephemeral.zig");
-    _ = dbm;
     _ = config;
-    _ = @import("durable.zig");
+    _ = durable;
+    _ = state;
     _ = commands;
     _ = control;
     _ = daemon;

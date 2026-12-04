@@ -60,11 +60,11 @@ znfsd)
 	systemctl stop znfsd-perf 2>/dev/null || true
 	systemctl reset-failed znfsd-perf 2>/dev/null || true
 	systemctl start rpcbind
-	rm -f "$STATE"/znfsd.db*
+	rm -f "$STATE"/state "$STATE"/znfsd.conf
 	# Installed where SELinux lets systemd run it, as znfsd for pidof.
 	install -m 755 "$bin" /usr/local/bin/znfsd
 	restorecon /usr/local/bin/znfsd 2>/dev/null || true
-	systemd-run --unit=znfsd-perf --collect /usr/local/bin/znfsd --db "$STATE/znfsd.db" \
+	systemd-run --unit=znfsd-perf --collect /usr/local/bin/znfsd --state "$STATE/state" --config "$STATE/znfsd.conf" \
 		--socket /run/znfsd-perf.sock serve --web 127.0.0.1:8049 "$EXPORT:rw:$CLIENTS"
 	sleep 2
 	systemctl is-active znfsd-perf

@@ -654,7 +654,7 @@ pub fn revert() void {
     acting = null;
 }
 
-/// Suspends acting as a caller, for the server's own files (its database)
+/// Suspends acting as a caller, for the server's own files
 /// or for waiting, returning what to `resume`, by value, as the task may
 /// resume on another thread.
 pub fn pause() ?Acting {

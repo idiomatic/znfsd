@@ -2,11 +2,6 @@
 .zig-cache/
 zig-out/
 
-# SQLite
-*.db
-*.db-shm
-*.db-wal
-
 # Provisional specs and egress
 *.draft.md
 _*.md
