@@ -100,7 +100,7 @@ wait-dead)
 attach)
 	# Attaches strace to the running znfsd, which then kills it on entering
 	# the WHENth SYSCALL on FILE, counted per thread from now; FILE may be
-	# the WAL, to kill just after a change and before its stored paths.
+	# the WAL, to kill just after a change and before what it stores.
 	setsid strace -f -qq -o "$STATE/strace.log" -e trace="$1" -e inject="$1:signal=KILL:when=$2" -P "$3" \
 		-p "$(pidof znfsd)" >/dev/null 2>&1 </dev/null &
 	sleep 1
@@ -128,7 +128,6 @@ check)
 		SELECT 'nsm_state ' || coalesce((SELECT state FROM nsm WHERE id = 1), 'none');
 		SELECT 'monitors ' || coalesce(group_concat(name || '@' || address, ' '), '') FROM monitors;
 		SELECT 'mounts ' || coalesce(group_concat(host || ':' || path, ' '), '') FROM mounts;
-		SELECT 'file_handles ' || count(*) FROM file_handles;
 		SELECT 'tables ' || group_concat(name, ' ') FROM sqlite_master WHERE type = 'table';
 	EOF
 	;;
@@ -141,8 +140,9 @@ sql)
 	sqlite3 "$tmp/znfsd.db" "$1"
 	;;
 pad)
-	# COUNT made-up rows in a schema 6 database's file_handles, so its
-	# migration runs long enough to kill midway; znfsd must be stopped.
+	# COUNT made-up rows in a schema 6 database's file_handles (from an old
+	# build), so its migration runs long enough to kill midway; znfsd must be
+	# stopped. Schema 9 drops the table.
 	sqlite3 "$DB" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $1)
 		INSERT INTO file_handles (fsid, inode, path) SELECT 'ffffffffffffffffffffffffffffffff', i, '/srv/crash/pad/' || printf('%08d', i) FROM n;
 		PRAGMA wal_checkpoint(TRUNCATE);"

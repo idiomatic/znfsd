@@ -150,8 +150,6 @@ pub fn serve(
     defer mount.deinit();
     for (try db.mounts(arena)) |m| try mount.restore(io, m.host, m.path);
     mount.store = db.mountStore();
-    db.io = io;
-    files.store = db.filesStore();
     var verifier: [8]u8 = undefined;
     std.mem.writeInt(i64, &verifier, @truncate(Io.Clock.real.now(io).nanoseconds), .big);
     var nfs: libnfsd.nfs.Nfs = .init(gpa, table, &files, verifier);

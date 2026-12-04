@@ -22,9 +22,9 @@ An older build for migrations goes in a directory of its own under the same name
 
 ## Kills
 
-`server.sh start SYSCALL WHEN FILE` runs znfsd under `strace`, which SIGKILLs it on entering the WHENth `SYSCALL` on `FILE` (`-P`), so the kill lands at an exact write: inside a transaction's WAL frames (`pwrite64` on `znfsd.db-wal`), after its commit and before the checkpoint (`fsync` on the WAL), or mid-checkpoint (`pwrite64` on `znfsd.db`). strace counts each thread on its own, so WHEN is exact only for writes on one thread, as at startup; `server.sh trace SECONDS` shows the order to choose from. `server.sh attach` does the same to a running daemon, counting from then, to kill right after a change and before its stored paths (a RENAME is `renameat`, then the WAL writes, then the directory's `fsync`). `server.sh kill` SIGKILLs at once and clears the rpcbind registrations a killed znfsd leaves; after an injected kill, run `wait-dead 60`, then `unregister`.
+`server.sh start SYSCALL WHEN FILE` runs znfsd under `strace`, which SIGKILLs it on entering the WHENth `SYSCALL` on `FILE` (`-P`), so the kill lands at an exact write: inside a transaction's WAL frames (`pwrite64` on `znfsd.db-wal`), after its commit and before the checkpoint (`fsync` on the WAL), or mid-checkpoint (`pwrite64` on `znfsd.db`). strace counts each thread on its own, so WHEN is exact only for writes on one thread, as at startup; `server.sh trace SECONDS` shows the order to choose from. `server.sh attach` does the same to a running daemon, counting from then, to kill right after a change and before what it stores (a LOCK's new monitor is its WAL writes, then the checkpoint). `server.sh kill` SIGKILLs at once and clears the rpcbind registrations a killed znfsd leaves; after an injected kill, run `wait-dead 60`, then `unregister`.
 
-After each kill, `server.sh check LABEL` copies the database files as they are to `evidence/LABEL` and checks the copy (opening it recovers its WAL): `PRAGMA integrity_check`, `user_version`, the NSM state number, monitors, mount records, and the number of stored handles. The live files are left for znfsd's next start.
+After each kill, `server.sh check LABEL` copies the database files as they are to `evidence/LABEL` and checks the copy (opening it recovers its WAL): `PRAGMA integrity_check`, `user_version`, the NSM state number, monitors, mount records, and the tables (schemas before 9 stored handles' paths too). The live files are left for znfsd's next start.
 
 Schema migration: start an old build on a fresh database, mount, populate, and lock from the client, kill it, `pad 400000` (made-up handle rows, so the migration runs a few seconds), and `save`; then for each kill point, `restore STATE` (an odd state above the last), `start pwrite64 N .../znfsd.db-wal` (or the others above), `check`, `start`, `check`.
 
@@ -39,7 +39,7 @@ Schema migration: start an old build on a fresh database, mount, populate, and l
 Pitfalls:
 
 * A lock taken within 90 s of a start waits out the grace period; let it end before a lock test.
-* btrfs gives each mount an anonymous device number, which can change at boot; when it does, every handle on `/srv/crash` is stale, the client's mount root included, and the client must remount. See the [findings](../../DEVELOPMENT.md#crash-consistency-findings).
+* btrfs gives each mount an anonymous device number, which can change at boot; builds before handles named file systems by UUID (format 2) then made every handle on `/srv/crash` stale, the client's mount root included, and the client had to remount.
 * `pkill -f PATTERN` in a shell whose own command line holds PATTERN kills that shell; the scripts write `[z]nfsd-crash-holder`.
 * `hold` waits for its holder to open everything before returning, as `held`'s SIGUSR1 kills a holder that hasn't set its handler yet.
 

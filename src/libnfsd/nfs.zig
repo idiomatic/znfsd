@@ -1230,8 +1230,7 @@ const Request = struct {
             // A new directory may be the root of an export that lacked one.
             const root = r.table.rootAt(w.name, attr);
             const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse w.dir.match.path), w.fd, w.name, attr);
-            // Durably, as the handle must outlive a crash, as the file does.
-            if (root orelse w.path(&buf)) |p| try r.n.files.rememberDurably(r.ctx.io, h, p);
+            if (root orelse w.path(&buf)) |p| try r.n.files.remember(r.ctx.io, h, p);
             try r.e.boolean(true);
             try r.e.opaque_(&h.encode());
             try r.postOp(attr);
@@ -1553,7 +1552,7 @@ const Request = struct {
                 if (ftype(source.mode) == .dir)
                     try r.n.files.moveDir(r.ctx.io, h, old, new)
                 else
-                    try r.n.files.rememberDurably(r.ctx.io, h, new);
+                    try r.n.files.remember(r.ctx.io, h, new);
             };
             // Both directories, the target's only when it's another.
             e = from.sync();
@@ -2291,24 +2290,16 @@ fn createdHandle(results: []const u8) ![fh.size]u8 {
     return (try d.opaque_(64))[0..fh.size].*;
 }
 
-test "a request that can't act as its caller again after the store fails" {
+test "a request that can't act as its caller again fails" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const Ignoring = struct {
-        fn remember(_: *anyopaque, _: files_.Key, _: []const u8) void {}
-        fn lookup(_: *anyopaque, _: files_.Key, _: []u8) ?usize {
-            return null;
-        }
-        fn rename(_: *anyopaque, _: []const u8, _: []const u8) void {}
-    };
-    var dummy: u8 = 0;
-    f.files.store = .{ .ptr = &dummy, .remember = Ignoring.remember, .lookup = Ignoring.lookup, .renamePrefix = Ignoring.rename };
     const root = try f.rootHandle();
     var a: Args = .{};
     const e = a.start(root);
     try e.string("hal");
-    // Remembering hal's path pauses for the store, then resumes.
+    // Learning the file system's ID anew pauses, then resumes.
+    f.files.volumes.ids.clearRetainingCapacity();
     sys.fail_next_resume = true;
     defer sys.fail_next_resume = false;
     const reply = try f.callWhole(f.nfs.program(), @backingInt(Proc.lookup), a.bytes());
@@ -2714,106 +2705,6 @@ test "attribute changes reach stable storage before their replies" {
     _ = try d.fixedOpaque(24);
     try testing.expect(try d.boolean());
     try testing.expect(!sys.sync_log.fail_next);
-}
-
-test "paths of new and renamed files are stored durably before their replies" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    const Recorder = struct {
-        const Event = enum { remember, rename_prefix, move_dir, sync };
-        events: [16]Event = undefined,
-        len: usize = 0,
-
-        fn add(ptr: *anyopaque, event: Event) void {
-            const r: *@This() = @ptrCast(@alignCast(ptr));
-            r.events[r.len] = event;
-            r.len += 1;
-        }
-        fn remember(ptr: *anyopaque, _: files_.Key, _: []const u8) void {
-            add(ptr, .remember);
-        }
-        fn lookup(_: *anyopaque, _: files_.Key, _: []u8) ?usize {
-            return null;
-        }
-        fn renamePrefix(ptr: *anyopaque, _: []const u8, _: []const u8) void {
-            add(ptr, .rename_prefix);
-        }
-        fn moveDir(ptr: *anyopaque, _: files_.Key, _: []const u8, _: []const u8) void {
-            add(ptr, .move_dir);
-        }
-        fn sync(ptr: *anyopaque) void {
-            add(ptr, .sync);
-        }
-        fn expect(r: *@This(), want: []const Event) !void {
-            try testing.expectEqualSlices(Event, want, r.events[0..r.len]);
-            r.len = 0;
-        }
-    };
-    var rec: Recorder = .{};
-    f.files.store = .{
-        .ptr = &rec,
-        .remember = Recorder.remember,
-        .lookup = Recorder.lookup,
-        .renamePrefix = Recorder.renamePrefix,
-        .moveDir = Recorder.moveDir,
-        .sync = Recorder.sync,
-    };
-    const nfs = f.nfs.program();
-    const root = try f.rootHandle();
-    var a: Args = .{};
-    // The root's path, cached by its first use, isn't new to clients.
-    _ = a.start(root);
-    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.getattr), a.bytes()));
-    rec.len = 0;
-
-    // CREATE, MKDIR, SYMLINK, and MKNOD store their new handles' paths,
-    // then make them durable.
-    var e = a.start(root);
-    try e.string("art");
-    try e.u32_(1); // GUARDED
-    try sattrMode(e, null);
-    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
-    try rec.expect(&.{ .remember, .sync });
-    e = a.start(root);
-    try e.string("box");
-    try sattrMode(e, null);
-    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
-    try rec.expect(&.{ .remember, .sync });
-    e = a.start(root);
-    try e.string("soft");
-    try sattrMode(e, null);
-    try e.string("art");
-    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.symlink), a.bytes()));
-    try rec.expect(&.{ .remember, .sync });
-    e = a.start(root);
-    try e.string("pipe");
-    try e.u32_(@backingInt(Ftype.fifo));
-    try sattrMode(e, null);
-    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mknod), a.bytes()));
-    try rec.expect(&.{ .remember, .sync });
-    // A path already stored isn't stored or synced again.
-    e = a.start(root);
-    try e.string("art");
-    try e.u32_(0); // UNCHECKED
-    try sattrMode(e, null);
-    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
-    try rec.expect(&.{});
-
-    // RENAME of a file stores its path; of a directory, its path and its
-    // children's as one change; each durably.
-    e = a.start(root);
-    try e.string("art");
-    try e.opaque_(&root);
-    try e.string("hal9000");
-    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
-    try rec.expect(&.{ .remember, .sync });
-    e = a.start(root);
-    try e.string("box");
-    try e.opaque_(&root);
-    try e.string("crate");
-    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
-    try rec.expect(&.{ .move_dir, .sync });
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {

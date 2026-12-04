@@ -1,7 +1,8 @@
-//! The last-known path of each file handed out, for resolving handles back
-//! to files. A path is trusted only while its inode still matches. Paths
-//! are kept per export, as a file reached through two exports (hard links,
-//! say) must keep each one's rules.
+//! Handles to files: making them, and finding their files again through
+//! the last-known path of each file handed out, kept in memory, else the
+//! kernel. A path is trusted only while the file there is still the
+//! handle's. Paths are kept per export, as a file reached through two
+//! exports (hard links, say) must keep each one's rules.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,41 +23,127 @@ pub const Key = struct {
     }
 };
 
-/// A file's path, for storing.
+/// A file's path, for caching many at once.
 pub const Entry = struct {
     key: Key,
     path: []const u8,
 };
 
-/// Where an embedder keeps paths across restarts, so handles stay valid.
-pub const Store = struct {
-    ptr: *anyopaque,
-    remember: *const fn (ptr: *anyopaque, key: Key, path: []const u8) void,
-    /// Stores many at once, as in one transaction; without it, `remember`
-    /// is called for each.
-    rememberMany: ?*const fn (ptr: *anyopaque, entries: []const Entry) void = null,
-    /// Copies the stored path into `out` and returns its length, if known.
-    lookup: *const fn (ptr: *anyopaque, key: Key, out: []u8) ?usize,
-    renamePrefix: *const fn (ptr: *anyopaque, old: []const u8, new: []const u8) void,
-    /// Stores a renamed directory's path, `new`, and moves its
-    /// descendants' from beneath `old` to beneath `new`, as one change, so
-    /// a crash keeps all or none; without it, `remember`, then
-    /// `renamePrefix`.
-    moveDir: ?*const fn (ptr: *anyopaque, key: Key, old: []const u8, new: []const u8) void = null,
-    /// Makes everything stored so far survive a crash, before replies that
-    /// hand out or move a handle; without it, the embedder's store decides.
-    sync: ?*const fn (ptr: *anyopaque) void = null,
+/// Paths in two generations, so the cache stays bounded whatever clients
+/// look up: paths cached or used go in the young one, and when it fills,
+/// the old one is dropped and the young one becomes old.
+const Generations = struct {
+    young: Map = .empty,
+    old: Map = .empty,
+    young_bytes: usize = 0,
+
+    const Map = std.AutoHashMapUnmanaged(Key, []u8);
+
+    /// Each generation's most paths and bytes of paths, so the cache holds
+    /// at most twice these.
+    const max_paths = 65536;
+    const max_bytes = 16 << 20;
+
+    fn deinit(g: *Generations, gpa: std.mem.Allocator) void {
+        for ([_]*Map{ &g.young, &g.old }) |m| {
+            var it = m.valueIterator();
+            while (it.next()) |p| gpa.free(p.*);
+            m.deinit(gpa);
+        }
+    }
+
+    /// Drops the old generation, making the young one old.
+    fn age(g: *Generations, gpa: std.mem.Allocator) void {
+        var it = g.old.valueIterator();
+        while (it.next()) |p| gpa.free(p.*);
+        g.old.clearRetainingCapacity();
+        std.mem.swap(Map, &g.young, &g.old);
+        g.young_bytes = 0;
+    }
+
+    /// Makes room in the young generation for a path of `len` bytes.
+    fn room(g: *Generations, gpa: std.mem.Allocator, len: usize) void {
+        if (g.young.count() >= max_paths or g.young_bytes + len > max_bytes) g.age(gpa);
+    }
+
+    /// `key`'s path, moved to the young generation if it was old.
+    fn get(g: *Generations, gpa: std.mem.Allocator, key: Key) ?[]const u8 {
+        if (g.young.get(key)) |p| return p;
+        const kv = g.old.fetchRemove(key) orelse return null;
+        g.room(gpa, kv.value.len);
+        g.young.put(gpa, key, kv.value) catch {
+            gpa.free(kv.value);
+            return null;
+        };
+        g.young_bytes += kv.value.len;
+        return kv.value;
+    }
+
+    /// `key`'s path, wherever it is, for tests and showing.
+    fn peek(g: *const Generations, key: Key) ?[]const u8 {
+        return g.young.get(key) orelse g.old.get(key);
+    }
+
+    fn put(g: *Generations, gpa: std.mem.Allocator, key: Key, path: []const u8) std.mem.Allocator.Error!void {
+        if (g.young.getPtr(key)) |p| {
+            if (std.mem.eql(u8, p.*, path)) return;
+            const copy = try gpa.dupe(u8, path);
+            g.young_bytes = g.young_bytes - p.len + copy.len;
+            gpa.free(p.*);
+            p.* = copy;
+            return;
+        }
+        if (g.old.fetchRemove(key)) |kv| gpa.free(kv.value);
+        g.room(gpa, path.len);
+        const copy = try gpa.dupe(u8, path);
+        g.young.put(gpa, key, copy) catch |err| {
+            gpa.free(copy);
+            return err;
+        };
+        g.young_bytes += copy.len;
+    }
+
+    fn remove(g: *Generations, gpa: std.mem.Allocator, key: Key) void {
+        if (g.young.fetchRemove(key)) |kv| {
+            g.young_bytes -= kv.value.len;
+            gpa.free(kv.value);
+        }
+        if (g.old.fetchRemove(key)) |kv| gpa.free(kv.value);
+    }
+
+    /// After a directory moves from `old` to `new`, moves the paths of
+    /// everything beneath it too, dropping those grown too long to use.
+    fn renamePrefix(g: *Generations, gpa: std.mem.Allocator, old: []const u8, new: []const u8) std.mem.Allocator.Error!void {
+        for ([_]*Map{ &g.young, &g.old }, [_]bool{ true, false }) |m, young| {
+            var too_long: std.ArrayList(Key) = .empty;
+            defer too_long.deinit(gpa);
+            var it = m.iterator();
+            while (it.next()) |kv| {
+                const path = kv.value_ptr.*;
+                if (!std.mem.startsWith(u8, path, old) or path.len == old.len or path[old.len] != '/') continue;
+                if (new.len + path.len - old.len > sys.max_path) {
+                    try too_long.append(gpa, kv.key_ptr.*);
+                    continue;
+                }
+                const moved = try std.mem.concat(gpa, u8, &.{ new, path[old.len..] });
+                if (young) g.young_bytes = g.young_bytes - path.len + moved.len;
+                gpa.free(path);
+                kv.value_ptr.* = moved;
+            }
+            for (too_long.items) |k| if (m.fetchRemove(k)) |kv| {
+                if (young) g.young_bytes -= kv.value.len;
+                gpa.free(kv.value);
+            };
+        }
+    }
 };
 
 pub const Files = struct {
     gpa: std.mem.Allocator,
     volumes: Volumes,
-    store: ?Store = null,
     mutex: Io.Mutex = .init,
-    paths: std.AutoHashMapUnmanaged(Key, []u8) = .empty,
+    paths: Generations = .{},
 
-    /// `ResumeFailed`: the thread couldn't act as the caller again after
-    /// using the store, so the request must go no further.
     pub const Error = std.mem.Allocator.Error || Io.Cancelable || sys.ResumeError;
 
     pub fn init(gpa: std.mem.Allocator) Files {
@@ -65,8 +152,6 @@ pub const Files = struct {
 
     pub fn deinit(f: *Files) void {
         f.volumes.deinit();
-        var it = f.paths.valueIterator();
-        while (it.next()) |p| f.gpa.free(p.*);
         f.paths.deinit(f.gpa);
     }
 
@@ -110,127 +195,32 @@ pub const Files = struct {
 
     /// Records `path` as where `h`'s file is.
     pub fn remember(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
-        if (!try f.cache(io, h, path)) return;
-        if (f.store) |s| {
-            // The store is the server's own: never touched as a caller.
-            const caller = sys.pause();
-            s.remember(s.ptr, Key.of(h), path);
-            try sys.@"resume"(caller);
-        }
-    }
-
-    /// Records `path` as where `h`'s file is, durably if it's new, as for
-    /// a reply handing out its handle, which a crash mustn't make stale.
-    pub fn rememberDurably(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
-        if (!try f.cache(io, h, path)) return;
-        if (f.store) |s| {
-            const caller = sys.pause();
-            s.remember(s.ptr, Key.of(h), path);
-            if (s.sync) |sync| sync(s.ptr);
-            try sys.@"resume"(caller);
-        }
-    }
-
-    /// Caches `path` as `h`'s; returns whether it's new.
-    fn cache(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!bool {
-        // The store can be slow, so the lock isn't held across it.
         try f.lock(io);
         defer f.mutex.unlock(io);
-        const gop = try f.paths.getOrPut(f.gpa, Key.of(h));
-        if (gop.found_existing) {
-            if (std.mem.eql(u8, gop.value_ptr.*, path)) return false;
-            f.gpa.free(gop.value_ptr.*);
-        }
-        gop.value_ptr.* = f.gpa.dupe(u8, path) catch |err| {
-            f.paths.removeByPtr(gop.key_ptr);
-            return err;
-        };
-        return true;
+        try f.paths.put(f.gpa, Key.of(h), path);
     }
 
-    /// After the directory `h` moves from `old` to `new`, records its path
-    /// and moves those of everything beneath it, storing them as one
-    /// change, durably.
-    pub fn moveDir(f: *Files, io: Io, h: fh.Handle, old: []const u8, new: []const u8) Error!void {
-        _ = try f.cache(io, h, new);
-        try f.cacheRenamePrefix(io, old, new);
-        const s = f.store orelse return;
-        const caller = sys.pause();
-        if (s.moveDir) |move| {
-            move(s.ptr, Key.of(h), old, new);
-        } else {
-            s.remember(s.ptr, Key.of(h), new);
-            s.renamePrefix(s.ptr, old, new);
-        }
-        if (s.sync) |sync| sync(s.ptr);
-        try sys.@"resume"(caller);
-    }
-
-    /// Records many paths, storing only those new or changed, all at once.
-    /// `entries` must stay valid during the call.
+    /// Records many paths at once. `entries` must stay valid during the
+    /// call.
     pub fn rememberAll(f: *Files, io: Io, entries: []const Entry) Error!void {
-        var changed: std.ArrayList(Entry) = .empty;
-        defer changed.deinit(f.gpa);
-        {
-            try f.lock(io);
-            defer f.mutex.unlock(io);
-            for (entries) |e| {
-                const gop = try f.paths.getOrPut(f.gpa, e.key);
-                if (gop.found_existing) {
-                    if (std.mem.eql(u8, gop.value_ptr.*, e.path)) continue;
-                    f.gpa.free(gop.value_ptr.*);
-                }
-                gop.value_ptr.* = f.gpa.dupe(u8, e.path) catch |err| {
-                    f.paths.removeByPtr(gop.key_ptr);
-                    return err;
-                };
-                try changed.append(f.gpa, e);
-            }
-        }
-        if (changed.items.len == 0) return;
-        const s = f.store orelse return;
-        const caller = sys.pause();
-        if (s.rememberMany) |many| {
-            many(s.ptr, changed.items);
-        } else for (changed.items) |e| s.remember(s.ptr, e.key, e.path);
-        try sys.@"resume"(caller);
+        try f.lock(io);
+        defer f.mutex.unlock(io);
+        for (entries) |e| try f.paths.put(f.gpa, e.key, e.path);
     }
 
     pub fn forget(f: *Files, io: Io, h: fh.Handle) (Io.Cancelable || sys.ResumeError)!void {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        if (f.paths.fetchRemove(Key.of(h))) |kv| f.gpa.free(kv.value);
+        f.paths.remove(f.gpa, Key.of(h));
     }
 
-    /// After a directory moves from `old` to `new`, moves the cached paths
-    /// of everything beneath it too, forgetting those grown too long to use.
-    pub fn renamePrefix(f: *Files, io: Io, old: []const u8, new: []const u8) Error!void {
-        try f.cacheRenamePrefix(io, old, new);
-        if (f.store) |s| {
-            const caller = sys.pause();
-            s.renamePrefix(s.ptr, old, new);
-            try sys.@"resume"(caller);
-        }
-    }
-
-    fn cacheRenamePrefix(f: *Files, io: Io, old: []const u8, new: []const u8) Error!void {
+    /// After the directory `h` moves from `old` to `new`, records its path
+    /// and moves those of everything beneath it.
+    pub fn moveDir(f: *Files, io: Io, h: fh.Handle, old: []const u8, new: []const u8) Error!void {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        var too_long: std.ArrayList(Key) = .empty;
-        defer too_long.deinit(f.gpa);
-        var it = f.paths.iterator();
-        while (it.next()) |kv| {
-            const path = kv.value_ptr.*;
-            if (!std.mem.startsWith(u8, path, old) or path.len == old.len or path[old.len] != '/') continue;
-            if (new.len + path.len - old.len > sys.max_path) {
-                try too_long.append(f.gpa, kv.key_ptr.*);
-                continue;
-            }
-            const moved = try std.mem.concat(f.gpa, u8, &.{ new, path[old.len..] });
-            f.gpa.free(path);
-            kv.value_ptr.* = moved;
-        }
-        for (too_long.items) |k| if (f.paths.fetchRemove(k)) |kv| f.gpa.free(kv.value);
+        try f.paths.put(f.gpa, Key.of(h), new);
+        try f.paths.renamePrefix(f.gpa, old, new);
     }
 
     /// A last-known path of a file, through any export, copied into
@@ -238,10 +228,12 @@ pub const Files = struct {
     pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: u64, inode: u64) !?[]const u8 {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        var it = f.paths.iterator();
-        while (it.next()) |kv| {
-            const k = kv.key_ptr.*;
-            if (k.inode == inode and k.fsid == fsid) return try arena.dupe(u8, kv.value_ptr.*);
+        for ([_]*const Generations.Map{ &f.paths.young, &f.paths.old }) |m| {
+            var it = m.iterator();
+            while (it.next()) |kv| {
+                const k = kv.key_ptr.*;
+                if (k.inode == inode and k.fsid == fsid) return try arena.dupe(u8, kv.value_ptr.*);
+            }
         }
         return null;
     }
@@ -251,26 +243,13 @@ pub const Files = struct {
     /// Finds `h`'s file in its export in `table`, copying its path into
     /// `out`, NUL-terminated, and statting it into `attr` without following
     /// links: its last-known path, if it's still there; else, if it's an
-    /// export root, the rule's path; else its stored path; else where the
+    /// export root, the rule's path; else where the
     /// kernel finds it by handle (`byKernel`), if that lies in the export.
     pub fn resolve(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
         if (try f.cached(io, h, out)) |path| {
             if (try f.isHandles(io, h, path, attr)) return path;
         }
         if (try f.exportRoot(io, h, table, out, attr)) |path| return path;
-        if (f.store) |s| {
-            const caller = sys.pause();
-            const found = s.lookup(s.ptr, Key.of(h), out[0..sys.max_path]);
-            try sys.@"resume"(caller);
-            if (found) |len| {
-                out[len] = 0;
-                const path = out[0..len :0];
-                if (try f.isHandles(io, h, path, attr)) {
-                    try f.cacheQuietly(io, h, path);
-                    return path;
-                }
-            }
-        }
         if (try f.byKernel(io, h, table, out)) |path| {
             const in = table.exportOf(path);
             if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr)) {
@@ -293,7 +272,7 @@ pub const Files = struct {
     fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) (Io.Cancelable || sys.ResumeError)!?[:0]const u8 {
         try f.lock(io);
         defer f.mutex.unlock(io);
-        const p = f.paths.get(Key.of(h)) orelse return null;
+        const p = f.paths.get(f.gpa, Key.of(h)) orelse return null;
         if (p.len > sys.max_path) return null;
         @memcpy(out[0..p.len], p);
         out[p.len] = 0;
@@ -356,46 +335,40 @@ const testing = std.testing;
 /// No exports, so nothing resolves but through the path cache.
 const no_exports: exports.Table = .{};
 
-test "remember many at once, storing only what changed" {
-    const io = testing.io;
-    const Counting = struct {
-        singles: usize = 0,
-        batches: usize = 0,
-        stored: usize = 0,
-        fn remember(ptr: *anyopaque, _: Key, _: []const u8) void {
-            const c: *@This() = @ptrCast(@alignCast(ptr));
-            c.singles += 1;
+test "the cache stays bounded, keeping what's used" {
+    const gpa = testing.allocator;
+    var g: Generations = .{};
+    defer g.deinit(gpa);
+    const key = struct {
+        fn of(ino: u64) Key {
+            return .{ .export_id = 1, .fsid = 0, .inode = ino };
         }
-        fn many(ptr: *anyopaque, entries: []const Entry) void {
-            const c: *@This() = @ptrCast(@alignCast(ptr));
-            c.batches += 1;
-            c.stored += entries.len;
-        }
-        fn lookup(_: *anyopaque, _: Key, _: []u8) ?usize {
-            return null;
-        }
-        fn rename(_: *anyopaque, _: []const u8, _: []const u8) void {}
-    };
-    var counting: Counting = .{};
-    var files: Files = .init(testing.allocator);
-    defer files.deinit();
-    files.store = .{ .ptr = &counting, .remember = Counting.remember, .rememberMany = Counting.many, .lookup = Counting.lookup, .renamePrefix = Counting.rename };
-    const fsid: u64 = 3;
-    const first = [_]Entry{
-        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 1 }, .path = "/srv/a" },
-        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 2 }, .path = "/srv/b" },
-    };
-    try files.rememberAll(io, &first);
-    const again = [_]Entry{
-        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 1 }, .path = "/srv/a" },
-        .{ .key = .{ .export_id = 1, .fsid = fsid, .inode = 2 }, .path = "/srv/c" },
-    };
-    try files.rememberAll(io, &again);
-    try files.rememberAll(io, &again);
-    try testing.expectEqual(2, counting.batches);
-    try testing.expectEqual(3, counting.stored);
-    try testing.expectEqual(0, counting.singles);
-    try testing.expectEqualStrings("/srv/c", files.paths.get(.{ .export_id = 1, .fsid = fsid, .inode = 2 }).?);
+    }.of;
+    try g.put(gpa, key(0), "/srv/hal");
+    var i: u64 = 1;
+    while (i < Generations.max_paths) : (i += 1) try g.put(gpa, key(i), "/srv/x");
+    // The young generation is full: the next ages it.
+    try g.put(gpa, key(i), "/srv/x");
+    try testing.expectEqual(1, g.young.count());
+    try testing.expectEqual(Generations.max_paths, g.old.count());
+    // Used, an old path comes back young, and survives the next aging.
+    try testing.expectEqualStrings("/srv/hal", g.get(gpa, key(0)).?);
+    try testing.expectEqual(2, g.young.count());
+    g.age(gpa);
+    try testing.expectEqualStrings("/srv/hal", g.peek(key(0)).?);
+    try testing.expectEqual(null, g.peek(key(1)));
+    // Bytes bound it too.
+    var big: [4096]u8 = @splat('b');
+    big[0] = '/';
+    g.age(gpa);
+    g.age(gpa);
+    i = 0;
+    while (i < Generations.max_bytes / big.len) : (i += 1) try g.put(gpa, key(i), &big);
+    try testing.expectEqual(Generations.max_bytes, g.young_bytes);
+    try g.put(gpa, key(i), &big);
+    try testing.expectEqual(big.len, g.young_bytes);
+    g.remove(gpa, key(i));
+    try testing.expectEqual(0, g.young_bytes);
 }
 
 test "renaming a directory moves the paths beneath it" {
@@ -410,10 +383,10 @@ test "renaming a directory moves the paths beneath it" {
     try files.remember(io, h(1), "/srv/a");
     try files.remember(io, h(2), "/srv/a/b/c");
     try files.remember(io, h(3), "/srv/ab");
-    try files.renamePrefix(io, "/srv/a", "/srv/z");
-    try testing.expectEqualStrings("/srv/a", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 1 }).?);
-    try testing.expectEqualStrings("/srv/z/b/c", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 2 }).?);
-    try testing.expectEqualStrings("/srv/ab", files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 3 }).?);
+    try files.moveDir(io, h(1), "/srv/a", "/srv/z");
+    try testing.expectEqualStrings("/srv/z", files.paths.get(testing.allocator, .{ .export_id = 1, .fsid = 0, .inode = 1 }).?);
+    try testing.expectEqualStrings("/srv/z/b/c", files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 2 }).?);
+    try testing.expectEqualStrings("/srv/ab", files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 3 }).?);
 
     // A path grown past the limit is forgotten, not kept to overflow later.
     var deep: [sys.max_path - 8]u8 = @splat('d');
@@ -421,9 +394,9 @@ test "renaming a directory moves the paths beneath it" {
     try files.remember(io, h(4), &deep);
     var long: [256]u8 = @splat('n');
     @memcpy(long[0..5], "/srv/");
-    try files.renamePrefix(io, "/srv/z", &long);
-    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 4 }) == null);
-    try testing.expect(files.paths.get(.{ .export_id = 1, .fsid = 0, .inode = 2 }) != null);
+    try files.moveDir(io, h(1), "/srv/z", &long);
+    try testing.expect(files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 4 }) == null);
+    try testing.expect(files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 2 }) != null);
     var out: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
     try testing.expectError(error.Stale, files.resolve(io, h(4), &no_exports, &out, &attr));
@@ -495,6 +468,6 @@ test "a file keeps a path per export" {
     }.export_;
     try files.remember(io, in(1), "/srv/a/hal");
     try files.remember(io, in(2), "/srv/b/hal");
-    try testing.expectEqualStrings("/srv/a/hal", files.paths.get(.of(in(1))).?);
-    try testing.expectEqualStrings("/srv/b/hal", files.paths.get(.of(in(2))).?);
+    try testing.expectEqualStrings("/srv/a/hal", files.paths.peek(.of(in(1))).?);
+    try testing.expectEqualStrings("/srv/b/hal", files.paths.peek(.of(in(2))).?);
 }

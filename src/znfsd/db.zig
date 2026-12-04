@@ -1,5 +1,5 @@
-//! znfsd's state in SQLite: export rules, groups, maps, mount records,
-//! file handles' paths, and the status monitor's hosts and state number.
+//! znfsd's state in SQLite: export rules, groups, maps, mount records, and
+//! the status monitor's hosts and state number.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,23 +16,6 @@ const sqlite = struct {
     /// SQLITE_TRANSIENT: SQLite copies bound text.
     const transient: ?*const anyopaque = @ptrFromInt(std.math.maxInt(usize));
 
-    const fcntl_journal_pointer = 28;
-    const sync_full = 3;
-    /// `sqlite3_file`, whose methods begin as below.
-    const File = extern struct { methods: ?*const IoMethods };
-    const IoMethods = extern struct {
-        version: c_int,
-        close: *const fn (*File) callconv(.c) c_int,
-        read: *const anyopaque,
-        write: *const anyopaque,
-        truncate: *const anyopaque,
-        sync: *const fn (*File, flags: c_int) callconv(.c) c_int,
-    };
-
-    extern fn sqlite3_file_control(db: ?*anyopaque, name: [*:0]const u8, op: c_int, arg: ?*anyopaque) c_int;
-    extern fn sqlite3_db_mutex(db: ?*anyopaque) ?*anyopaque;
-    extern fn sqlite3_mutex_enter(m: ?*anyopaque) void;
-    extern fn sqlite3_mutex_leave(m: ?*anyopaque) void;
     extern fn sqlite3_open_v2(path: [*:0]const u8, db: *?*anyopaque, flags: c_int, vfs: ?[*:0]const u8) c_int;
     extern fn sqlite3_close_v2(db: ?*anyopaque) c_int;
     extern fn sqlite3_errmsg(db: ?*anyopaque) [*:0]const u8;
@@ -54,8 +37,10 @@ pub const Error = error{ Sqlite, OutOfMemory };
 /// The schema's version, in `PRAGMA user_version`. Version 5 keys rules
 /// and group members by `clientKey`; version 6 keys monitors by name and
 /// address; version 7 keys file handles' paths by export too; version 8
-/// keys CIDRs with their host bits cleared, as `clientKey` now does.
-const schema_version = 8;
+/// keys CIDRs with their host bits cleared, as `clientKey` now does;
+/// version 9 drops file handles' paths, as the kernel finds files by
+/// handle.
+const schema_version = 9;
 const schema =
     \\CREATE TABLE IF NOT EXISTS export_rules (
     \\  path TEXT NOT NULL,
@@ -88,25 +73,10 @@ const schema =
     \\  remote TEXT NOT NULL,
     \\  PRIMARY KEY (name, remote)
     \\);
-    \\CREATE TABLE IF NOT EXISTS file_handles (
-    \\  export_id INTEGER NOT NULL,
-    \\  fsid TEXT NOT NULL,
-    \\  inode INTEGER NOT NULL,
-    \\  path TEXT NOT NULL,
-    \\  PRIMARY KEY (export_id, fsid, inode)
-    \\);
 ;
-
-/// Whether this thread holds `Db.batch_mutex`, inside a transaction.
-threadlocal var in_batch = false;
 
 pub const Db = struct {
     handle: ?*anyopaque,
-    /// Set by the daemon, for `batch_mutex`.
-    io: ?std.Io = null,
-    /// Keeps batched writes' transactions from nesting: the connection is
-    /// shared by every request.
-    batch_mutex: std.Io.Mutex = .init,
     /// Where the database is, for --run-as to hand it over.
     path: []const u8 = "",
     /// The last error's message, for showing.
@@ -129,10 +99,8 @@ pub const Db = struct {
         _ = sqlite.sqlite3_busy_timeout(handle, 5000);
         try db.exec("PRAGMA journal_mode = WAL");
         // WAL syncs at checkpoints, not each commit: a power loss can drop
-        // the last commits, never corrupt, and the file-handle cache writes
-        // on every first lookup. The NSM state number and new monitors are
-        // checkpointed, and the WAL synced before replies giving out or
-        // moving handles (`syncWal`).
+        // the last commits, never corrupt. The NSM state number and new
+        // monitors are checkpointed.
         try db.exec("PRAGMA synchronous = NORMAL");
         // Checkpoints past the drive's cache on macOS, as `sys.sync` syncs.
         try db.exec("PRAGMA checkpoint_fullfsync = ON");
@@ -141,8 +109,6 @@ pub const Db = struct {
         const version = try db.userVersion();
         const old_monitors = version < 6 and try db.hasTable("monitors");
         if (old_monitors) try db.exec("ALTER TABLE monitors RENAME TO monitors_v5");
-        const old_handles = version < 7 and try db.hasTable("file_handles");
-        if (old_handles) try db.exec("ALTER TABLE file_handles RENAME TO file_handles_v6");
         try db.exec(schema);
         if (version < 8) {
             try db.canonicalizeClients("export_rules", "path");
@@ -152,14 +118,7 @@ pub const Db = struct {
             try db.exec("INSERT INTO monitors (name, address) SELECT name, address FROM monitors_v5");
             try db.exec("DROP TABLE monitors_v5");
         }
-        if (old_handles) {
-            // Their exports unknown, older paths serve any export's handle
-            // (`unknown_export`); resolving checks the export, and the
-            // path is stored again under it.
-            try db.exec(std.fmt.comptimePrint("INSERT INTO file_handles (export_id, fsid, inode, path) " ++
-                "SELECT {d}, fsid, inode, path FROM file_handles_v6", .{unknown_export}));
-            try db.exec("DROP TABLE file_handles_v6");
-        }
+        if (version < 9) try db.exec("DROP TABLE IF EXISTS file_handles");
         try db.exec(std.fmt.comptimePrint("PRAGMA user_version = {d}", .{schema_version}));
         try db.exec("COMMIT");
         return db;
@@ -227,41 +186,12 @@ pub const Db = struct {
     /// before and the database after, so they survive a power loss, which
     /// `synchronous = NORMAL` doesn't promise of the last commits.
     pub fn checkpoint(db: *Db) Error!void {
-        // Not inside another thread's batch, which would hold it back.
-        const io = db.io;
-        const wait = io != null and !in_batch;
-        if (wait) db.batch_mutex.lockUncancelable(io.?);
-        defer if (wait) db.batch_mutex.unlock(io.?);
         try db.exec("PRAGMA wal_checkpoint(FULL)");
-    }
-
-    /// Syncs the WAL, so every commit so far survives a power loss, which
-    /// `synchronous = NORMAL` leaves to the next checkpoint. Cheaper than a
-    /// checkpoint: nothing is copied, and only the WAL is synced. Fully, as
-    /// `sys.sync` does, so on macOS past the drive's cache.
-    pub fn syncWal(db: *Db) Error!void {
-        // The connection's own mutex, as SQLite's calls take it, so the
-        // file isn't used meanwhile.
-        const mutex = sqlite.sqlite3_db_mutex(db.handle);
-        sqlite.sqlite3_mutex_enter(mutex);
-        defer sqlite.sqlite3_mutex_leave(mutex);
-        var file: ?*sqlite.File = null;
-        if (sqlite.sqlite3_file_control(db.handle, "main", sqlite.fcntl_journal_pointer, @ptrCast(&file)) != sqlite.ok) return error.Sqlite;
-        const f = file orelse return;
-        // Not open until the first write: nothing to sync.
-        const methods = f.methods orelse return;
-        if (methods.sync(f, sqlite.sync_full) != sqlite.ok) return error.Sqlite;
     }
 
     /// Runs `sql` with text parameters, ignoring any rows; returns how many
     /// rows it changed.
     pub fn run(db: *Db, sql: []const u8, params: []const []const u8) Error!usize {
-        // Writes wait for any batch's transaction, so a batch's rollback
-        // can't undo another thread's write; the batch itself runs on.
-        const io = db.io;
-        const wait = io != null and !in_batch;
-        if (wait) db.batch_mutex.lockUncancelable(io.?);
-        defer if (wait) db.batch_mutex.unlock(io.?);
         var stmt = try db.prepare(sql, params);
         defer stmt.finish();
         while (try stmt.next()) {}
@@ -473,121 +403,6 @@ pub const Db = struct {
 
     pub fn deleteHostMounts(db: *Db, host: []const u8) Error!usize {
         return db.run("DELETE FROM mounts WHERE host = ?1", &.{host});
-    }
-
-    // File handles' last-known paths.
-
-    /// Keeps the path cache's entries here, so handles survive restarts.
-    /// Failures only lose that, so they're dropped.
-    pub fn filesStore(db: *Db) libnfsd.files.Store {
-        const S = struct {
-            fn remember(ptr: *anyopaque, key: libnfsd.files.Key, path: []const u8) void {
-                const d: *Db = @ptrCast(@alignCast(ptr));
-                var k: HandleKey = undefined;
-                _ = d.run(remember_sql, &(k.texts(key) ++ .{path})) catch {};
-            }
-            fn lookup(ptr: *anyopaque, key: libnfsd.files.Key, out: []u8) ?usize {
-                const d: *Db = @ptrCast(@alignCast(ptr));
-                var k: HandleKey = undefined;
-                // The export's own path, else one stored before exports were.
-                var stmt = d.prepare(std.fmt.comptimePrint("SELECT path FROM file_handles " ++
-                    "WHERE export_id IN (?1, {d}) AND fsid = ?2 AND inode = ?3 " ++
-                    "ORDER BY export_id = ?1 DESC LIMIT 1", .{unknown_export}), &k.texts(key)) catch return null;
-                defer stmt.finish();
-                if (!(stmt.next() catch return null)) return null;
-                const p = stmt.text(0);
-                if (p.len > out.len) return null;
-                @memcpy(out[0..p.len], p);
-                return p.len;
-            }
-            fn renamePrefix(ptr: *anyopaque, old: []const u8, new: []const u8) void {
-                const d: *Db = @ptrCast(@alignCast(ptr));
-                _ = d.run(rename_prefix_sql, &.{ old, new }) catch {};
-            }
-            fn sync(ptr: *anyopaque) void {
-                const d: *Db = @ptrCast(@alignCast(ptr));
-                d.syncWal() catch {};
-            }
-        };
-        return .{
-            .ptr = db,
-            .remember = S.remember,
-            .rememberMany = rememberMany,
-            .lookup = S.lookup,
-            .renamePrefix = S.renamePrefix,
-            .moveDir = moveDir,
-            .sync = S.sync,
-        };
-    }
-
-    const rename_prefix_sql = "UPDATE file_handles SET path = ?2 || substr(path, length(?1) + 1) " ++
-        "WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'";
-
-    /// Stores a renamed directory's path and its descendants' in one
-    /// transaction.
-    fn moveDir(ptr: *anyopaque, key: libnfsd.files.Key, old: []const u8, new: []const u8) void {
-        const d: *Db = @ptrCast(@alignCast(ptr));
-        // Without an `Io`, nothing else uses the connection.
-        if (d.io) |io| d.batch_mutex.lockUncancelable(io);
-        defer if (d.io) |io| d.batch_mutex.unlock(io);
-        in_batch = true;
-        defer in_batch = false;
-        d.exec("BEGIN IMMEDIATE") catch return;
-        var k: HandleKey = undefined;
-        _ = d.run(remember_sql, &(k.texts(key) ++ .{new})) catch {
-            d.exec("ROLLBACK") catch {};
-            return;
-        };
-        _ = d.run(rename_prefix_sql, &.{ old, new }) catch {
-            d.exec("ROLLBACK") catch {};
-            return;
-        };
-        d.exec("COMMIT") catch d.exec("ROLLBACK") catch {};
-    }
-
-    /// The export ID of paths stored before they were kept by export.
-    const unknown_export = -1;
-
-    const remember_sql = "INSERT INTO file_handles (export_id, fsid, inode, path) VALUES (?1, ?2, ?3, ?4) " ++
-        "ON CONFLICT (export_id, fsid, inode) DO UPDATE SET path = excluded.path";
-
-    /// A `files.Key` as the text parameters `?1` to `?3`.
-    const HandleKey = struct {
-        export_id: [10]u8,
-        fsid: [16]u8,
-        inode: [20]u8,
-
-        fn texts(k: *HandleKey, key: libnfsd.files.Key) [3][]const u8 {
-            k.fsid = std.fmt.bytesToHex(std.mem.toBytes(std.mem.nativeToBig(u64, key.fsid)), .lower);
-            return .{
-                std.fmt.bufPrint(&k.export_id, "{d}", .{key.export_id}) catch unreachable,
-                &k.fsid,
-                std.fmt.bufPrint(&k.inode, "{d}", .{key.inode}) catch unreachable,
-            };
-        }
-    };
-
-    /// Stores many paths in one transaction.
-    fn rememberMany(ptr: *anyopaque, entries: []const libnfsd.files.Entry) void {
-        const d: *Db = @ptrCast(@alignCast(ptr));
-        const io = d.io orelse {
-            const store = d.filesStore();
-            for (entries) |e| store.remember(d, e.key, e.path);
-            return;
-        };
-        d.batch_mutex.lockUncancelable(io);
-        defer d.batch_mutex.unlock(io);
-        in_batch = true;
-        defer in_batch = false;
-        d.exec("BEGIN IMMEDIATE") catch return;
-        for (entries) |e| {
-            var k: HandleKey = undefined;
-            _ = d.run(remember_sql, &(k.texts(e.key) ++ .{e.path})) catch {
-                d.exec("ROLLBACK") catch {};
-                return;
-            };
-        }
-        d.exec("COMMIT") catch d.exec("ROLLBACK") catch {};
     }
 
     // The status monitor.
@@ -814,72 +629,6 @@ test "NSM state numbers advance and stay odd" {
     try testing.expectEqual(0, (try db.monitors(arena)).len);
 }
 
-test "file handle paths persist and move with renamed directories" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [libnfsd.sys.max_path]u8 = undefined;
-    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/znfsd.db", .{dir}, 0);
-    defer testing.allocator.free(path);
-    var db: Db = try .open(path);
-    defer db.close();
-    const s = db.filesStore();
-    const key = struct {
-        fn of(export_id: u32, inode: u64) libnfsd.files.Key {
-            return .{ .export_id = export_id, .fsid = 7, .inode = inode };
-        }
-    }.of;
-    s.remember(s.ptr, key(1, 42), "/srv/a/b");
-    s.remember(s.ptr, key(1, 43), "/srv/ab");
-    s.renamePrefix(s.ptr, "/srv/a", "/srv/z");
-    var out: [64]u8 = undefined;
-    try testing.expectEqualStrings("/srv/z/b", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
-    try testing.expectEqualStrings("/srv/ab", out[0..s.lookup(s.ptr, key(1, 43), &out).?]);
-    try testing.expectEqual(null, s.lookup(s.ptr, key(1, 44), &out));
-    // Another export keeps a path of its own.
-    try testing.expectEqual(null, s.lookup(s.ptr, key(2, 42), &out));
-    s.remember(s.ptr, key(2, 42), "/home/b");
-    try testing.expectEqualStrings("/home/b", out[0..s.lookup(s.ptr, key(2, 42), &out).?]);
-    try testing.expectEqualStrings("/srv/z/b", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
-
-    // Many at once, in one transaction.
-    db.io = testing.io;
-    const many = [_]libnfsd.files.Entry{
-        .{ .key = key(1, 50), .path = "/srv/x" },
-        .{ .key = key(1, 42), .path = "/srv/moved" },
-    };
-    s.rememberMany.?(s.ptr, &many);
-    try testing.expectEqualStrings("/srv/x", out[0..s.lookup(s.ptr, key(1, 50), &out).?]);
-    try testing.expectEqualStrings("/srv/moved", out[0..s.lookup(s.ptr, key(1, 42), &out).?]);
-}
-
-test "file handle paths stored before exports were serve any export" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [libnfsd.sys.max_path]u8 = undefined;
-    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/znfsd.db", .{dir}, 0);
-    defer testing.allocator.free(path);
-
-    // A version 6 database's table.
-    var db: Db = try .open(path);
-    try db.exec("DROP TABLE file_handles");
-    try db.exec("CREATE TABLE file_handles (fsid TEXT NOT NULL, inode INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (fsid, inode))");
-    try db.exec("INSERT INTO file_handles VALUES ('0000000000000007', 42, '/srv/old')");
-    try db.exec("PRAGMA user_version = 6");
-    db.close();
-
-    db = try .open(path);
-    defer db.close();
-    const s = db.filesStore();
-    var out: [64]u8 = undefined;
-    const key: libnfsd.files.Key = .{ .export_id = 9, .fsid = 7, .inode = 42 };
-    try testing.expectEqualStrings("/srv/old", out[0..s.lookup(s.ptr, key, &out).?]);
-    // The export's own path comes first.
-    s.remember(s.ptr, key, "/srv/new");
-    try testing.expectEqualStrings("/srv/new", out[0..s.lookup(s.ptr, key, &out).?]);
-}
-
 test "options round trip" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -989,30 +738,23 @@ test "new monitors are in the database file, not only its WAL" {
     try testing.expectEqual(1, (try crashed.monitors(arena)).len);
 }
 
-test "a renamed directory's path and its children's are stored together, and the WAL syncs" {
-    const io = testing.io;
+test "file handles' paths, stored before, are dropped" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [libnfsd.sys.max_path]u8 = undefined;
-    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var db: Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/znfsd.db", .{dir}, 0);
+    defer testing.allocator.free(path);
+
+    // A version 8 database's table.
+    var db: Db = try .open(path);
+    try db.exec("CREATE TABLE file_handles (export_id INTEGER NOT NULL, fsid TEXT NOT NULL, inode INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (export_id, fsid, inode))");
+    try db.exec("INSERT INTO file_handles VALUES (9, '07', 42, '/srv/old')");
+    try db.exec("PRAGMA user_version = 8");
+    db.close();
+
+    db = try .open(path);
     defer db.close();
-    db.io = io;
-    try db.syncWal();
-    const store = db.filesStore();
-    const key = struct {
-        fn of(inode: u64) libnfsd.files.Key {
-            return .{ .export_id = 1, .fsid = 0, .inode = inode };
-        }
-    }.of;
-    store.remember(store.ptr, key(1), "/srv/box");
-    store.remember(store.ptr, key(2), "/srv/box/hal");
-    store.moveDir.?(store.ptr, key(1), "/srv/box", "/srv/crate");
-    try db.syncWal();
-    var out: [64]u8 = undefined;
-    try testing.expectEqualStrings("/srv/crate", out[0..store.lookup(store.ptr, key(1), &out).?]);
-    try testing.expectEqualStrings("/srv/crate/hal", out[0..store.lookup(store.ptr, key(2), &out).?]);
+    try testing.expect(!try db.hasTable("file_handles"));
+    try testing.expectEqual(schema_version, try db.userVersion());
 }

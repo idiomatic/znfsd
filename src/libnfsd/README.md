@@ -2,7 +2,7 @@
 
 An embeddable NFS v3 server, with MOUNT, NLM (locking), NSM (status monitoring), and a portmapper of its own, in Zig 0.17. [znfsd](../znfsd) is built on it. This guide is for embedding it; [ARCHITECTURE.md](../../ARCHITECTURE.md) covers how it works inside.
 
-libnfsd keeps no state on disk. You supply the export table, an `std.Io`, and an allocator, and optionally hooks that keep file handles, mount records, and monitored hosts across restarts.
+libnfsd keeps no state on disk. You supply the export table, an `std.Io`, and an allocator, and optionally hooks that keep mount records and monitored hosts across restarts; file handles need none.
 
 ## Using it
 
@@ -126,7 +126,7 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in [server.z
 * **Threads:** each UDP socket is served in a loop and each TCP connection concurrently, through the `Io` you supply (znfsd uses `std.Io.Threaded`). Every type here is safe to share among requests; the allocator must be thread-safe.
 * **Calls per connection:** a TCP connection, accepted or adopted, answers up to `max_calls` calls at once, each in a task of its own, and replies as each finishes, so replies may go out of order, matched by XID. Without a task to spare, a call is answered before the next is read. Each call in flight holds a buffer for its record, grown as its bytes arrive (at most doubling them), and, once it's read, one for its reply, freed when it ends: as large as its program's `Program.reply_bound` says its results can be for the call (NFS: 1 KiB, plus READ's and READDIR's and READDIRPLUS's counts and READLINK's path), else `max_record` bytes (record buffers of 4 KiB or less are kept); they come from a `server.Pool`, by default `Pool.process`, whose `max_bytes` (256 MiB) and `max_bytes_per_address` (64 MiB) calls wait on while some call not waiting holds bytes, so calls can't all wait on each other. Connections sharing a pool, accepted or adopted, count against its `max_connections` (1024), its `max_connections_per_address` (128), and half the soft descriptor limit, which embedders may raise with `std.process.raiseFileDescriptorLimit`; past any, they're closed unserved. Addresses count IPv6 by /64 and IPv4-mapped as IPv4; an unspecified one counts in no address's caps. A reply that takes over `write_timeout` (2 minutes) to write, as when the peer stops reading, closes the connection, as do `record_timeout` (30 s) without the next bytes of a record part read, or of a new connection's first, and `idle_timeout` (6 minutes) with no call in flight and no bytes arriving; these need an `Io` with timeouts on reads (`std.Io.Threaded` has them).
 * **Acting as callers:** as root, each NFS request switches its thread's identity to the caller's (after squashing and maps), so the OS checks access and new files get the caller's owner. On Linux, a caller other than root has none of root's capabilities while acting. `Nfs.root` records this at `init`.
-* **Identity and the `Io`:** identity belongs to the OS thread, not the task, so the `Io` must run a task acting as a caller on one thread, with no other task interleaved on it, between waits; `std.Io.Threaded` does. libnfsd never waits while acting except as the server: a contended path-cache lock and the `files.Store` hooks run paused (`sys.pause`), the caller resumed after, on whatever thread the task is then. It starts no task while acting, which on Linux would inherit the caller's credentials; debug builds assert this, and that every handler returns as the server.
+* **Identity and the `Io`:** identity belongs to the OS thread, not the task, so the `Io` must run a task acting as a caller on one thread, with no other task interleaved on it, between waits; `std.Io.Threaded` does. libnfsd never waits while acting except as the server: a contended path-cache or file-system lock, learning a file system's ID, and finding a file through the kernel run paused (`sys.pause`), the caller resumed after, on whatever thread the task is then. It starts no task while acting, which on Linux would inherit the caller's credentials; debug builds assert this, and that every handler returns as the server.
 * **Dropping root:** to bind low ports as root and then serve as a user, drop privileges in `after_bind` and set `nfs.root = false` there. Unprivileged, files are reached as that user, maps can't apply, and NFS clients can't set owners.
 * **Owner override:** a file's owner may open it whatever its mode, as the Linux kernel server allows, on read-write exports; as it briefly changes the mode, read-only exports go without.
 
@@ -172,15 +172,14 @@ Locks live only in memory. After a restart, clients reclaim them:
 
 ## Persistence hooks
 
-Without hooks, file handles go stale and mounts and monitors are forgotten when the server restarts. Each hook is a pointer and functions, set as a field before serving. They can't fail: log and carry on. libnfsd calls them as the server's own identity, never a caller's.
+Without hooks, mounts and monitors are forgotten when the server restarts; file handles outlive restarts through the kernel, needing no hook. Each hook is a pointer and functions, set as a field before serving. They can't fail: log and carry on. libnfsd calls them as the server's own identity, never a caller's.
 
 | Hook | Field | Calls |
 |---|---|---|
-| `files.Store` | `Files.store` | `remember` (a file's path by `files.Key`: export ID, file-system ID, and inode), optional `rememberMany` (one transaction), `lookup`, `renamePrefix` (a directory moved), optional `moveDir` (a moved directory's path and its descendants', as one change), and optional `sync` (make what's stored durable, called before replies giving out or moving handles) |
 | `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
 | `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, and `forget`, of a name or address |
 
-File handles are 64 bytes: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID (from the file system's UUID where it has one, else the device number; `volumes.Volumes`), inode, generation (on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS), and on Linux the kernel's own handle (`name_to_handle_at`). A handle resolves through its export: to its file's last-known path, from memory or else `files.Store`, while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, as the server (`open_by_handle_at` on Linux, which needs `CAP_DAC_READ_SEARCH`; `fsgetpath` on macOS), if that lies in the export. Otherwise it's stale. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
+File handles are 64 bytes: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID (from the file system's UUID where it has one, else the device number; `volumes.Volumes`), inode, generation (on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS), and on Linux the kernel's own handle (`name_to_handle_at`). A handle resolves through its export: to its file's last-known path, kept in memory (bounded: two generations of 65536 paths and 16 MiB), while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, as the server (`open_by_handle_at` on Linux, which needs `CAP_DAC_READ_SEARCH`; `fsgetpath` on macOS), if that lies in the export. Otherwise it's stale. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
 
 ## Other transports
 
@@ -197,7 +196,7 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 | `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Map`, `Ids`, `exportId`: the export table and its matching |
 | `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record` |
 | `nfs` | `Nfs` (NFS v3), `Creds`, `Status`, and protocol constants |
-| `files` | `Files`, the path cache and handle resolution, and its `Store`, `Key`, and `Entry` |
+| `files` | `Files`, the path cache and handle resolution, `Key`, and `Entry` |
 | `volumes` | `Volumes`: file systems' stable IDs, and where to find files on them by handle |
 | `fh` | `Handle`: encoding and decoding file handles |
 | `nlm` | `Nlm` (NLM v4), its grace period and limits |
