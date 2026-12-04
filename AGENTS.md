@@ -171,6 +171,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * **libc:** linked; file-system and identity calls `std.Io` lacks go through `std.c` and `std.posix`, or Linux system calls directly where libc's would act process-wide or don't exist
 * **znfsd's allocator:** `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; not std's for ReleaseSafe (never reuses memory) nor `std.heap.smp_allocator` (grows without bound when blocks are freed on other threads than allocated them, as call buffers are)
 * **znfsd's `Io`:** `std.Io.Threaded`; revisit `std.Io.Evented` once it supports TCP listen and UDP bind
+* **Entry points:** `zig build`, `zig build test`, and `zig build check`, which type-checks libnfsd, znfsd, and their tests for macOS and Linux (musl and glibc) on x86_64 and aarch64; Windows and Android aren't hosts
 
 ## Docs
 

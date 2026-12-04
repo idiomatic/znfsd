@@ -44,9 +44,12 @@ Each covers only what changed since the commit it last looked at.
 zig build                 # build zig-out/bin/znfsd
 zig build test            # run unit tests
 zig build test -Dtest-filter=NAME   # only tests whose names contain NAME
+zig build check           # type-check every host target
 zig build run -- help     # run znfsd with arguments
 zig fmt build.zig src     # format
 ```
+
+`zig build check` compiles libnfsd, znfsd, and both test binaries for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS than the one at hand breaks here first; it takes under two minutes from cold caches on an M2, seconds after a change. Windows and Android aren't hosts of znfsd's, so it skips them.
 
 Cross-compile static Linux binaries for test machines:
 

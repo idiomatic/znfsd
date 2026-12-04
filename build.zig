@@ -1,39 +1,76 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+/// Targets `zig build check` type-checks: the hosts znfsd runs on (Linux
+/// and macOS, each on x86_64 and aarch64), Linux with both C libraries.
+/// Windows and Android are no hosts of znfsd's (Windows is a client).
+const check_targets = [_][]const u8{
+    "aarch64-macos",
+    "x86_64-macos",
+    "aarch64-linux-musl",
+    "x86_64-linux-musl",
+    "aarch64-linux-gnu",
+    "x86_64-linux-gnu",
+};
 
-    const libnfsd = b.addModule("libnfsd", .{
+/// libnfsd's module and znfsd's executable for one target.
+const Artifacts = struct {
+    libnfsd: *std.Build.Module,
+    znfsd: *std.Build.Step.Compile,
+};
+
+fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Artifacts {
+    const libnfsd = b.createModule(.{
         .root_source_file = b.path("src/libnfsd/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-
     const znfsd = b.addExecutable(.{
         .name = "znfsd",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/znfsd/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "libnfsd", .module = libnfsd },
             },
         }),
     });
-    znfsd.root_module.link_libc = true;
-    b.installArtifact(znfsd);
+    return .{ .libnfsd = libnfsd, .znfsd = znfsd };
+}
 
-    const run = b.addRunArtifact(znfsd);
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const main = artifacts(b, target, optimize);
+    // Embedders import libnfsd by name.
+    b.modules.put(b.graph.arena, "libnfsd", main.libnfsd) catch @panic("OOM");
+    b.installArtifact(main.znfsd);
+
+    const run = b.addRunArtifact(main.znfsd);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run znfsd").dependOn(&run.step);
 
     const test_step = b.step("test", "Run unit tests");
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this (repeatable)") orelse &.{};
-    for ([_]*std.Build.Module{ libnfsd, znfsd.root_module }) |module| {
+    for ([_]*std.Build.Module{ main.libnfsd, main.znfsd.root_module }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
+    // Compiles libnfsd, znfsd, and both test binaries for every host
+    // target without emitting them (`-fno-emit-bin`, as nothing asks for
+    // a binary), so a break on another OS shows from this one.
+    const check_step = b.step("check", "Type-check libnfsd, znfsd, and their tests for every host target");
+    for (check_targets) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
+        const each = artifacts(b, b.resolveTargetQuery(query), optimize);
+        check_step.dependOn(&each.znfsd.step);
+        for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module }) |module| {
+            check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
+        }
     }
 }
