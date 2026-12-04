@@ -36,7 +36,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * Link targets: up to the host's `PATH_MAX`; READLINK and SYMLINK answer NAMETOOLONG past it
 * Names (filename3): decoded at any length; past `NAME_MAX` (255), NAMETOOLONG; MOUNT's dirpaths past MNTPATHLEN (1024), GARBAGE_ARGS, as its protocol bounds them
 * fileid: the inode on the export root's file system; elsewhere, the inode with the filesystem ID folded in (the device number's until the ID is known, which finding the file makes it)
-* Commands: `add` is idempotent and merges options into an existing rule, `set` replaces a rule's options, and changes apply immediately; they go through the control socket when the daemon runs, else operate on the database directly
+* Commands: `add` is idempotent and merges options into an existing rule, `set` replaces a rule's options, and changes apply immediately; `export`, `group`, and `map` go through the control socket when the daemon runs (which edits the config file, then puts it into force), else edit the config file directly
 * Database: WAL mode with a busy timeout, `synchronous = NORMAL` (commits reach the disk at checkpoints), and `checkpoint_fullfsync` (on macOS, checkpoints sync past the drive's cache, as files' syncs do)
 * Durable at once (`wal_checkpoint(FULL)`): the NSM state number at each start, and each newly monitored host before its LOCK's reply or its blocked lock's grant, so a server crash can't lose a host holding a lock, which would hear of no restart (once per host: a checkpoint took about 0.5 ms on ext4 and 12 ms on APFS, in-process)
 * `lock` commands: need the daemon; without it, `list` is empty and `del` fails
@@ -56,13 +56,13 @@ NFS v3 server daemon with few options and sensible defaults.
 * Call buffers: a record's grows as its bytes arrive, at most doubling them, so announcing a record holds nothing; a reply's is taken once its record is read, sized by its program's bound for the call (NFS: 1 KiB, plus what READ, READDIR, and READDIRPLUS ask for and READLINK's path), else a whole record's; both held only while the call runs, from a 256 MiB process-wide budget, 64 MiB per address, that calls wait on while a call not waiting holds some
 * `--socket` default: root `/var/run/znfsd.sock`; else `$XDG_RUNTIME_DIR/znfsd.sock` (Linux), `$TMPDIR/znfsd.sock` (macOS)
 * `--db` default: root `/var/lib/znfsd/znfsd.db` (Linux), `/var/db/znfsd/znfsd.db` (macOS); else `$XDG_STATE_HOME/znfsd/znfsd.db`, `$XDG_STATE_HOME` defaulting to `~/.local/state` (Linux), `~/Library/Application Support/znfsd/znfsd.db` (macOS)
-* `--run-as USER`: drops root after binding low ports, then accesses the host as USER; disables maps; gives USER the database's files, and its directory only if it holds nothing else
+* `--run-as USER`: drops root after binding low ports, then accesses the host as USER; disables maps; gives USER the database's files and the config file (which commands through the daemon then edit as USER), and each one's directory (the config file's made if missing) only if it holds nothing but znfsd's files
 * Database files: each a file of its own (no symbolic or hard links), so none aims znfsd's writes elsewhere
-* Maps: at most one per export rule, via `map=MAP`; translate UIDs and GIDs independently; requests map REMOTE to LOCAL, replies map LOCAL to its first REMOTE; local names resolve to numbers on `add`; a stored rule must name a stored map (not only a running daemon's `--map`, which the next start may lack), an ephemeral one either, and `map del` refuses to leave a map that stored rules, or the daemon's, name with no entries
+* Maps: at most one per export rule, via `map=MAP`; translate UIDs and GIDs independently; requests map REMOTE to LOCAL, replies map LOCAL to its first REMOTE; local names resolve to numbers on `add`, and in the config file each time it's read; a stored rule must name a stored map (not only a running daemon's `--map`, which the next start may lack), an ephemeral one either, and `map del` refuses to leave a map that stored rules, or the daemon's, name with no entries
 * Anon: a map's REMOTE-less entry; unmapped IDs and squash use it; without one, unmapped IDs pass through and squash uses the host's `nobody`
 * `serve` ephemera: exports, `--group`, and `--map` shadow stored rules, groups, and maps of the same key while serving, without being stored; `--group` and `--map` repeat, one entry each, merging by name
 * Ephemeral export: `PATH[:OPTIONS[:CLIENTS]]`; escape `:` in PATH as `\:`; OPTIONS and CLIENTS comma-separated; CLIENTS defaults to `*`
-* State: SQLite at `--db` (exports, groups, maps, mount records, statd monitor list, NSM state number); locks and file handles' paths aren't stored
+* State: the config file at `--config` (exports, groups, maps); SQLite at `--db` (mount records, statd monitor list, NSM state number); locks and file handles' paths aren't stored
 * Lock limits, per address and in all, the last few of the total kept for addresses holding little, so a few can't shut out the rest: locks 2048 and 32768, the last 8192 for addresses with under 32; blocked requests, granted ones awaiting confirmation included, 64 and 1024, the last 256 for under 4; monitored hosts 16 names and 16384, the last 2048 for addresses with none; past any, `denied_nolocks`; locks counted as a request leaves them, after splitting and joining, so joining is never refused and an UNLOCK splitting one past a limit is; the server undoing its own grant, never
 * Restart: increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, 64 at once, in up to five rounds 2 s apart for those not answering; grant only lock reclaims from then until ~90 s after the first round of notices ends, at most 150 s in all; and only when that grace period ends drop the hosts monitored before the start, told or not, unless monitored again since, so a restart before they reclaim tells them again
 * Grace period: only when hosts were monitored before the start, not at every start as Linux's lockd opens one: only told hosts reclaim, and every host that holds locks is monitored (save NM_LOCK's, which no notice reaches), so a grace period with none to tell would only refuse new locks for 90 s
@@ -94,6 +94,19 @@ NFS v3 server daemon with few options and sensible defaults.
 * Monitor tables: bounded whatever callers send: procedures past a program's in one row per program, programs not served in one; the 1024 clients heard from latest
 * Monitor errors: RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it
 
+## Config file
+
+* Format: one line per rule, group, or map, in the commands' words: `export PATH CLIENT [OPTION ...]`, `group GROUP CLIENT ...`, `map MAP LOCAL [REMOTE ...]` (no REMOTE: the anon); a group's or map's lines merge; `#` starts a comment where a word would; CRLF reads as LF
+* Quoting: a word holding whitespace, `"`, or `\`, or starting with `#`, is quoted, `"..."` with `\\`, `\"`, and `\n` inside; written so by commands, so any path reads back
+* Parsing: strict and whole, at most 16 MiB; every problem reported as `PATH:LINE: message`, and a file with any is refused: unknown keywords, missing or bad words, relative paths, host and `*.domain` clients, groups in groups, a second rule for one path and CLIENT key, a second entry for one map's REMOTE or anon, and rules naming maps the file lacks
+* Paths: canonical when they exist (as commands write them), else as written; no file at `--config` is an empty config
+* Edits: under an exclusive `flock` of the file's directory; the file read fresh, hand edits included, and written only if changed; a changed line is rewritten canonically (CLIENT keys, every option, IDs as numbers), keeping its trailing comment; a new line goes after the last for its path, group, or map, else of its kind, else at the end; a line left with no members or REMOTEs goes; comments, blank lines, and other lines stay byte for byte
+* Writes: to `NAME.tmp-` and 16 random hex digits beside the file, created exclusively, synced (macOS: `F_FULLFSYNC`), renamed over it, then its directory synced, so a crash leaves the old file or the new; the file's mode kept (new: 0644), and as root its owner
+* File of its own: a regular file with no other name, not a symbolic or hard link, since a rename would turn a link into a copy and `--run-as` gives the file away; its directory's path is followed as given
+* `--config` default: root `/etc/znfsd/znfsd.conf` on both (macOS's own NFS server reads `/etc/exports`; `/etc` is root's and outside SIP); else `$XDG_CONFIG_HOME/znfsd/znfsd.conf`, `$XDG_CONFIG_HOME` defaulting to `~/.config` (Linux), `~/Library/Application Support/znfsd/znfsd.conf` (macOS)
+* Reload: `reload` and SIGHUP make the daemon reread the file; a bad one is reported (to the command, or the daemon's stderr) and the rules in force stay; a command through the daemon puts the file in force as written, hand edits included
+* Limit: a hand edit saved while a command edits the file can be lost, as editors take no lock; reload after editing by hand
+
 ## Code
 
 * Zig 0.17+
@@ -112,6 +125,7 @@ NFS v3 server daemon with few options and sensible defaults.
 
 ```
 znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...] [--db PATH]
+      [--config PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
           [--web [ADDR:]PORT]
           [--no-portmap]
@@ -119,6 +133,7 @@ znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...] [--db PATH]
           [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     stop
+    reload                                     # rereads the config file
     activity                                   # the monitor's JSON snapshot
 
     export list [PATH]

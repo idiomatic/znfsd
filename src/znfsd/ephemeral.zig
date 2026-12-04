@@ -100,7 +100,7 @@ pub fn parseMap(arena: std.mem.Allocator, text: []const u8) Error!MapArg {
     if (colon == 0) return error.BadMap;
     const rest = text[colon + 1 ..];
     const eq = std.mem.indexOfScalar(u8, rest, '=') orelse return error.BadMap;
-    const local = @import("commands.zig").resolveLocal(rest[0..eq]) catch return error.BadMap;
+    const local = @import("config.zig").resolveLocal(rest[0..eq]) catch return error.BadMap;
     var entries: std.ArrayList(exports.MapEntry) = .empty;
     var it = std.mem.tokenizeScalar(u8, rest[eq + 1 ..], ',');
     while (it.next()) |r| {

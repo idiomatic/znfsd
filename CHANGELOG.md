@@ -4,6 +4,10 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ## Unreleased
 
+### Changed
+
+* Exports, groups, and maps live in a config file (`--config`, default `/etc/znfsd/znfsd.conf` as root), one to a line in the commands' words, `#` comments allowed, rather than in the database. It's parsed strictly and whole, every problem reported with its line number, and a bad file is refused. `export`, `group`, and `map` commands edit it in place, rewriting only the lines they change and keeping comments and other lines as written, through a temporary file that's synced, renamed over it, and its directory synced. New `reload` command, and SIGHUP, reread it after hand edits, keeping the rules in force if it's bad. `--run-as` gives USER the config file and its directory too. Rules, groups, and maps in an existing database aren't carried over (unreleased); add them again
+
 ### Fixed
 
 * File handles' last-known paths live only in memory, bounded (two generations of at most 65536 paths and 16 MiB each), and are no longer stored: the kernel finds files by handle instead, so CREATE, MKDIR, SYMLINK, MKNOD, and RENAME no longer sync the database's WAL before replying, and the crash windows between a change and its stored path are gone. The database drops its `file_handles` table (schema version 9); libnfsd's `files.Store` hook is gone. On Linux, a server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root) now loses its handles' paths at a restart

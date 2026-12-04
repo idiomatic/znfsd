@@ -6,17 +6,18 @@ pub const Globals = struct {
     socket: ?[]const u8 = null,
     run_as: ?[]const u8 = null,
     db: ?[]const u8 = null,
+    config: ?[]const u8 = null,
     /// Repeatable; empty means the defaults, `0.0.0.0` and `::`.
     binds: []const []const u8 = &.{},
 };
 
-pub const Noun = enum { serve, stop, activity, help, @"export", group, map, mount, lock };
+pub const Noun = enum { serve, stop, reload, activity, help, @"export", group, map, mount, lock };
 
 pub const Verb = enum { list, add, set, del };
 
 pub const Command = struct {
     noun: Noun,
-    /// Null for `serve`, `stop`, `activity`, and `help`.
+    /// Null for `serve`, `stop`, `reload`, `activity`, and `help`.
     verb: ?Verb = null,
     /// Arguments after the command, unparsed.
     args: []const []const u8 = &.{},
@@ -56,6 +57,8 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
             globals.run_as = value;
         } else if (std.mem.eql(u8, option, "--db")) {
             globals.db = value;
+        } else if (std.mem.eql(u8, option, "--config")) {
+            globals.config = value;
         } else if (std.mem.eql(u8, option, "--bind")) {
             try binds.append(arena, value);
         } else {
@@ -69,7 +72,7 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     const noun = std.meta.stringToEnum(Noun, args[i]) orelse return error.UnknownCommand;
     i += 1;
     switch (noun) {
-        .serve, .stop, .activity, .help => return .{
+        .serve, .stop, .reload, .activity, .help => return .{
             .globals = globals,
             .command = .{ .noun = noun, .args = args[i..] },
             .words = words,
@@ -164,7 +167,7 @@ fn allows(noun: Noun, verb: Verb) bool {
         .@"export" => true,
         .group, .map => verb != .set,
         .mount, .lock => verb == .list or verb == .del,
-        .serve, .stop, .activity, .help => false,
+        .serve, .stop, .reload, .activity, .help => false,
     };
 }
 
@@ -222,6 +225,12 @@ test "serve options, repeated groups and maps, and exports" {
     try testing.expectEqualStrings("/srv/home", s.exports[1]);
     try testing.expectError(error.BadPort, parseServe(arena.allocator(), &.{ "--lock-port", "70000" }));
     try testing.expectError(error.UnknownOption, parseServe(arena.allocator(), &.{"--skynet"}));
+}
+
+test "reload takes no verb, and --config a path" {
+    const inv = try parseTest(&.{ "--config", "/etc/znfsd/test.conf", "reload" });
+    try testing.expectEqual(Noun.reload, inv.command.noun);
+    try testing.expectEqualStrings("/etc/znfsd/test.conf", inv.globals.config.?);
 }
 
 test "activity takes no verb" {

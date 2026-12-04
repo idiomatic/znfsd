@@ -6,6 +6,7 @@ const Io = std.Io;
 const libnfsd = @import("libnfsd");
 const cli = @import("cli.zig");
 const dbm = @import("db.zig");
+const config = @import("config.zig");
 const commands = @import("commands.zig");
 const control = @import("control.zig");
 const daemon = @import("daemon.zig");
@@ -71,9 +72,10 @@ fn run(
     }
 
     if (c.noun == .serve) {
+        const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
         var db = try openDb(io, arena, invocation.globals, environ, stderr) orelse return 1;
         defer db.close();
-        return daemon.serve(io, gpa, arena, invocation, &db, socket, stderr);
+        return daemon.serve(io, gpa, arena, invocation, &db, config_path, socket, stderr);
     }
 
     // Other commands go to a running daemon, so changes apply at once.
@@ -94,7 +96,7 @@ fn run(
         return reply.status;
     }
     switch (c.noun) {
-        .stop, .activity => {
+        .stop, .reload, .activity => {
             try stderr.print("znfsd: no daemon answers at {s}\n", .{socket});
             return 1;
         },
@@ -113,9 +115,10 @@ fn run(
             },
         },
         .@"export", .group, .mount, .map => {
+            const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
             var db = try openDb(io, arena, invocation.globals, environ, stderr) orelse return 1;
             defer db.close();
-            const ctx: commands.Context = .{ .db = &db, .arena = arena, .out = stdout, .err = stderr };
+            const ctx: commands.Context = .{ .io = io, .config = config_path, .db = &db, .arena = arena, .out = stdout, .err = stderr };
             return commands.run(ctx, c.noun, c.verb.?, c.args) catch |err| switch (err) {
                 error.Sqlite => {
                     try stderr.print("znfsd: database: {s}\n", .{db.errorMessage()});
@@ -126,6 +129,14 @@ fn run(
         },
         .help, .serve => unreachable,
     }
+}
+
+/// The config file's path: `--config`, else the default.
+fn configPath(arena: std.mem.Allocator, globals: cli.Globals, environ: *const std.process.Environ.Map, stderr: *Io.Writer) !?[]const u8 {
+    return globals.config orelse config.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
+        try stderr.print("znfsd: no config file path: {t}; use --config PATH\n", .{err});
+        return null;
+    };
 }
 
 /// Opens the database at `--db` or the default path, creating its
@@ -185,6 +196,8 @@ test {
     _ = cli;
     _ = @import("ephemeral.zig");
     _ = dbm;
+    _ = config;
+    _ = @import("durable.zig");
     _ = commands;
     _ = control;
     _ = daemon;

@@ -1,4 +1,5 @@
 znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...] [--db PATH]
+      [--config PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
           [--web [ADDR:]PORT]
           [--no-portmap]
@@ -6,6 +7,7 @@ znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...] [--db PATH]
           [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     stop
+    reload                                     # rereads the config file
     activity                                   # the monitor's JSON snapshot
 
     export list [PATH]

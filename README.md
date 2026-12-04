@@ -26,7 +26,7 @@ Share a directory with everyone on the network, read-only, for as long as the co
 sudo znfsd serve /srv/media:ro
 ```
 
-Store exports so they persist, then serve them:
+Keep exports in the config file, then serve them:
 
 ```sh
 sudo znfsd export add /srv/projects 10.0.0.0/8
@@ -34,12 +34,14 @@ sudo znfsd export add /srv/projects 10.0.0.9 rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, they edit the database directly, except `lock del`, which needs the daemon (and `lock list` prints nothing, as no locks are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, and `mount` the database, except `lock del`, which needs the daemon (and `lock list` prints nothing, as no locks are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
 
-Where things live, unless `--db` and `--socket` say otherwise:
+Where things live, unless `--config`, `--db`, and `--socket` say otherwise:
 
 | | Root | Others |
 | --- | --- | --- |
+| Config file, Linux | `/etc/znfsd/znfsd.conf` | `$XDG_CONFIG_HOME/znfsd/znfsd.conf` (`~/.config` by default) |
+| Config file, macOS | `/etc/znfsd/znfsd.conf` | `~/Library/Application Support/znfsd/znfsd.conf` |
 | Database, Linux | `/var/lib/znfsd/znfsd.db` | `$XDG_STATE_HOME/znfsd/znfsd.db` (`~/.local/state` by default) |
 | Database, macOS | `/var/db/znfsd/znfsd.db` | `~/Library/Application Support/znfsd/znfsd.db` |
 | Socket, Linux | `/var/run/znfsd.sock` | `$XDG_RUNTIME_DIR/znfsd.sock` |
@@ -71,6 +73,26 @@ Windows, with the Client for NFS feature installed; `-o anon` sends UID and GID 
 mount -o anon \\hal\srv\projects P:
 ```
 
+## Config file
+
+Exports, groups, and maps live in a text file, one to a line, in the same words the commands take, so editing it by hand and running commands come to the same thing:
+
+```sh
+# /etc/znfsd/znfsd.conf
+group  lab 10.1.0.0/16 fd00:1::/64
+map    art 501 1000                     # client UID 1000 acts as host UID 501
+map    art 65534                        # anon: everything else acts as 65534
+export /srv/media * ro squash=root
+export /srv/home/art @lab rw squash=root map=art
+export "/srv/team files" 10.0.0.0/8 rw squash=none
+```
+
+`#` starts a comment; a word with spaces, quotes, or backslashes goes in double quotes, with `\\`, `\"`, and `\n` inside. Host-side user and group names work in a map's LOCAL, resolved each time the file is read. The file is checked strictly and whole: a line znfsd can't read, a rule given twice, or a `map=` naming a map the file lacks is reported with its line number, and the file is refused rather than half applied.
+
+Commands edit the file in place. A line they change is rewritten in a standard form (the client as `export list` shows it, every option spelled out) but keeps its trailing comment; a new line goes after the last line for the same path, group, or map; comments, blank lines, and every other line stay exactly as written. Each edit is written to a temporary file beside it, synced, and renamed over it, so a crash leaves the old file or the new. The file must be a plain file, not a symbolic or hard link, since that rename would replace a link with a copy.
+
+After editing the file by hand, `znfsd reload` (or `kill -HUP`) puts it into force. A file with problems is reported and refused, and the rules already in force stay. A command sent to the daemon also puts the file into force as it stands, hand edits included; an edit saved by hand at the same moment as a command's can be lost, as editors take no lock.
+
 ## Exports
 
 An export rule pairs a path with a client and options:
@@ -99,7 +121,7 @@ znfsd export add /srv/scratch @lab
 
 ## Maps
 
-Maps translate client IDs to host IDs, which helps when the same person has different UIDs on different machines. UIDs and GIDs translate independently; write `UID`, `:GID`, or `UID:GID`, and on the host side, user and group names work too, resolved to numbers when the entry is added.
+Maps translate client IDs to host IDs, which helps when the same person has different UIDs on different machines. UIDs and GIDs translate independently; write `UID`, `:GID`, or `UID:GID`, and on the host side, user and group names work too, resolved to numbers when the entry is added (and, in a hand-edited file, when it's read).
 
 ```sh
 znfsd map add art art 501 1000     # client UIDs 501 and 1000 act as host user art
@@ -126,7 +148,7 @@ An export argument is `PATH[:OPTIONS[:CLIENTS]]`. Clients come last so IPv6 addr
 
 ## Running unprivileged
 
-As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the database's files first, and its directory if that holds nothing else (the default does), so give `--db` a directory of its own. znfsd refuses database files that are symbolic or hard links, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
+As root, znfsd can start its own portmapper. With `--run-as USER`, it binds its ports and then drops to USER, accessing files as that user. USER gets the database's files and the config file first, and each one's directory if that holds nothing else of note (the defaults don't), so give `--db` and `--config` directories of their own; commands sent to the daemon then edit the config file as USER. znfsd refuses database files that are symbolic or hard links, which USER could otherwise aim at files root owns. Without root at all, it needs an existing portmapper to register with. Linux distributions' `rpcbind` accepts registrations from ordinary users, and on macOS, znfsd wakes the system's on-demand `rpcbind` itself, so an unprivileged znfsd normally registers, locking included. Its ports are fixed rather than assigned at each start (nfs 2049, mount 20048, stat 32765, lock 32803, each changeable with `serve --nfs-port` and the like), all unprivileged, which also keeps firewall rules stable.
 
 As root, each request acts as its caller, after squashing and maps, so the OS checks access and new files belong to the caller; on Linux, a caller other than root gets none of root's capabilities, so squashed users can't write past quotas or into root's reserved blocks. Unprivileged (or with `--run-as`), files are reached as znfsd's own user, and clients can't set owners, so a root client's `cp -a` loses ownership. Either way, as Linux's server does, a file's owner may open it whatever its mode (a program keeps writing a file it made read-only), on read-write exports only, since this briefly changes the mode.
 

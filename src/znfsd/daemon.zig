@@ -1,6 +1,7 @@
-//! `serve`: the daemon. It builds the export table from the database and
-//! its ephemeral exports, runs libnfsd's service, and answers commands on
-//! the control socket, applying changes at once.
+//! `serve`: the daemon. It builds the export table from the config file
+//! and its ephemeral exports, runs libnfsd's service, and answers commands
+//! on the control socket, applying changes at once; `reload` and SIGHUP
+//! reread the config file.
 
 const std = @import("std");
 const Io = std.Io;
@@ -11,6 +12,8 @@ const exports = libnfsd.exports;
 const cli = @import("cli.zig");
 const ephemeral = @import("ephemeral.zig");
 const dbm = @import("db.zig");
+const config_file = @import("config.zig");
+const durable = @import("durable.zig");
 const commands = @import("commands.zig");
 const control = @import("control.zig");
 const activity_ = @import("activity.zig");
@@ -22,6 +25,7 @@ pub fn serve(
     arena: std.mem.Allocator,
     invocation: cli.Invocation,
     db: *dbm.Db,
+    config_path: []const u8,
     socket_path: []const u8,
     stderr: *Io.Writer,
 ) !u8 {
@@ -55,7 +59,7 @@ pub fn serve(
             try stderr.writeAll("znfsd: --run-as needs root\n");
             return 2;
         }
-        drop = Drop.init(arena, user, db.path, socket_path) catch {
+        drop = Drop.init(io, arena, user, db.path, config_path, socket_path) catch {
             try stderr.print("znfsd: --run-as {s}: no such user\n", .{user});
             return 2;
         };
@@ -101,6 +105,7 @@ pub fn serve(
         .io = io,
         .gpa = gpa,
         .db = db,
+        .config_path = config_path,
         .tables = .init(gpa),
         .ephemeral_rules = rules.items,
         .ephemeral_groups = groups.items,
@@ -191,6 +196,7 @@ pub fn serve(
     var signals = posix.sigemptyset();
     posix.sigaddset(&signals, .INT);
     posix.sigaddset(&signals, .TERM);
+    posix.sigaddset(&signals, .HUP);
     posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
 
     if (drop) |*dr| {
@@ -225,8 +231,14 @@ pub fn serve(
         try io.concurrent(web.serve, .{ io, gpa, w, d.provider() })
     else
         null;
+    // SIGHUP rereads the config file; the others stop.
     var signal: c_int = 0;
-    _ = std.c.sigwait(&signals, &signal);
+    while (true) {
+        _ = std.c.sigwait(&signals, &signal);
+        if (signal != @backingInt(posix.SIG.HUP)) break;
+        _ = d.reload(stderr) catch {};
+        stderr.flush() catch {};
+    }
     if (monitor) |*m| m.cancel(io) catch {};
     notifier.cancel(io);
     _ = controller.cancel(io) catch {};
@@ -249,6 +261,9 @@ const Daemon = struct {
     io: Io,
     gpa: std.mem.Allocator,
     db: *dbm.Db,
+    config_path: []const u8,
+    /// Held by commands and reloads, so they apply one at a time.
+    mutex: Io.Mutex = .init,
     /// Every table built, kept until exit: requests may still be reading
     /// a replaced one.
     tables: std.heap.ArenaAllocator,
@@ -266,16 +281,13 @@ const Daemon = struct {
     table: *const exports.Table,
     activity: activity_.Activity,
 
-    /// Builds the table: stored rules, groups, and maps, with ephemeral ones
-    /// laid over them by path and client, and by name.
+    /// Builds the table: the config file's rules, groups, and maps, with
+    /// ephemeral ones laid over them by path and client, and by name.
+    /// Reports a bad config file to `err`.
     fn build(d: *Daemon, err: *Io.Writer) !*const exports.Table {
         const arena = d.tables.allocator();
-        const stored = d.db.table(arena) catch |e| {
-            if (e == error.Sqlite) {
-                err.print("znfsd: database: {s}\n", .{d.db.errorMessage()}) catch {};
-            } else err.print("znfsd: database: a stored rule is invalid: {t}\n", .{e}) catch {};
-            return e;
-        };
+        const cfg = try config_file.read(d.io, arena, d.config_path, err) orelse return error.BadConfig;
+        const stored = try cfg.load(arena);
         const table = try arena.create(exports.Table);
         table.* = .{};
         var it = stored.groups.iterator();
@@ -342,8 +354,37 @@ const Daemon = struct {
         return .{ .ptr = d, .handle = handle };
     }
 
+    /// Puts the table into force.
+    fn apply(d: *Daemon, table: *const exports.Table) void {
+        d.mount.setTable(table);
+        d.nfs.setTable(table);
+        @atomicStore(*const exports.Table, &d.table, table, .release);
+    }
+
+    /// Rereads the config file and puts it into force; a bad one is
+    /// reported to `err` and changes nothing.
+    fn reload(d: *Daemon, err: *Io.Writer) !u8 {
+        try d.mutex.lock(d.io);
+        defer d.mutex.unlock(d.io);
+        return d.reloadLocked(err);
+    }
+
+    fn reloadLocked(d: *Daemon, err: *Io.Writer) !u8 {
+        const table = d.build(err) catch |e| switch (e) {
+            error.BadConfig => {
+                try err.print("znfsd: {s}: not reloaded; the rules in force stay\n", .{d.config_path});
+                return 1;
+            },
+            else => return e,
+        };
+        d.apply(table);
+        return 0;
+    }
+
     fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) u8 {
         const d: *Daemon = @ptrCast(@alignCast(ptr));
+        d.mutex.lock(d.io) catch return 1;
+        defer d.mutex.unlock(d.io);
         return d.command(arena, words, out, err) catch |e| {
             if (e == error.Sqlite) {
                 err.print("znfsd: database: {s}\n", .{d.db.errorMessage()}) catch {};
@@ -363,6 +404,10 @@ const Daemon = struct {
                 _ = std.c.kill(std.c.getpid(), .TERM);
                 return 0;
             },
+            .reload => {
+                if (c.args.len > 0) return usage(err, "reload");
+                return d.reloadLocked(err);
+            },
             .activity => {
                 if (c.args.len > 0) return usage(err, "activity");
                 try writeSnapshot(d, arena, out);
@@ -372,6 +417,8 @@ const Daemon = struct {
             .lock => return d.lockCommand(arena, c.verb.?, c.args, out, err),
             .@"export", .group, .mount, .map => {
                 const ctx: commands.Context = .{
+                    .io = d.io,
+                    .config = d.config_path,
                     .db = d.db,
                     .arena = arena,
                     .out = out,
@@ -386,12 +433,9 @@ const Daemon = struct {
                         if (c.args.len > 1) try d.mount.unmount(d.io, c.args[0], c.args[1]) else try d.mount.unmountAll(d.io, c.args[0]);
                         if (c.args.len == 1 or try commands.idle(ctx, c.args[0])) try d.nsm.forget(d.io, c.args[0]);
                     },
-                    else => {
-                        const table = d.build(err) catch return 1;
-                        d.mount.setTable(table);
-                        d.nfs.setTable(table);
-                        @atomicStore(*const exports.Table, &d.table, table, .release);
-                    },
+                    // The file as written, hand edits since the last reload
+                    // included.
+                    else => return d.reloadLocked(err),
                 }
                 return 0;
             },
@@ -475,22 +519,26 @@ const Started = struct {
 
 /// Dropping root for --run-as: the user, and what must become theirs first.
 const Drop = struct {
+    io: Io,
     name: [:0]const u8,
     uid: u32,
     gid: u32,
     db_path: []const u8,
+    config_path: []const u8,
     socket_path: []const u8,
     nfs: ?*libnfsd.nfs.Nfs = null,
 
-    fn init(arena: std.mem.Allocator, user: []const u8, db_path: []const u8, socket_path: []const u8) !Drop {
+    fn init(io: Io, arena: std.mem.Allocator, user: []const u8, db_path: []const u8, config_path: []const u8, socket_path: []const u8) !Drop {
         const name = try arena.dupeSentinel(u8, user, 0);
         const pw = std.c.getpwnam(name) orelse return error.NoSuchUser;
-        return .{ .name = name, .uid = pw.uid, .gid = pw.gid, .db_path = db_path, .socket_path = socket_path };
+        return .{ .io = io, .name = name, .uid = pw.uid, .gid = pw.gid, .db_path = db_path, .config_path = config_path, .socket_path = socket_path };
     }
 
     fn apply(d: *Drop, diag: *libnfsd.service.Diagnostic) bool {
-        // The database's directory and files, and the control socket.
+        // The database's directory and files, the config file and its
+        // directory, which commands edit, and the control socket.
         if (!d.giveDatabase(diag)) return false;
+        if (!d.giveFile(d.config_path, "--config", diag)) return false;
         var buf: [libnfsd.sys.max_path + 1]u8 = undefined;
         if (std.fmt.bufPrintSentinel(&buf, "{s}", .{d.socket_path}, 0)) |z| {
             _ = std.c.fchownat(std.c.AT.FDCWD, z, d.uid, d.gid, std.c.AT.SYMLINK_NOFOLLOW);
@@ -514,7 +562,6 @@ const Drop = struct {
     fn giveDatabase(d: *const Drop, diag: *libnfsd.service.Diagnostic) bool {
         const sys = libnfsd.sys;
         const dir_path = std.fs.path.dirname(d.db_path) orelse ".";
-        const base = std.fs.path.basename(d.db_path);
         var buf: [sys.max_path + 1]u8 = undefined;
         const dir_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{dir_path}, 0) catch return d.refuse(diag, dir_path, "too long");
         var dir: sys.Fd = undefined;
@@ -523,7 +570,7 @@ const Drop = struct {
         var attr: sys.Attr = undefined;
         if (sys.fstat(dir, &attr) != .SUCCESS) return d.refuse(diag, dir_path, "can't be read");
         if (attr.uid != d.uid) {
-            if (!onlyDatabase(dir, base)) return d.refuse(diag, dir_path, "holds more than the database; give --db a directory of its own");
+            if (!d.onlyOurs(dir)) return d.refuse(diag, dir_path, "holds more than znfsd's files; give --db a directory of its own");
             if (sys.chownFd(dir, d.uid, d.gid) != .SUCCESS) return d.refuse(diag, dir_path, "can't be given to the user");
         }
         for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
@@ -542,21 +589,55 @@ const Drop = struct {
         return true;
     }
 
-    /// Whether the directory at `dir` holds only the database `base`.
-    fn onlyDatabase(dir: libnfsd.sys.Fd, base: []const u8) bool {
+    /// Gives the user the file at `path`, and its directory, made if
+    /// there's none, unless it holds anything else; refuses links.
+    fn giveFile(d: *const Drop, path: []const u8, option: []const u8, diag: *libnfsd.service.Diagnostic) bool {
+        var buf: [2 * libnfsd.sys.max_path + 64]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        var why: durable.Diagnostic = .{};
+        var file = durable.File.open(d.io, fba.allocator(), path, .create, &why) catch {
+            diag.set("--run-as {s}: {s}", .{ d.name, why.message() });
+            return false;
+        };
+        defer file.close();
+        var attr: libnfsd.sys.Attr = undefined;
+        if (libnfsd.sys.fstat(file.dir, &attr) != .SUCCESS) return d.refuse(diag, path, "can't be read");
+        if (attr.uid != d.uid) {
+            if (!d.onlyOurs(file.dir)) {
+                diag.set("--run-as {s}: {s}'s directory holds more than znfsd's files; give {s} a directory of its own", .{ d.name, path, option });
+                return false;
+            }
+            if (libnfsd.sys.chownFd(file.dir, d.uid, d.gid) != .SUCCESS) return d.refuse(diag, path, "'s directory can't be given to the user");
+        }
+        file.give(d.uid, d.gid, &why) catch {
+            diag.set("--run-as {s}: {s}", .{ d.name, why.message() });
+            return false;
+        };
+        return true;
+    }
+
+    /// Whether the directory at `dir` holds only znfsd's files: the
+    /// database's and the config file, with its temporary files.
+    fn onlyOurs(d: *const Drop, dir: libnfsd.sys.Fd) bool {
         const sys = libnfsd.sys;
         const copy = std.c.dup(dir);
         if (copy < 0) return false;
         var reader: sys.DirReader = undefined;
         if (sys.DirReader.fromFd(copy, &reader) != .SUCCESS) return false;
         defer reader.close();
+        const db_base = std.fs.path.basename(d.db_path);
+        const config_base = std.fs.path.basename(d.config_path);
         while (reader.next()) |entry| {
             const name = entry.name;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (!std.mem.startsWith(u8, name, base)) return false;
-            const suffix = name[base.len..];
-            for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |s| {
-                if (std.mem.eql(u8, suffix, s)) break;
+            if (std.mem.startsWith(u8, name, config_base)) {
+                const rest = name[config_base.len..];
+                if (rest.len == 0 or std.mem.startsWith(u8, rest, ".tmp-")) continue;
+            }
+            if (!std.mem.startsWith(u8, name, db_base)) return false;
+            const suffix = name[db_base.len..];
+            for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |x| {
+                if (std.mem.eql(u8, suffix, x)) break;
             } else return false;
         }
         return true;
@@ -672,7 +753,7 @@ test "a second serve leaves the running daemon's state alone" {
     var err_buf: [256]u8 = undefined;
     var err: Io.Writer = .fixed(&err_buf);
     const invocation = try cli.parse(arena, &.{ "serve", "--no-portmap" });
-    try testing.expectEqual(1, try serve(io, testing.allocator, arena, invocation, &db, socket_path, &err));
+    try testing.expectEqual(1, try serve(io, testing.allocator, arena, invocation, &db, try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir}), socket_path, &err));
     try testing.expectStringStartsWith(err.buffered(), "znfsd: another znfsd is running");
     try testing.expectEqual(3, try db.advanceNsmState());
     try testing.expectEqual(1, (try db.monitors(arena)).len);
@@ -739,4 +820,76 @@ test "hosts told of a restart stay stored until the grace period ends" {
     nlm.grace_end.store(0, .monotonic);
     notifier.await(io);
     try testing.expectEqual(0, (try db.monitors(arena)).len);
+}
+
+test "reload and commands put the config file in force; a bad one changes nothing" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db: dbm.Db = try .open(try std.fmt.allocPrintSentinel(arena, "{s}/znfsd.db", .{dir}, 0));
+    defer db.close();
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "export {s} * ro\n", .{dir}) });
+
+    const empty: exports.Table = .{};
+    var files: libnfsd.files.Files = .init(testing.allocator);
+    defer files.deinit();
+    var mount: libnfsd.mount.Mount = .init(testing.allocator, &empty, &files);
+    defer mount.deinit();
+    var nfs: libnfsd.nfs.Nfs = .init(testing.allocator, &empty, &files, @splat(0));
+    const maps: std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty;
+    var d: Daemon = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .db = &db,
+        .config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir}),
+        .tables = .init(testing.allocator),
+        .ephemeral_rules = &.{},
+        .ephemeral_groups = &.{},
+        .ephemeral_maps = &maps,
+        .maps_enabled = true,
+        .mount = &mount,
+        .nfs = &nfs,
+        .files = &files,
+        .nlm = undefined,
+        .nsm = undefined,
+        .table = &empty,
+        .activity = .init(testing.allocator, io),
+    };
+    defer d.activity.deinit();
+    defer d.tables.deinit();
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    try testing.expectEqual(0, try d.reload(&err.writer));
+    try testing.expectEqual(1, d.table.rules.len);
+    try testing.expect(d.table.rules[0].options.read_only);
+    try testing.expectEqual(d.table, nfs.table);
+
+    // A bad file is refused, and the rules in force stay.
+    const before = d.table;
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "export {s} * ro\nexport {s} * skynet\n", .{ dir, dir }) });
+    try testing.expectEqual(1, Daemon.handle(&d, arena, &.{"reload"}, &out.writer, &err.writer));
+    try testing.expectEqual(before, d.table);
+    try testing.expect(std.mem.indexOf(u8, err.written(), "znfsd.conf:2: skynet: not rw, ro") != null);
+    try testing.expect(std.mem.indexOf(u8, err.written(), "not reloaded; the rules in force stay") != null);
+    // Commands refuse to edit it.
+    try testing.expectEqual(1, Daemon.handle(&d, arena, &.{ "export", "add", dir, "10.0.0.0/8" }, &out.writer, &err.writer));
+    try testing.expectEqual(before, d.table);
+
+    // Fixed by hand and reloaded; then a command applies at once, to the
+    // file as it is.
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\n", .{dir}) });
+    try testing.expectEqual(0, Daemon.handle(&d, arena, &.{"reload"}, &out.writer, &err.writer));
+    try testing.expect(!d.table.rules[0].options.read_only);
+    try testing.expectEqual(0, Daemon.handle(&d, arena, &.{ "export", "add", dir, "10.0.0.0/8", "ro" }, &out.writer, &err.writer));
+    try testing.expectEqual(2, d.table.rules.len);
+    try testing.expectEqual(d.table, mount.table);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ dir, dir }),
+        try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited),
+    );
 }
