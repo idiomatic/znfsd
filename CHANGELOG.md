@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* WRITE replies carry no pre-op attributes, as Linux's server sends none: they were the handle's lookup, taken before the write, so with WRITEs in flight together they needn't have been the file's state just before this one, as RFC 1813 asks
 * FSINFO prefers 64 KiB writes (`wtpref`), keeping 1 MiB as the most, so macOS clients asking for 1 MiB write at 64 KiB and skip their client's stall: 1 GiB in about 3 s rather than 207 s from a macOS 27.2 VM. Linux clients without a `wsize` now write 64 KiB too, as fast in tests but at about twice the server's CPU; `wsize=1048576` keeps 1 MiB. Windows is unchanged
 * The README mounts macOS with `wsize=65536`, not 1 MiB: macOS's client stalls for seconds at a time waiting for network buffers when its WRITEs pass 128 KiB, against any server, so 1 MiB writes ran 5 MiB/s from a macOS 27.2 VM and 64 KiB ones 200–470 MiB/s
 * READ reads file data straight into its reply, rather than into a buffer of its own allocated per call and then copied, using about 40% less CPU per GiB read (in-process, 1 MiB READs on macOS); a READ larger than its reply's room is cut to whole words that fit

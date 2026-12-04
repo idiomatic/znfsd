@@ -1044,9 +1044,12 @@ const Request = struct {
             .dir => .isdir,
             else => .inval,
         };
+        // No pre-op attributes, as Linux's server sends none: the handle's
+        // lookup isn't atomic with the write, so with WRITEs in flight
+        // together it needn't be the file's state just before this one.
         if (fail) |st| {
             try r.status(st);
-            return r.wccData(f.attr, f.attr);
+            return r.wccData(null, f.attr);
         }
         const n = @min(count, data.len);
         var fd: sys.Fd = undefined;
@@ -1059,7 +1062,7 @@ const Request = struct {
             sys.closeFd(fd);
         }
         try r.status(.fromErrno(e));
-        try r.wccData(f.attr, if (e == .SUCCESS) post else null);
+        try r.wccData(null, if (e == .SUCCESS) post else null);
         if (e != .SUCCESS) return;
         try r.e.u32_(@intCast(n));
         try r.e.enumeration(if (stable == .unstable) StableHow.unstable else StableHow.file_sync);
@@ -2361,8 +2364,7 @@ test "create, write, set attributes, rename, link, and remove" {
     try e.u32_(0); // UNSTABLE
     try e.opaque_("perihelion");
     var d = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.write), a.bytes()));
-    _ = try d.boolean();
-    _ = try d.fixedOpaque(24);
+    try testing.expect(!try d.boolean()); // no pre-op attributes
     try testing.expect(try d.boolean());
     _ = try d.fixedOpaque(84);
     try testing.expectEqual(5, try d.u32_());
@@ -2376,7 +2378,7 @@ test "create, write, set attributes, rename, link, and remove" {
     try e.u32_(1);
     try e.opaque_("perihelion");
     d = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.write), a.bytes()));
-    _ = try d.fixedOpaque(4 + 24 + 4 + 84 + 4);
+    _ = try d.fixedOpaque(4 + 4 + 84 + 4);
     try testing.expectEqual(2, try d.u32_());
     e = a.start(art);
     try e.u64_(0);
@@ -2951,6 +2953,29 @@ test "read-only exports refuse writes" {
     try e.u32_(2);
     try e.opaque_("x");
     _ = try expectStatus(.rofs, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+}
+
+test "WRITE replies carry post-op attributes but no pre-op ones, written or refused" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    const hal = (try f.lookup(root, "hal")).ok;
+    var a: Args = .{};
+    for ([_]bool{ false, true }) |read_only| {
+        f.rules[0].options.read_only = read_only;
+        const e = a.start(hal);
+        try e.u64_(0);
+        try e.u32_(1);
+        try e.u32_(2); // FILE_SYNC
+        try e.opaque_("x");
+        var d = try expectStatus(if (read_only) .rofs else .ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+        try testing.expect(!try d.boolean());
+        try testing.expect(try d.boolean());
+        try testing.expectEqual(@backingInt(Ftype.reg), try d.u32_());
+        _ = try d.fixedOpaque(80);
+        if (!read_only) try testing.expectEqual(1, try d.u32_());
+    }
 }
 
 test "access follows mode bits, squashing, and read-only exports" {
