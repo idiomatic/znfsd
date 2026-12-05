@@ -1357,6 +1357,21 @@ test "a restart notice from a shared address keeps its neighbors' locks" {
     try testing.expect(f.status.hosts.contains(.{ .name = "art", .address = "127.0.0.1" }));
 }
 
+test "a restart notice from an address with one monitored name releases it, whatever name it gives" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.status.rebooted = f.nlm.rebooted();
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    // art's lock manager and statd name it differently.
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try notifyFrom(&f, ctx, "hal9000.example.com");
+    try testing.expect(!try f.locks.hostHolds(io, "art"));
+    try testing.expectEqual(0, f.status.hosts.count());
+}
+
 test "limits refuse with denied_nolocks" {
     const io = testing.io;
     var f: Fixture = undefined;

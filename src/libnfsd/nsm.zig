@@ -64,7 +64,8 @@ pub const Store = struct {
     forget: *const fn (ptr: *anyopaque, key: []const u8) void,
 };
 
-/// Called when a client host reports it restarted, so its locks go.
+/// Called when a client host reports it restarted, so its locks go; it
+/// unmonitors the host once it holds none, as only it knows when.
 pub const Rebooted = struct {
     ptr: *anyopaque,
     /// `address`: where it called from, as `addressText` writes it.
@@ -265,9 +266,12 @@ pub const Nsm = struct {
                     }
                     if (at_address == 1 and names.items.len == 0) try names.append(n.gpa, try n.gpa.dupe(u8, only.?.name));
                 }
+                // `rebooted` unmonitors what it releases, as it sees fit: a
+                // host locking again since stays monitored.
                 for (names.items) |name| {
-                    if (n.rebooted) |r| r.call(r.ptr, ctx.io, name, from);
-                    try n.unmonitor(ctx.io, .{ .name = name, .address = from });
+                    if (n.rebooted) |r| {
+                        r.call(r.ptr, ctx.io, name, from);
+                    } else try n.unmonitor(ctx.io, .{ .name = name, .address = from });
                 }
             },
             _ => return .proc_unavail,
@@ -392,17 +396,19 @@ test "monitor, and release a host that reports a restart" {
     var n: Nsm = .init(testing.allocator, 3);
     defer n.deinit();
     const Seen = struct {
+        nsm: *Nsm,
         last: [32]u8 = undefined,
         last_len: usize = 0,
         count: usize = 0,
-        fn call(ptr: *anyopaque, _: Io, name: []const u8, _: []const u8) void {
+        fn call(ptr: *anyopaque, io_: Io, name: []const u8, address: []const u8) void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             @memcpy(s.last[0..name.len], name);
             s.last_len = name.len;
             s.count += 1;
+            s.nsm.unmonitor(io_, .{ .name = name, .address = address }) catch {};
         }
     };
-    var seen: Seen = .{};
+    var seen: Seen = .{ .nsm = &n };
     n.rebooted = .{ .ptr = &seen, .call = Seen.call };
     try n.monitor(io, "art", try .parse("192.168.213.11", 0));
     try n.monitor(io, "hal", try .parse("192.168.213.12", 0));
@@ -428,17 +434,19 @@ test "a restart notice from a shared address releases only the names it gives" {
     var n: Nsm = .init(testing.allocator, 3);
     defer n.deinit();
     const Seen = struct {
+        nsm: *Nsm,
         names: [4][16]u8 = undefined,
         lens: [4]usize = undefined,
         count: usize = 0,
-        fn call(ptr: *anyopaque, _: Io, name: []const u8, _: []const u8) void {
+        fn call(ptr: *anyopaque, io_: Io, name: []const u8, address: []const u8) void {
             const s: *@This() = @ptrCast(@alignCast(ptr));
             @memcpy(s.names[s.count][0..name.len], name);
             s.lens[s.count] = name.len;
             s.count += 1;
+            s.nsm.unmonitor(io_, .{ .name = name, .address = address }) catch {};
         }
     };
-    var seen: Seen = .{};
+    var seen: Seen = .{ .nsm = &n };
     n.rebooted = .{ .ptr = &seen, .call = Seen.call };
     const nat: net.IpAddress = try .parse("192.168.213.1", 0);
     try n.monitor(io, "art", nat);
@@ -460,6 +468,37 @@ test "a restart notice from a shared address releases only the names it gives" {
     try testing.expectEqual(1, seen.count);
     try testing.expectEqualStrings("art", seen.names[0][0..seen.lens[0]]);
     try testing.expectEqual(2, n.hosts.count());
+}
+
+/// Sends SM_NOTIFY giving `name` from `from` to `n`.
+fn notifyFrom(n: *Nsm, from: net.IpAddress, name: []const u8) !void {
+    var args: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(name);
+    try xdr.Encoder.init(&w).u32_(5);
+    var out: [64]u8 = undefined;
+    var results: Io.Writer = .fixed(&out);
+    const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = .udp };
+    const c: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.notify), .cred = .none, .verf = .none, .args = w.buffered() };
+    try testing.expectEqual(rpc.Reply.success, n.handleCall(ctx, c, &results));
+}
+
+test "a host monitored again while its restart is handled stays monitored" {
+    const io = testing.io;
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    // art locks again, so is monitored again, as its old locks go.
+    const Relocked = struct {
+        fn call(ptr: *anyopaque, io_: Io, name: []const u8, address: []const u8) void {
+            const s: *Nsm = @ptrCast(@alignCast(ptr));
+            s.unmonitor(io_, .{ .name = name, .address = address }) catch {};
+            s.monitor(io_, name, net.IpAddress.parse(address, 0) catch unreachable) catch {};
+        }
+    };
+    n.rebooted = .{ .ptr = &n, .call = Relocked.call };
+    try n.monitor(io, "art", try .parse("192.168.213.11", 0));
+    try notifyFrom(&n, try .parse("192.168.213.11", 800), "art");
+    try testing.expect(n.hosts.contains(.{ .name = "art", .address = "192.168.213.11" }));
 }
 
 test "names of one host" {

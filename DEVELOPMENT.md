@@ -276,7 +276,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### Medium
 
-* **SM_NOTIFY can unmonitor a host that just locked again** (inferred race): the handler unmonitors again after `rebooted`, outside `monitoring` ([nsm.zig:268](src/libnfsd/nsm.zig:268)). Unmonitor there only without `rebooted`.
 * **One admitted host can starve every client's callbacks:** `max_callbacks` (64) is global, and a callback to a host whose portmapper stays silent holds a slot about 4 s, so about 16 `TEST_MSG` a second drop every other `_RES` and grant, and log a warning each ([nlm.zig:381](src/libnfsd/nlm.zig:381), [callback.zig:123](src/libnfsd/callback.zig:123)). Cap per peer, remember silent hosts about 30 s, and rate-limit the warning.
 * **State-file rewrites are larger and more frequent than the Limit says:** UNLOCK drops a host at once, so each LOCK from it rewrites every host (50.7 MB with 16384 long names; about 450 ms per LOCK in ReleaseSafe), under NSM's mutex and `monitoring`, stalling all lock service; 2944 /64s suffice ([state.zig:197](src/znfsd/state.zig:197)). Clear a dropped mark without writing, write outside the locks, and consider a file per host, as Linux's `statd` does.
 
@@ -291,7 +290,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
 * **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
 * **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
-* **Tests and tools:** no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
+* **Tests and tools:** dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
 
 ## Documentation findings
 
