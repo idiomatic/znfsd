@@ -227,7 +227,7 @@ Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the re
 
 ### Directory changes and new files
 
-Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory before the reply, RENAME both when they differ, as RFC 1813 §1.6 requires. CREATE and MKDIR sync the new file or directory first; MKDIR's is made owner-readable until its mode is set, so it opens. CREATE UNCHECKED of an existing file syncs only its truncation; a retransmitted EXCLUSIVE CREATE syncs its directory again. A new link, device, or FIFO, and LINK's file, can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the caller may lack read permission), so it reaches storage with its directory's sync, which journaling file systems carry.
+Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory before the reply, RENAME both when they differ, as RFC 1813 §1.6 requires. The directory is opened for lookups only (`O_PATH`, `O_SEARCH`), so its write and search permission suffice, as with Linux's server, without read (0300); macOS syncs that descriptor, but Linux's `fsync` refuses `O_PATH`, so there it's opened again for reading to sync it, as the caller, else as the server, as only the sync needs it, else, lacking read too, its file system is synced, as for SETATTR's links (below). CREATE and MKDIR sync the new file or directory first; MKDIR's is made owner-readable until its mode is set, so it opens. CREATE UNCHECKED of an existing file syncs only its truncation; a retransmitted EXCLUSIVE CREATE syncs its directory again. A new link, device, or FIFO, and LINK's file, can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the caller may lack read permission), so it reaches storage with its directory's sync, which journaling file systems carry.
 
 ### Attribute changes
 
@@ -397,7 +397,7 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 | Concern | Linux | macOS |
 | --- | --- | --- |
 | Link-free opens | `openat2` with `RESOLVE_NO_SYMLINKS` | `O_NOFOLLOW_ANY` |
-| Search-only directories | `O_PATH` | `O_SEARCH` |
+| Search-only directories | `O_PATH`, opened again for reading to sync | `O_SEARCH`, synced as is |
 | Acting as callers | per-thread `setfsuid`, `setfsgid`, `setgroups`, `capset` | `pthread_setugid_np` |
 | Mode changes | `fchmodat2` | `fchmodat` |
 | Flushing a file | `fsync` | `F_FULLFSYNC`, falling back to `fsync`, as `fsync` stops at the drive's cache |

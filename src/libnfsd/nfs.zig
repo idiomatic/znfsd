@@ -1157,6 +1157,7 @@ const Request = struct {
     /// REMOVE, RMDIR, RENAME, or LINK, opened and checked for changes.
     const Where = struct {
         dir: Found,
+        /// Open for lookups only (`openDirSafe`).
         fd: sys.Fd,
         name: [:0]const u8,
         name_buf: [max_name + 1]u8,
@@ -1177,9 +1178,17 @@ const Request = struct {
         }
 
         /// Flushes the directory's entries to stable storage, as RFC 1813
-        /// asks of every change before its reply.
-        fn sync(w: *const Where) sys.E {
-            return sys.sync(w.fd);
+        /// asks of every change before its reply: as the caller, else,
+        /// lacking read permission (Linux), as the server, as only the
+        /// sync needs it, and failing that through its file system.
+        fn sync(w: *const Where) sys.ResumeError!sys.E {
+            const e = sys.syncDir(w.fd);
+            if (e != .ACCES) return e;
+            const caller = sys.pause();
+            var again = sys.syncDir(w.fd);
+            if (again == .ACCES) again = sys.syncFileSystem(w.fd);
+            try sys.@"resume"(caller);
+            return again;
         }
     };
 
@@ -1209,7 +1218,9 @@ const Request = struct {
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return fail(.exist, dir.attr);
         if (!validName(name)) return fail(.inval, dir.attr);
         var now: sys.Attr = undefined;
-        const e = sys.openVerified(dir.path, .{ .DIRECTORY = true }, dir.handle.inode, &w.fd, &now);
+        // For lookups only, so a directory the caller may write and search
+        // but not list (0300) serves, as with Linux's server.
+        const e = sys.openDirVerified(dir.path, dir.handle.inode, &w.fd, &now);
         if (e != .SUCCESS) return fail(.fromErrno(e), dir.attr);
         @memcpy(w.name_buf[0..name.len], name);
         w.name_buf[name.len] = 0;
@@ -1272,12 +1283,12 @@ const Request = struct {
         switch (how) {
             .unchecked => |*s| {
                 r.inward(s);
-                const e = r.createNew(&w, s.*);
+                const e = try r.createNew(&w, s.*);
                 return r.made(&w, if (e == .EXIST) try r.truncateExisting(&w, s.size) else e);
             },
             .guarded => |*s| {
                 r.inward(s);
-                return r.made(&w, r.createNew(&w, s.*));
+                return r.made(&w, try r.createNew(&w, s.*));
             },
             .exclusive => |verf| return r.createExclusive(&w, verf),
         }
@@ -1314,14 +1325,14 @@ const Request = struct {
 
     /// Creates a new regular file, applies `s`, and flushes the file and
     /// its directory.
-    fn createNew(r: *Request, w: *const Where, s: Sattr) sys.E {
+    fn createNew(r: *Request, w: *const Where, s: Sattr) sys.ResumeError!sys.E {
         var fd: sys.Fd = undefined;
         var e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
         if (e != .SUCCESS) return e;
         e = r.settleFile(w, fd, s);
         if (e == .SUCCESS) e = sys.sync(fd);
         sys.closeFd(fd);
-        return if (e == .SUCCESS) w.sync() else e;
+        return if (e == .SUCCESS) try w.sync() else e;
     }
 
     /// Applies `s` to the regular file just created at `fd`.
@@ -1348,7 +1359,7 @@ const Request = struct {
             if (sys.statAt(w.fd, w.name, &existing) == .SUCCESS and
                 existing.atime.sec == atime.sec and existing.mtime.sec == mtime.sec)
             {
-                return r.made(w, w.sync());
+                return r.made(w, try w.sync());
             }
         }
         if (e == .SUCCESS) {
@@ -1356,7 +1367,7 @@ const Request = struct {
             if (e == .SUCCESS) e = r.settle(w, .{}, .reg);
             if (e == .SUCCESS) e = sys.sync(fd);
             sys.closeFd(fd);
-            if (e == .SUCCESS) e = w.sync();
+            if (e == .SUCCESS) e = try w.sync();
         }
         return r.made(w, e);
     }
@@ -1381,7 +1392,7 @@ const Request = struct {
         e = r.settle(&w, s, .dir);
         if (e == .SUCCESS) e = sys.sync(fd);
         sys.closeFd(fd);
-        if (e == .SUCCESS) e = w.sync();
+        if (e == .SUCCESS) e = try w.sync();
         return r.made(&w, e);
     }
 
@@ -1404,7 +1415,7 @@ const Request = struct {
         var e = sys.symlinkIn(target, w.fd, w.name);
         if (e == .SUCCESS) e = r.settle(&w, s, .lnk);
         // A link can't be opened to flush; the directory's sync carries it.
-        if (e == .SUCCESS) e = w.sync();
+        if (e == .SUCCESS) e = try w.sync();
         return r.made(&w, e);
     }
 
@@ -1449,7 +1460,7 @@ const Request = struct {
         if (e == .SUCCESS) e = r.settle(&w, s, k);
         // Opening a device or FIFO can have effects, so the directory's
         // sync carries the new node.
-        if (e == .SUCCESS) e = w.sync();
+        if (e == .SUCCESS) e = try w.sync();
         return r.made(&w, e);
     }
 
@@ -1468,8 +1479,8 @@ const Request = struct {
     }
 
     /// `e`, or once a change to `w`'s directory succeeded, its sync's.
-    fn synced(w: *const Where, e: sys.E) sys.E {
-        return if (e == .SUCCESS) w.sync() else e;
+    fn synced(w: *const Where, e: sys.E) sys.ResumeError!sys.E {
+        return if (e == .SUCCESS) try w.sync() else e;
     }
 
     fn remove(r: *Request) Error!void {
@@ -1488,7 +1499,7 @@ const Request = struct {
         else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
             .acces
         else
-            .fromErrno(synced(&w, sys.unlinkIn(w.fd, w.name)));
+            .fromErrno(try synced(&w, sys.unlinkIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1515,7 +1526,7 @@ const Request = struct {
         else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
             .acces
         else
-            .fromErrno(synced(&w, sys.rmdirIn(w.fd, w.name)));
+            .fromErrno(try synced(&w, sys.rmdirIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1569,8 +1580,8 @@ const Request = struct {
                     try r.n.files.remember(r.ctx.io, h, new);
             };
             // Both directories, the target's only when it's another.
-            e = from.sync();
-            if (e == .SUCCESS and (from.dir.attr.dev != to.dir.attr.dev or from.dir.attr.ino != to.dir.attr.ino)) e = to.sync();
+            e = try from.sync();
+            if (e == .SUCCESS and (from.dir.attr.dev != to.dir.attr.dev or from.dir.attr.ino != to.dir.attr.ino)) e = try to.sync();
             st = .fromErrno(e);
         }
         try r.status(st);
@@ -1618,7 +1629,7 @@ const Request = struct {
                 // a FIFO, or unreadable, none safely opened to flush its
                 // link count, which a journaling file system commits with
                 // the entry (inferred).
-                st = .fromErrno(synced(&w, sys.linkIn(parent.fd, parent.name, w.fd, w.name)));
+                st = .fromErrno(try synced(&w, sys.linkIn(parent.fd, parent.name, w.fd, w.name)));
                 sys.closeFd(parent.fd);
             }
         }
@@ -2816,6 +2827,69 @@ test "SETATTR and COMMIT sync a program while it runs" {
     try e.u64_(0);
     try e.u32_(0);
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.commit), a.bytes()));
+}
+
+test "directory changes need only write and search permission on the directory" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    const nfs = f.nfs.program();
+    try f.tmp.dir.createDirPath(io, "share/w");
+    if (sys.isRoot()) {
+        // Root reads any directory, so act as a caller who can't.
+        var buf: [sys.max_path + 1]u8 = undefined;
+        for ([_][]const u8{ "", "/w" }) |sub| {
+            const z = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.root, sub }, 0);
+            try testing.expectEqual(sys.E.SUCCESS, sys.chownIn(std.c.AT.FDCWD, z, 1000, 1000));
+        }
+        f.uid = 1000;
+        f.gid = 1000;
+    }
+    const root = try f.rootHandle();
+    const w = (try f.lookup(root, "w")).ok;
+    // Its owner may add and remove entries but not list them.
+    try f.tmp.dir.setFilePermissions(io, "share/w", .fromMode(0o300), .{});
+    defer f.tmp.dir.setFilePermissions(io, "share/w", .fromMode(0o700), .{}) catch {};
+    sys.sync_log = .{};
+    defer sys.sync_log = .{};
+    var a: Args = .{};
+
+    var e = a.start(w);
+    try e.string("f");
+    try e.u32_(0); // UNCHECKED
+    try sattrMode(e, 0o644);
+    const file = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+    // The directory's sync went through, as the caller can't open it to read.
+    try testing.expect(sys.sync_log.count >= 2);
+    e = a.start(w);
+    try e.string("d");
+    try sattrMode(e, 0o755);
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+    e = a.start(w);
+    try e.string("s");
+    try sattrMode(e, null);
+    try e.string("f");
+    _ = try createdHandle(try f.call(nfs, @backingInt(Proc.symlink), a.bytes()));
+    e = a.start(file);
+    try e.opaque_(&w);
+    try e.string("h");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+    e = a.start(w);
+    try e.string("f");
+    try e.opaque_(&w);
+    try e.string("g");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
+    for ([_][]const u8{ "g", "h", "s" }) |name| {
+        e = a.start(w);
+        try e.string(name);
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.remove), a.bytes()));
+    }
+    sys.sync_log = .{};
+    e = a.start(w);
+    try e.string("d");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.rmdir), a.bytes()));
+    try testing.expectEqual(1, sys.sync_log.count);
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {

@@ -195,15 +195,24 @@ pub fn openSafe(path: [*:0]const u8, flags: c.O, mode: u32, fd: *Fd) E {
 /// it needs search permission, not read: `O_PATH` on Linux, `O_SEARCH` on
 /// macOS.
 pub fn openDirSafe(path: [*:0]const u8, fd: *Fd) E {
-    var o: c.O = .{ .DIRECTORY = true };
-    if (builtin.os.tag == .linux) {
-        o.PATH = true;
-    } else {
-        const O_EXEC: u32 = 0x40000000; // with O_DIRECTORY, O_SEARCH
-        o = @bitCast(@as(u32, @bitCast(o)) | O_EXEC);
-    }
-    return openSafe(path, o, 0, fd);
+    return openSafe(path, dir_search, 0, fd);
 }
+
+/// As `openDirSafe`, also checking it's still the directory with inode
+/// `ino`. Not `openVerified`, whose `O_NONBLOCK` `openat2` refuses with
+/// `O_PATH`.
+pub fn openDirVerified(path: [*:0]const u8, ino: u64, fd: *Fd, attr: *Attr) E {
+    const e = openDirSafe(path, fd);
+    if (e != .SUCCESS) return if (e == .LOOP) .STALE else e;
+    return verify(fd.*, ino, attr);
+}
+
+/// A directory opened for lookups and metadata only.
+const dir_search: c.O = if (builtin.os.tag == .linux)
+    .{ .DIRECTORY = true, .PATH = true }
+else
+    // O_EXEC with O_DIRECTORY: O_SEARCH.
+    @bitCast(@as(u32, @bitCast(c.O{ .DIRECTORY = true })) | 0x40000000);
 
 /// Opens `path` safely and checks it's still the file with inode `ino`.
 pub fn openVerified(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) E {
@@ -211,9 +220,14 @@ pub fn openVerified(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *A
     o.NONBLOCK = true; // FIFOs and devices mustn't block the open
     const e = openSafe(path, o, 0, fd);
     if (e != .SUCCESS) return if (e == .LOOP) .STALE else e;
-    const s = fstat(fd.*, attr);
+    return verify(fd.*, ino, attr);
+}
+
+/// Checks `fd` is still the file with inode `ino`, closing it if not.
+fn verify(fd: Fd, ino: u64, attr: *Attr) E {
+    const s = fstat(fd, attr);
     if (s != .SUCCESS or attr.ino != ino) {
-        closeFd(fd.*);
+        closeFd(fd);
         return if (s != .SUCCESS) s else .STALE;
     }
     return .SUCCESS;
@@ -307,6 +321,19 @@ pub fn sync(fd: Fd) E {
         if (c.fcntl(fd, F_FULLFSYNC) == 0) return .SUCCESS;
     }
     return check(c.fsync(fd));
+}
+
+/// Flushes the directory `dir`, opened for lookups only (`openDirSafe`),
+/// to stable storage. macOS syncs that descriptor; Linux refuses `O_PATH`
+/// (`EBADF`), so there it's opened again for reading, which needs read
+/// permission: `ACCES` without.
+pub fn syncDir(dir: Fd) E {
+    if (builtin.os.tag != .linux) return sync(dir);
+    var fd: Fd = undefined;
+    const e = openIn(dir, ".", .{ .DIRECTORY = true }, 0, &fd);
+    if (e != .SUCCESS) return e;
+    defer closeFd(fd);
+    return sync(fd);
 }
 
 /// Flushes the file system holding the directory `dir`, opened for lookups

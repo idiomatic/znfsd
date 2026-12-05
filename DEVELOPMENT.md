@@ -279,7 +279,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### Low
 
-* **Directory changes need read permission on the directory:** CREATE, REMOVE, RENAME, and the others open their directory for reading through `where` ([nfs.zig](src/libnfsd/nfs.zig)), so they fail in a write-and-search-only (0300) directory, where Linux's server succeeds. Open with `openDirSafe`, as `openParent` now does.
 
 ## Documentation findings
 
