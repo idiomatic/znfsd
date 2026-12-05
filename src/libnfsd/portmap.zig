@@ -196,6 +196,11 @@ pub const Server = struct {
                 try e.u32_(try s.getport(ctx.io, m.prog, m.vers, m.prot));
             },
             .dump => {
+                // A datagram's source can be forged, and a full table's
+                // DUMP is hundreds of times its call, so over UDP only
+                // loopback gets one; others ask over TCP, as `rpcinfo -p`
+                // does.
+                if (ctx.protocol == .udp and !isLocal(ctx.from)) return .none;
                 try s.mutex.lock(ctx.io);
                 defer s.mutex.unlock(ctx.io);
                 for (s.mappings.items) |entry| {
@@ -444,6 +449,25 @@ test "other local users can't unset or replace the superuser's mappings" {
     try testing.expect(try Call.change(&programs, root, .unset, art));
     try testing.expect(try Call.change(&programs, root, .unset, nfs));
     try testing.expectEqual(0, try s.getport(io, 100003, 3, .tcp));
+}
+
+test "DUMP over UDP answers only loopback" {
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    const programs = [_]server.Program{s.program()};
+    try testing.expect(try s.set(testing.io, .{ .prog = 100003, .vers = 3, .prot = .udp, .port = 2049 }, .superuser));
+    var call_buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&call_buf);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.dump), .cred = .none, .verf = .none, .args = &.{} };
+    try call.encode(.init(&w));
+    var out: [128]u8 = undefined;
+    const skynet = try net.IpAddress.parse("192.168.64.66", 111);
+    for ([_]net.IpAddress{ .{ .ip4 = .loopback(700) }, skynet, skynet }, [_]net.Protocol{ .udp, .udp, .tcp }, [_]bool{ true, false, true }) |from, protocol, answered| {
+        const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = protocol };
+        const reply = server.dispatch(&programs, ctx, w.buffered(), &out);
+        try testing.expectEqual(answered, reply != null);
+        if (reply) |r| try testing.expectEqual(24 + 24, r.len);
+    }
 }
 
 test "no portmapper times out" {
