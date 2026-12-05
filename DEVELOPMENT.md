@@ -17,8 +17,8 @@ Each covers only what changed since the commit it last looked at.
 
 | Task | Scope | Last done | Commit |
 | --- | --- | --- | --- |
-| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
-| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, NLM and NSM, resource limits, and the control socket | 2026-11-24 | `10ea5df` |
+| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-04 | `6ade490` |
+| Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, NLM and NSM, resource limits, and the control socket | 2026-12-04 | `6ade490` |
 | Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [interop](test/interop/README.md), [tools](tools/perf/README.md)), [examples/znfsd.conf](examples/znfsd.conf), and this file against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-04 | `6ade490` |
 | Interoperability | Connectathon (`cthon04`) and lock recovery (server restart, client crash) from current macOS, Linux, and Windows clients, per [Test tiers](#test-tiers) | 2026-12-04 | `e9c4ce7` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
@@ -263,9 +263,56 @@ None open.
 
 ## Interoperability findings
 
-Found by the [Interoperability](#routine) routine; fixed ones leave this list. On 2026-12-04, at `e9c4ce7`, no client test failed.
+Found by the [Interoperability](#routine) routine; fixed ones leave this list. On 2026-12-04, at `e9c4ce7`, no client test failed; none open.
 
-* **`export list` with a bad config file:** after a hand edit added an unknown line, the daemon refused it (then by `reload`, since removed) (`znfsd.conf:7: bogus: not export, group, or map`, "the rules in force stay", exit 1) and the daemon kept serving, but `export list` printed the same error and listed nothing, rather than the rules in force; [AGENTS.md](AGENTS.md) doesn't say which a list shows
+
+## Review findings
+
+From the code review and security audit of `6ade490` (proven by a scratch test unless marked inferred); fixed ones leave this list. Security findings stay unpublished until fixed or accepted.
+
+### High
+
+* **MNT doesn't record the path it mounts:** [mount.zig:287](src/libnfsd/mount.zig:287) makes the handle but never calls `files.remember`, against AGENTS.md's Last-known paths; on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, unprivileged), a mounted subdirectory's handle is stale at the client's first call. Remember it after `handleOf`.
+* **Local users can hijack `znfsd portmap`'s registrations:** SET and UNSET are taken from any loopback address and port, with no owner ([portmap.zig:134](src/libnfsd/portmap.zig:134), [portmap.zig:162](src/libnfsd/portmap.zig:162)), so an unprivileged user UNSETs NFS, MOUNT, NLM, and NSM and SETs their own ports, and clients finding ports through the portmapper go to them; or pre-registers or fills the table so `serve` can't start. Record owners as `rpcbind` does: a reserved source port is the superuser's, and others can't UNSET or SET over its mappings; a root `serve` registers from a reserved port.
+* **macOS refuses every GRANTED_MSG** (inferred from Apple's NFS source): the server's cookie is 8 bytes, the size of macOS's own message ID (`la_xid`), so its `rpc.lockd` takes it as one, finds no request, and answers GRANTED_RES denied, releasing the grant; the blocked process retries after 30 s ([nlm.zig:43](src/libnfsd/nlm.zig:43), [nlm.zig:669](src/libnfsd/nlm.zig:669)). Use another length, such as 16 random bytes, and test with a macOS client.
+
+### Medium
+
+* **UDP serving and the TCP reader's inline fallback can lose a cancelation:** handlers turn `Canceled` into SYSTEM_ERR, and `std.Io` reports a cancelation once, so `serveUdp` ([server.zig:174](src/libnfsd/server.zig:174)) and the inline `answer` ([server.zig:789](src/libnfsd/server.zig:789)) go on waiting, and `stop` hangs. Dispatch with cancelation blocked there.
+* **Concurrent owner overrides leave modes changed:** each override reads the mode, adds 0600, and restores what it read, so two at once can restore the other's temporary mode; 102 of 200 rounds left a 0444 file 0644 ([sys.zig:402](src/libnfsd/sys.zig:402)). Count overrides per inode and restore at the last; SETATTR updates the mode to restore.
+* **Parents opened for reading:** `openParent` ([nfs.zig:1040](src/libnfsd/nfs.zig:1040)) and `openOwned` ([sys.zig:396](src/libnfsd/sys.zig:396)) need read permission on the directory, where search suffices, so SETATTR answers STALE and owners can't write their read-only files in 0711-style directories. Open with `openDirSafe`.
+* **A remounted volume loses its filesystem ID:** IDs are kept by device and mount for good ([volumes.zig:99](src/libnfsd/volumes.zig:99)), so a disk unmounted and remounted under another device number while the daemon runs is taken for a clone and gets its device number; on macOS (inferred) another volume reusing a device number gets the old one's ID. On a clash, hand the ID over if the earlier mount is gone.
+* **On macOS, a forged handle reads a nested export under its parent's rules:** `resolve` matches the kernel's path (`fsgetpath`, spelled as on disk) without `respell` ([files.zig:253](src/libnfsd/files.zig:253)), so where a rule spells a nested export differently from the disk, enumerating inodes reaches it under the parent's rule. Respell before `exportOf`.
+* **A stranger's UMNT stats every prefix of its path, as root:** `respell` runs for strangers ([mount.zig:202](src/libnfsd/mount.zig:202)), so `/./././…` costs 512 walks per datagram, and a path into a hung mount could block a thread (inferred). Match strangers' and unresolved paths by trimmed text alone.
+* **Refusing a resent grant drops a lock the client holds** (inferred): a client whose first GRANTED_RES was lost or late refuses the resend, and the server releases ([nlm.zig:604](src/libnfsd/nlm.zig:604), [nlm.zig:702](src/libnfsd/nlm.zig:702)). Release on refusal only of the first send, or resend later.
+* **SM_NOTIFY can unmonitor a host that just locked again** (inferred race): the handler unmonitors again after `rebooted`, outside `monitoring` ([nsm.zig:268](src/libnfsd/nsm.zig:268)). Unmonitor there only without `rebooted`.
+* **One admitted host can starve every client's callbacks:** `max_callbacks` (64) is global, and a callback to a host whose portmapper stays silent holds a slot about 4 s, so about 16 `TEST_MSG` a second drop every other `_RES` and grant, and log a warning each ([nlm.zig:381](src/libnfsd/nlm.zig:381), [callback.zig:123](src/libnfsd/callback.zig:123)). Cap per peer, remember silent hosts about 30 s, and rate-limit the warning.
+* **State-file rewrites are larger and more frequent than the Limit says:** UNLOCK drops a host at once, so each LOCK from it rewrites every host (50.7 MB with 16384 long names; about 450 ms per LOCK in ReleaseSafe), under NSM's mutex and `monitoring`, stalling all lock service; 2944 /64s suffice ([state.zig:197](src/znfsd/state.zig:197)). Clear a dropped mark without writing, write outside the locks, and consider a file per host, as Linux's `statd` does.
+* **Any local user can lock the config directory:** edits `flock` the directory, which `/etc/znfsd` (0755) lets anyone open, and the handler waits with cancelation blocked, so commands, `stop`, and SIGTERM hang while it's held ([durable.zig:94](src/znfsd/durable.zig:94), [control.zig:333](src/znfsd/control.zig:333)). Lock a 0600 file of znfsd's own beside the config, or try without blocking.
+* **A command can write a config file it then refuses:** `writeEntry` doesn't quote a rule's client key ([config.zig:800](src/znfsd/config.zig:800)), so `export add PATH "@my lab"` writes a line every read refuses, and every later command fails. Write the key with `writeWord`, and parse what's rendered before committing.
+* **Removing a stored map an ephemeral rule names passes IDs through:** a reread checks no ephemeral rule ([daemon.zig:312](src/znfsd/daemon.zig:312)), so after a hand edit or `--socket none` `map del`, `map=art` names nothing and client IDs act as host IDs, silently. Refuse such a file, naming the ephemeral rule; likewise groups.
+
+### Low
+
+* **Mount scans hold the mounts beneath exports open** (Linux): after a scan, unmounting one answers `EBUSY` until znfsd stops ([volumes.zig:204](src/libnfsd/volumes.zig:204)). Keep paths and open per lookup, or record a Limit.
+* **RENAME and LINK look up their second handle as the caller** ([nfs.zig:1505](src/libnfsd/nfs.zig:1505), [nfs.zig:1563](src/libnfsd/nfs.zig:1563)): STALE where it should be ACCES. Look both up before acting as the caller.
+* **A failed write of a newly monitored host isn't retried:** the host stays in memory, unwritten, and later monitors return early ([state.zig:197](src/znfsd/state.zig:197)); NLM grants the lock anyway ([nlm.zig:360](src/libnfsd/nlm.zig:360)). Undo the add, or refuse the lock.
+* **Each reread keeps its file's text and parse until exit** (inferred; [daemon.zig:314](src/znfsd/daemon.zig:314)). Parse in a temporary arena.
+* **Logs a stranger can grow:** connections refused or failing each log a warning before any export check, 20,000 lines in 4.4 s ([server.zig:782](src/libnfsd/server.zig:782)); NLM's callback warnings likewise. Rate-limit them.
+* **Client bytes reach the admin's terminal unescaped:** `lock list`, `mount list`, and NLM warnings print `caller_name` and client-made paths raw ([commands.zig:311](src/znfsd/commands.zig:311), [nlm.zig:680](src/libnfsd/nlm.zig:680)). Escape control bytes.
+* **DUMP over UDP amplifies spoofed requests,** 512 times with a full table ([portmap.zig:146](src/libnfsd/portmap.zig:146)). Answer UDP DUMP only from loopback.
+* **Per-/64 limits let one subscriber fill every reserve:** about a /55 takes all locks, 76 /64s the blocked queue ([quota.zig:7](src/libnfsd/quota.zig:7)). Also cap per /56 or /48.
+* **No `reply_bound` for MOUNT, NLM, NSM, or the portmapper:** each TCP call reserves a whole record, so a peer not reading NULL replies holds 16 MiB per connection ([server.zig](src/libnfsd/server.zig)). Bound each.
+* **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). Forget a host's ports on its notice.
+* **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
+* **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
+* **The 0.17.1 allocator workaround** doesn't cover `serveAdmitted`'s slot allocation or UDP handlers (inferred; [server.zig:724](src/libnfsd/server.zig:724)).
+* **Ephemeral entries aren't checked against each other:** `serve /srv:rw /srv:ro` keeps the first silently ([daemon.zig:72](src/znfsd/daemon.zig:72)). Run `config.check` over them.
+* **Runtime failures exit 2,** a usage error's code ([main.zig:44](src/znfsd/main.zig:44)); `stop now` stops and exits 0; parse errors print the whole usage, not the command's synopsis.
+* **Two `serve`s can both claim a stale socket** (inferred; [control.zig:251](src/znfsd/control.zig:251)). `flock` around the check, unlink, and bind.
+* **MNT records a mount before making its handle** ([mount.zig:281](src/libnfsd/mount.zig:281)), so a failure keeps the record. SETATTR's sync may answer IO on `ETXTBSY` after applying the change (inferred).
+* **Tests and tools:** the interop script leaks `znfsd portmap` (`$!` is a subshell, [run.sh:369](test/interop/run.sh:369)); known.zig's names aren't checked to be cases; no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig) (`Sync.eventual`, `File.owns`).
+* **Docs:** SECURITY.md's mount-scan cap of 4096 holds only for the ID map ([sys.zig:1029](src/libnfsd/sys.zig:1029)); CI pulls `fedora:latest` and `alpine:latest` by tag; zig.sh minisign-checked only Linux's tarballs, though macOS archives are built with macOS's Zig.
 
 ## Documentation findings
 
