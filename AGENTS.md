@@ -75,7 +75,9 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **Kernel resolution:** Linux's needs `CAP_DAC_READ_SEARCH`, which root has, and `--run-as` and unprivileged servers lack (deferred, [DEVELOPMENT.md](DEVELOPMENT.md#opening-by-handle)); macOS's needs none
 * **Limit:** on macOS, volumes that reuse inode numbers (FAT, exFAT) let a handle to a removed file reach a new one given its number, as they have no generation
 * **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
-* **Limit:** of two file systems sharing a UUID (cloned disk images), the first seen keeps it, which a restart can change, so handles may go stale, or reach the other clone's copy
+* **Remounts:** a file system unmounted and mounted again under another device number keeps its ID, the earlier device's being forgotten once it's no longer mounted; on macOS, which keys file systems by device number alone, those of devices no longer mounted are forgotten when a handle is made, at most once a second, so a volume reusing one is learned afresh
+* **Limit:** on macOS, a volume mounted under a device number another's unmount freed takes that one's ID if no handle was made between, or within the second, as telling them apart would mean reading every volume's UUID; a restart corrects it
+* **Limit:** of two file systems sharing a UUID (cloned disk images) and mounted at once, the first seen keeps it, which a restart can change, so handles may go stale, or reach the other clone's copy
 * **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
 * **Limit:** Linux finds a file the kernel no longer caches only through the directory its connectable handle names (Linux 6.13+; not tmpfs, which caches everything), so one moved to another directory since goes stale, as does any with a plain handle
 

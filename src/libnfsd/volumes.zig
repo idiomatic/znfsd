@@ -20,6 +20,10 @@ pub const Volumes = struct {
     mounts: []Mount = &.{},
     /// When that was (the awake clock), to scan at most once a second.
     scanned_at: ?i96 = null,
+    /// When IDs of devices no longer mounted were last dropped (macOS).
+    pruned_at: ?i96 = null,
+    /// The devices mounted now; a field so tests can stand in for the OS.
+    mountedDevices: *const fn (gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 = sys.mountedDevices,
 
     /// The most file systems remembered; past it, IDs are worked out
     /// afresh each time.
@@ -65,14 +69,23 @@ pub const Volumes = struct {
 
     /// The ID of the file system holding `dir`'s entry `name`, statted as
     /// `attr`: from its UUID where it has one (`sys.volumeOf`), else its
-    /// device number. The first file system seen with an ID keeps it;
-    /// another with the same (a cloned disk image, say) gets its device
-    /// number.
+    /// device number. The first file system seen with an ID keeps it while
+    /// it's mounted; another with the same (a cloned disk image, say) gets
+    /// its device number.
     pub fn idOf(v: *Volumes, io: Io, attr: sys.Attr, dir: sys.Fd, name: [*:0]const u8) Error!u64 {
         const key: Key = .{ .dev = attr.dev, .mnt = attr.mnt };
         {
             try sys.lockAsServer(&v.mutex, io);
             defer v.mutex.unlock(io);
+            // macOS keys file systems by device number alone, which a
+            // volume mounted later may reuse: forget those unmounted.
+            if (builtin.os.tag.isDarwin()) {
+                const now = Io.Clock.awake.now(io).nanoseconds;
+                if (v.pruned_at == null or now - v.pruned_at.? >= scan_interval_ns) {
+                    v.pruned_at = now;
+                    v.pruneUnmounted();
+                }
+            }
             if (v.ids.get(key)) |id| return id;
         }
         // The file system's directory may not be the caller's to open.
@@ -100,17 +113,62 @@ pub const Volumes = struct {
         if (v.ids.get(key)) |id| return id;
         var id = vol.uuid_id orelse vol.dev;
         if (vol.uuid_id != null) {
-            var it = v.ids.iterator();
-            while (it.next()) |kv| if (kv.value_ptr.* == id and kv.key_ptr.dev != key.dev) {
-                id = vol.dev;
-                break;
-            };
+            // A file system remounted under another device number takes its
+            // ID back; one whose holder is still mounted is a clone.
+            while (v.holderOtherThan(id, key.dev)) |holder| {
+                if (!v.forgetIfUnmounted(holder)) {
+                    id = vol.dev;
+                    break;
+                }
+            }
         }
         if (v.ids.count() < max_ids) {
             v.ids.put(v.gpa, key, id) catch return id;
             v.by_dev.put(v.gpa, key.dev, id) catch {};
         }
         return id;
+    }
+
+    /// A device other than `dev` holding `id`, if any.
+    fn holderOtherThan(v: *const Volumes, id: u64, dev: u64) ?u64 {
+        var it = v.ids.iterator();
+        while (it.next()) |kv| if (kv.value_ptr.* == id and kv.key_ptr.dev != dev) return kv.key_ptr.dev;
+        return null;
+    }
+
+    /// Forgets the IDs of devices no longer mounted, keeping all if the
+    /// mounts can't be read. Not on Linux, where a Btrfs subvolume's device
+    /// is in no mount's entry.
+    fn pruneUnmounted(v: *Volumes) void {
+        const mounted = v.mountedDevices(v.gpa) catch return;
+        defer v.gpa.free(mounted);
+        var gone: std.ArrayList(u64) = .empty;
+        defer gone.deinit(v.gpa);
+        var it = v.ids.keyIterator();
+        while (it.next()) |k| {
+            if (std.mem.indexOfScalar(u64, mounted, k.dev) == null) gone.append(v.gpa, k.dev) catch return;
+        }
+        for (gone.items) |dev| v.forget(dev);
+    }
+
+    /// Forgets `dev`'s IDs if it's no longer mounted, and says whether it
+    /// did; not if the mounts can't be read.
+    fn forgetIfUnmounted(v: *Volumes, dev: u64) bool {
+        const mounted = v.mountedDevices(v.gpa) catch return false;
+        defer v.gpa.free(mounted);
+        if (std.mem.indexOfScalar(u64, mounted, dev) != null) return false;
+        v.forget(dev);
+        return true;
+    }
+
+    /// Forgets the IDs of device `dev`, in any mount.
+    fn forget(v: *Volumes, dev: u64) void {
+        _ = v.by_dev.remove(dev);
+        var it = v.ids.iterator();
+        while (it.next()) |kv| if (kv.key_ptr.dev == dev) {
+            v.ids.removeByPtr(kv.key_ptr);
+            it = v.ids.iterator(); // removal invalidates the iterator
+        };
     }
 
     /// The ID of the file system with device `dev`, if known, for folding
@@ -261,6 +319,11 @@ test "a file system's ID is stable, and found by scanning" {
 test "the first file system with an ID keeps it" {
     var v: Volumes = .init(testing.allocator);
     defer v.deinit();
+    v.mountedDevices = struct {
+        fn both(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 {
+            return gpa.dupe(u64, &.{ 1, 2 });
+        }
+    }.both;
     const vol: sys.Volume = .{ .dev = 1, .mnt = 1, .uuid_id = 0x2001, .fsid = .{ 0, 0 } };
     try testing.expectEqual(0x2001, v.add(.{ .dev = 1, .mnt = 1 }, vol));
     // Another mount of the same file system shares it.
@@ -268,6 +331,68 @@ test "the first file system with an ID keeps it" {
     var clone = vol;
     clone.dev = 2;
     try testing.expectEqual(2, v.add(.{ .dev = 2, .mnt = 3 }, clone));
+}
+
+test "a file system remounted under another device number keeps its ID" {
+    const Mounted = struct {
+        var devs: []const u64 = &.{};
+        fn get(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 {
+            return gpa.dupe(u64, devs);
+        }
+    };
+    var v: Volumes = .init(testing.allocator);
+    defer v.deinit();
+    v.mountedDevices = Mounted.get;
+    const vol: sys.Volume = .{ .dev = 1, .mnt = 1, .uuid_id = 0x2001, .fsid = .{ 0, 0 } };
+    try testing.expectEqual(0x2001, v.add(.{ .dev = 1, .mnt = 1 }, vol));
+    // Unmounted, then mounted as device 2: the ID goes with it.
+    Mounted.devs = &.{ 2, 3 };
+    var again = vol;
+    again.dev = 2;
+    try testing.expectEqual(0x2001, v.add(.{ .dev = 2, .mnt = 2 }, again));
+    try testing.expectEqual(null, v.ids.get(.{ .dev = 1, .mnt = 1 }));
+    try testing.expectEqual(null, v.by_dev.get(1));
+    // A clone, while it's mounted, doesn't.
+    var clone = vol;
+    clone.dev = 3;
+    try testing.expectEqual(3, v.add(.{ .dev = 3, .mnt = 3 }, clone));
+    // Nor does any, when the mounts can't be read.
+    const Unreadable = struct {
+        fn get(_: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 {
+            return error.Unexpected;
+        }
+    };
+    v.mountedDevices = Unreadable.get;
+    clone.dev = 4;
+    try testing.expectEqual(4, v.add(.{ .dev = 4, .mnt = 4 }, clone));
+}
+
+test "a device number mounted again is learned again" {
+    const io = testing.io;
+    const Mounted = struct {
+        var devs: []const u64 = &.{};
+        fn get(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 {
+            return gpa.dupe(u64, devs);
+        }
+    };
+    var v: Volumes = .init(testing.allocator);
+    defer v.deinit();
+    v.mountedDevices = Mounted.get;
+    _ = v.add(.{ .dev = 7, .mnt = 0 }, .{ .dev = 7, .mnt = 0, .uuid_id = 0x2001, .fsid = .{ 0, 0 } });
+    // Device 7 unmounted: what it knew of it goes, so whatever reuses its
+    // number is learned afresh.
+    Mounted.devs = &.{};
+    v.pruneUnmounted();
+    try testing.expectEqual(0, v.ids.count());
+    try testing.expectEqual(null, try v.idOfDev(io, 7));
+}
+
+test "mounted devices include the root's" {
+    const devs = try sys.mountedDevices(testing.allocator);
+    defer testing.allocator.free(devs);
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat("/", &attr));
+    try testing.expect(std.mem.indexOfScalar(u64, devs, attr.dev) != null);
 }
 
 test "mount points unescaped" {

@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* A file system unmounted and mounted again under another device number while znfsd runs keeps its filesystem ID, so its handles stay good, rather than being taken for a clone and given its device number; on macOS, a volume reusing an unmounted one's device number no longer takes its ID, if a handle was made between
 * On macOS, a file handle found through the kernel matches export roots as their rules spell them, so a nested export whose rule spells its path in another case than the disk keeps its own rules for every handle, as it did for lookups
 * Owner overrides made at once on one file no longer leave its mode changed (in tests, a 0444 file was left 0644 in about half of rounds of eight): overrides, and SETATTR's mode changes, take turns from reading the mode to restoring it
 * SETATTR, LINK, and the owner override need only search permission on the file's directory, as a local program does, not read: SETATTR no longer answers STALE, and owners can again write files they made read-only, in a directory they may search but not list (0711)
