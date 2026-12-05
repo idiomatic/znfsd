@@ -153,3 +153,4 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * Stopping no longer hangs when it arrives while a UDP call, or a TCP call answered without a task to spare, is being handled: handlers run with cancelation blocked, so none can lose it
 * Stopping no longer hangs when a Debug build's allocator on macOS swallows the cancelation while a connection starts or UDP serving begins: their buffers, like calls', are allocated with cancelation blocked
 * `znfsd portmap` answers DUMP over UDP only from loopback, so forged requests can't make it flood others
+* `znfsd portmap`'s TCP calls hold reply buffers only as large as their replies can be, not a whole 64 KiB record each

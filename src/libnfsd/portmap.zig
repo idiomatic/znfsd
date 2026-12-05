@@ -102,7 +102,7 @@ pub const Server = struct {
     }
 
     pub fn program(s: *Server) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = s, .handle = handle };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = s, .handle = handle, .reply_bound = replyBound };
     }
 
     /// Adds a mapping for `owner` unless one for its program, version, and
@@ -166,6 +166,20 @@ pub const Server = struct {
             if (m.prog == program_ and m.vers == version and m.prot == prot) return entry.owner;
         }
         return null;
+    }
+
+    /// Bytes of a full table's DUMP: each mapping after a `true`, then a
+    /// `false`.
+    pub const max_dump = max_mappings * 20 + 4;
+
+    /// The most bytes of results each procedure writes, so a TCP call
+    /// reserves no more than its reply needs.
+    fn replyBound(_: *anyopaque, call: rpc.Call) usize {
+        return switch (@as(Proc, @fromBackingInt(@intCast(call.proc)))) {
+            .null, .callit, _ => 0,
+            .set, .unset, .getport => 4,
+            .dump => max_dump,
+        };
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -467,6 +481,33 @@ test "DUMP over UDP answers only loopback" {
         const reply = server.dispatch(&programs, ctx, w.buffered(), &out);
         try testing.expectEqual(answered, reply != null);
         if (reply) |r| try testing.expectEqual(24 + 24, r.len);
+    }
+}
+
+test "replies get only the room they need, a full table's DUMP included" {
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    const programs = [_]server.Program{s.program()};
+    for (0..Server.max_mappings) |i| {
+        try testing.expect(try s.set(testing.io, .{ .prog = 400000 + @as(u32, @intCast(i)), .vers = 1, .prot = .udp, .port = 1 }, .superuser));
+    }
+    const max_record = 64 * 1024;
+    var args_buf: [16]u8 = undefined;
+    var args: Io.Writer = .fixed(&args_buf);
+    try Mapping.encode(.{ .prog = 400000, .vers = 1, .prot = .udp, .port = 0 }, .init(&args));
+    var out: [max_record]u8 = undefined;
+    for ([_]Proc{ .null, .getport, .dump, .set, .unset }, [_]usize{ 0, 4, Server.max_dump, 4, 4 }) |proc, results| {
+        var call_buf: [64]u8 = undefined;
+        var w: Io.Writer = .fixed(&call_buf);
+        const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = if (proc == .null or proc == .dump) &.{} else args.buffered() };
+        try call.encode(.init(&w));
+        const room = server.replyRoom(&programs, w.buffered(), max_record);
+        try testing.expectEqual(@max(server.max_status_reply, 24 + results), room);
+        // What each writes fits the room it's given.
+        const ctx: server.Context = .{ .io = testing.io, .from = .{ .ip4 = .loopback(700) }, .protocol = .tcp };
+        const reply = server.dispatch(&programs, ctx, w.buffered(), out[0..room]).?;
+        try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+        try testing.expectEqual(24 + results, reply.len);
     }
 }
 
