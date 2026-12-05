@@ -309,16 +309,49 @@ pub fn sync(fd: Fd) E {
     return check(c.fsync(fd));
 }
 
-/// Flushes the file system holding `fd` to stable storage, for a change to
-/// a file that can't be opened safely to sync it (a link, device, or FIFO):
-/// `syncfs` on Linux, where a directory's sync carries only what changed
-/// with it; on macOS, which has none, `fd` itself, a directory, which
-/// carries it only if APFS commits the whole volume with it (inferred).
-pub fn syncFileSystem(fd: Fd) E {
-    if (builtin.os.tag != .linux) return sync(fd);
+/// Flushes the file system holding the directory `dir`, opened for lookups
+/// only (`openDirSafe`), to stable storage, for a change to a file that
+/// can't be opened safely to sync it (a link, device, or FIFO): `syncfs` on
+/// Linux, where a directory's sync carries only what changed with it; on
+/// macOS, which has none, `dir` itself, which carries it only if APFS
+/// commits the whole volume with it (inferred).
+pub fn syncFileSystem(dir: Fd) E {
+    if (builtin.os.tag != .linux) return sync(dir);
+    const fd = switch (openReadableOnSameFs(dir)) {
+        .fd => |fd| fd,
+        .err => |e| return e,
+    };
+    defer closeFd(fd);
     if (logSync(fd)) |e| return e;
     const linux = std.os.linux;
     return linux.errno(linux.syscall1(.syncfs, @bitCast(@as(isize, fd))));
+}
+
+/// `syncfs` refuses `O_PATH`, so on Linux, the directory `dir` opened again
+/// for reading, else, lacking read permission there, its nearest ancestor
+/// that can be, on the same file system.
+fn openReadableOnSameFs(dir: Fd) union(enum) { fd: Fd, err: E } {
+    var at: Attr = undefined;
+    const se = fstat(dir, &at);
+    if (se != .SUCCESS) return .{ .err = se };
+    var cur = dir;
+    defer if (cur != dir) closeFd(cur);
+    var fd: Fd = undefined;
+    for (0..max_path / 2) |_| {
+        const e = openIn(cur, ".", .{ .DIRECTORY = true }, 0, &fd);
+        if (e != .ACCES) return if (e == .SUCCESS) .{ .fd = fd } else .{ .err = e };
+        var up: Fd = undefined;
+        var up_attr: Attr = undefined;
+        if (openIn(cur, "..", .{ .DIRECTORY = true, .PATH = true }, 0, &up) != .SUCCESS) return .{ .err = e };
+        if (fstat(up, &up_attr) != .SUCCESS or up_attr.dev != at.dev or up_attr.ino == at.ino) {
+            closeFd(up);
+            return .{ .err = e };
+        }
+        if (cur != dir) closeFd(cur);
+        cur = up;
+        at.ino = up_attr.ino;
+    }
+    return .{ .err = .ACCES };
 }
 
 /// In tests, logs a sync of `fd`'s file, and fails it if asked to.
@@ -398,7 +431,7 @@ pub fn openOwned(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr
     @memcpy(dir_buf[0..dir_path.len], dir_path);
     dir_buf[dir_path.len] = 0;
     var dir: Fd = undefined;
-    if (openSafe(dir_buf[0..dir_path.len :0], .{ .DIRECTORY = true }, 0, &dir) != .SUCCESS) return e;
+    if (openDirSafe(dir_buf[0..dir_path.len :0], &dir) != .SUCCESS) return e;
     defer closeFd(dir);
     var name_buf: [max_path + 1]u8 = undefined;
     @memcpy(name_buf[0..base.len], base);

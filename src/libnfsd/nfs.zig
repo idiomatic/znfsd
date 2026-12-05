@@ -1021,15 +1021,28 @@ const Request = struct {
                     };
                 }
             },
-            else => return sys.syncFileSystem(parent),
+            else => return syncFileSystemOf(parent),
         }
-        if (e == .ACCES or e == .PERM) return sys.syncFileSystem(parent);
+        if (e == .ACCES or e == .PERM) return syncFileSystemOf(parent);
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
         return sys.sync(fd);
     }
 
+    /// Flushes the file system holding the directory `parent` as the
+    /// caller, else, lacking read permission there (Linux), as the server,
+    /// as only the flush needs it open.
+    fn syncFileSystemOf(parent: sys.Fd) sys.ResumeError!sys.E {
+        const e = sys.syncFileSystem(parent);
+        if (e != .ACCES) return e;
+        const caller = sys.pause();
+        const again = sys.syncFileSystem(parent);
+        try sys.@"resume"(caller);
+        return again;
+    }
+
     const Parent = struct {
+        /// Open for lookups only, so its search permission suffices.
         fd: sys.Fd,
         name: [:0]const u8,
         name_buf: [max_name + 1]u8,
@@ -1044,8 +1057,8 @@ const Request = struct {
         p.name_buf[base.len] = 0;
         p.name = p.name_buf[0..base.len :0];
         var dir_buf: [sys.max_path + 1]u8 = undefined;
-        var e = sys.openSafe(copyZ(&dir_buf, dir), .{ .DIRECTORY = true }, 0, &p.fd);
-        if (e != .SUCCESS) return .stale;
+        var e = sys.openDirSafe(copyZ(&dir_buf, dir), &p.fd);
+        if (e != .SUCCESS) return if (e == .ACCES) .acces else .stale;
         var attr: sys.Attr = undefined;
         e = sys.statAt(p.fd, p.name, &attr);
         if (e != .SUCCESS or attr.ino != f.handle.inode) {
@@ -2716,6 +2729,54 @@ test "attribute changes reach stable storage before their replies" {
     _ = try d.fixedOpaque(24);
     try testing.expect(try d.boolean());
     try testing.expect(!sys.sync_log.fail_next);
+}
+
+test "SETATTR, LINK, and the owner override need only search permission on the directory" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    const nfs = f.nfs.program();
+    try f.tmp.dir.createDirPath(io, "share/x");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/x/f", .data = "data" });
+    try f.tmp.dir.symLink(io, "f", "share/x/soft", .{});
+    const root = try f.rootHandle();
+    const x = (try f.lookup(root, "x")).ok;
+    const file = (try f.lookup(x, "f")).ok;
+    const soft = (try f.lookup(x, "soft")).ok;
+    try f.tmp.dir.setFilePermissions(io, "share/x/f", .fromMode(0), .{});
+    // Its owner may search x but not list it, as with a 0711 home.
+    try f.tmp.dir.setFilePermissions(io, "share/x", .fromMode(0o300), .{});
+    defer f.tmp.dir.setFilePermissions(io, "share/x", .fromMode(0o700), .{}) catch {};
+    sys.sync_log = .{};
+    defer sys.sync_log = .{};
+
+    // The owner writes the file it made unreadable, by the owner override.
+    var a: Args = .{};
+    var e = a.start(file);
+    try e.u64_(0);
+    try e.u32_(1);
+    try e.enumeration(StableHow.file_sync);
+    try e.opaque_("D");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.write), a.bytes()));
+    // SETATTR changes the file's mode, and a link's times, synced.
+    e = a.start(file);
+    try sattrMode(e, 0o640);
+    try e.boolean(false);
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+    e = a.start(soft);
+    for (0..4) |_| try e.boolean(false); // mode, uid, gid, size
+    try e.u32_(1); // atime: now
+    try e.u32_(1); // mtime: now
+    try e.boolean(false);
+    sys.sync_log = .{};
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+    try testing.expectEqual(1, sys.sync_log.count);
+    // LINK of the file into the export root.
+    e = a.start(file);
+    try e.opaque_(&root);
+    try e.string("hard");
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {

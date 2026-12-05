@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* SETATTR, LINK, and the owner override need only search permission on the file's directory, as a local program does, not read: SETATTR no longer answers STALE, and owners can again write files they made read-only, in a directory they may search but not list (0711)
 * RENAME and LINK answer ACCES, not STALE, when the caller can't reach the target directory: their second handle is found as the server, as the first is, and only then used as the caller
 * A UMNT from a host no export rule covers no longer looks up each component of its path as the server; its records match by the path's text, trailing slashes trimmed
 * MNT keeps the path of the handle it answers, so a mounted subdirectory's handle resolves on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root), rather than going stale at the client's first call; and MNT records a mount only once its handle is made, so a failure leaves no record

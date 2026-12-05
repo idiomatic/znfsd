@@ -231,7 +231,7 @@ Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, an
 
 ### Attribute changes
 
-SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; truncation alone syncs only the file. A file is opened as for COMMIT (owner override included, §9); a directory as the caller, else as the server, as only the sync needs it open; links, devices, FIFOs, and what neither can open, through their file system: `syncfs` on Linux, their directory's sync on macOS, which has none, as a directory left unchanged carries nothing with its own sync on Linux. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), so they need no open at all.
+SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; truncation alone syncs only the file. A file is opened as for COMMIT (owner override included, §9); a directory as the caller, else as the server, as only the sync needs it open; links, devices, FIFOs, and what neither can open, through their file system: `syncfs` on Linux, their directory's sync on macOS, which has none, as a directory left unchanged carries nothing with its own sync on Linux. `syncfs` refuses a directory opened for lookups only, so it takes the directory opened for reading, else, lacking read permission, its nearest readable ancestor on the same file system, as the caller, else as the server. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), opened for lookups only (`O_PATH`, `O_SEARCH`), so they need its search permission, not read, nor the file open at all; LINK opens the file's directory so too.
 
 ---
 
@@ -304,7 +304,7 @@ Each request returns to the server's identity when it ends. Handles are found as
 
 ### Owner override
 
-znfsd opens files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, then restores the mode, checking the inode throughout. Not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. SETATTR's sync opens a file as COMMIT does, owner override included (§6).
+znfsd opens files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, through its directory opened for lookups only, so a directory the owner may search but not list (0711) serves, then restores the mode, checking the inode throughout. Not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. SETATTR's sync opens a file as COMMIT does, owner override included (§6).
 
 ### `--run-as` and unprivileged servers
 
