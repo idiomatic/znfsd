@@ -294,11 +294,13 @@ pub const Nlm = struct {
         }
     }
 
-    /// For NSM: a client host restarted, so its locks and waits go.
+    /// For NSM: a client host restarted, so its locks and waits go, and
+    /// the ports its programs had, which may have moved.
     pub fn rebooted(n: *Nlm) nsm_.Rebooted {
         const S = struct {
             fn call(ptr: *anyopaque, io: Io, name: []const u8, address: []const u8) void {
                 const self: *Nlm = @ptrCast(@alignCast(ptr));
+                if (net.IpAddress.parse(address, 0)) |a| self.caller.forgetHost(io, a) else |_| {}
                 _ = self.releaseHostAt(io, name, address) catch {};
             }
         };
@@ -499,7 +501,9 @@ pub const Nlm = struct {
                 const name = try d.string(max_string);
                 _ = try d.i32_();
                 // A host frees its own locks, from where it holds them,
-                // monitored or not: NM_LOCK's never are.
+                // monitored or not: NM_LOCK's never are. Its lock manager
+                // may have moved, as after a restart.
+                n.caller.forgetHost(ctx.io, ctx.from);
                 var buf: [64]u8 = undefined;
                 _ = try n.releaseHostAt(ctx.io, name, nsm_.addressText(ctx.from, &buf));
                 return .success;
@@ -1273,6 +1277,30 @@ test "a blocked NM_LOCK's lock, once granted, isn't monitored" {
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
     try testing.expect(try f.locks.hostHolds(io, "perihelion"));
     try testing.expectEqual(0, f.status.hosts.count());
+}
+
+test "a host's restart notice and FREE_ALL forget where its lock manager was" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.status.rebooted = f.nlm.rebooted();
+    const client: Client = try .init(&f.nlm);
+    defer client.deinit();
+    const ctx: server.Context = .{ .io = io, .from = .{ .ip4 = .loopback(800) }, .protocol = .udp };
+    var a: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try notifyFrom(&f, ctx, "art");
+    try testing.expectEqual(0, f.nlm.caller.len);
+
+    f.nlm.caller.remember(io, ctx.from, prog, vers, 4045);
+    var free_all: [64]u8 = undefined;
+    var fw: Io.Writer = .fixed(&free_all);
+    try xdr.Encoder.init(&fw).string("art");
+    try xdr.Encoder.init(&fw).i32_(3);
+    var out: [512]u8 = undefined;
+    _ = try f.dispatch(ctx, .free_all, fw.buffered(), &out);
+    try testing.expectEqual(0, f.nlm.caller.len);
 }
 
 test "FREE_ALL frees NM_LOCK's unmonitored locks" {

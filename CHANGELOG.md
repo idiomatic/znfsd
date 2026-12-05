@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* A client's SM_NOTIFY or FREE_ALL makes NLM forget the ports its lock manager had, so callbacks after a client restart ask its portmapper afresh rather than going to an old port for up to 30 s
 * A MOUNT call over TCP holds a reply buffer as large as its results can be (a few bytes, DUMP's and EXPORT's those of the mount records and export rules), not a whole 1 MiB record, so a peer that stops reading replies holds far less of the buffer budget; EXPORT sends as many exports as fit, as DUMP does, should the rules grow before it runs
 * SETATTR and COMMIT of a program while it runs (Linux) answer OK, its sync opening it for reading when it can't be opened for writing (`ETXTBSY`), rather than IO after SETATTR applied the change
 * On Linux, file systems mounted beneath an export can be unmounted while znfsd runs: finding files by handle opens their mount points for each lookup rather than holding them open from the first scan, which left unmounting them failing with `EBUSY` until znfsd stopped
