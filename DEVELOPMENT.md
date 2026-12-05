@@ -298,7 +298,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **Ephemeral entries aren't checked against each other:** `serve /srv:rw /srv:ro` keeps the first silently ([daemon.zig:72](src/znfsd/daemon.zig:72)). Run `config.check` over them.
 * **Runtime failures exit 2,** a usage error's code ([main.zig:44](src/znfsd/main.zig:44)); `stop now` stops and exits 0; parse errors print the whole usage, not the command's synopsis.
 * **Two `serve`s can both claim a stale socket** (inferred; [control.zig:251](src/znfsd/control.zig:251)). `flock` around the check, unlink, and bind.
-* **SETATTR's sync may answer IO on `ETXTBSY`** after applying the change (inferred).
 * **Tests and tools:** the interop script leaks `znfsd portmap` (`$!` is a subshell, [run.sh:369](test/interop/run.sh:369)); known.zig's names aren't checked to be cases; no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig) (`Sync.eventual`, `File.owns`).
 * **Docs:** SECURITY.md's mount-scan cap of 4096 holds only for the ID map ([sys.zig:1029](src/libnfsd/sys.zig:1029)); CI pulls `fedora:latest` and `alpine:latest` by tag; zig.sh minisign-checked only Linux's tarballs, though macOS archives are built with macOS's Zig.
 

@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* SETATTR and COMMIT of a program while it runs (Linux) answer OK, its sync opening it for reading when it can't be opened for writing (`ETXTBSY`), rather than IO after SETATTR applied the change
 * On Linux, file systems mounted beneath an export can be unmounted while znfsd runs: finding files by handle opens their mount points for each lookup rather than holding them open from the first scan, which left unmounting them failing with `EBUSY` until znfsd stopped
 * A file system unmounted and mounted again under another device number while znfsd runs keeps its filesystem ID, so its handles stay good, rather than being taken for a clone and given its device number; on macOS, a volume reusing an unmounted one's device number no longer takes its ID, if a handle was made between
 * On macOS, a file handle found through the kernel matches export roots as their rules spell them, so a nested export whose rule spells its path in another case than the disk keeps its own rules for every handle, as it did for lookups

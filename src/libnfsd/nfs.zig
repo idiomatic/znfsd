@@ -1008,7 +1008,8 @@ const Request = struct {
         switch (kind) {
             .reg => {
                 e = try sys.openOwned(io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
-                if (e == .ACCES) e = try sys.openOwned(io, f.path, .{}, f.handle.inode, &fd, &now);
+                // A program running (`TXTBSY`) can't be opened for writing.
+                if (e == .ACCES or e == .TXTBSY) e = try sys.openOwned(io, f.path, .{}, f.handle.inode, &fd, &now);
             },
             .dir => {
                 e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
@@ -1139,7 +1140,7 @@ const Request = struct {
                 e = sys.openVerified(f.path, .{}, f.handle.inode, &fd, &post);
             } else {
                 e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
-                if (e == .ACCES) e = try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &post);
+                if (e == .ACCES or e == .TXTBSY) e = try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &post);
             }
             if (e == .SUCCESS) {
                 e = sys.sync(fd);
@@ -2777,6 +2778,44 @@ test "SETATTR, LINK, and the owner override need only search permission on the d
     try e.opaque_(&root);
     try e.string("hard");
     _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+}
+
+test "SETATTR and COMMIT sync a program while it runs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // only Linux refuses writers
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // A copy of busybox, which runs as `sleep` by its name.
+    const program = std.Io.Dir.cwd().readFileAlloc(io, "/bin/busybox", testing.allocator, .unlimited) catch return error.SkipZigTest;
+    defer testing.allocator.free(program);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/sleep", .data = program });
+    try f.tmp.dir.setFilePermissions(io, "share/sleep", .fromMode(0o755), .{});
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/sleep", .{f.root}, 0);
+    defer testing.allocator.free(path);
+    var child = try std.process.spawn(io, .{ .argv = &.{ path, "60" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        child.kill(io);
+    }
+    // Running once it can't be opened for writing.
+    for (0..200) |_| {
+        var fd: sys.Fd = undefined;
+        var a: sys.Attr = undefined;
+        const e = sys.openVerified(path, .{ .ACCMODE = .WRONLY }, 0, &fd, &a);
+        if (e == .TXTBSY) break;
+        if (e == .SUCCESS) sys.closeFd(fd);
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.SkipZigTest;
+    const h = (try f.lookup(try f.rootHandle(), "sleep")).ok;
+    var a: Args = .{};
+    var e = a.start(h);
+    try sattrMode(e, 0o750);
+    try e.boolean(false);
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.setattr), a.bytes()));
+    e = a.start(h);
+    try e.u64_(0);
+    try e.u32_(0);
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.commit), a.bytes()));
 }
 
 test "CREATE UNCHECKED over an existing file applies only the size" {
