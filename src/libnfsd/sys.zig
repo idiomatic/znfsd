@@ -56,6 +56,10 @@ pub fn lstatSafe(path: [*:0]const u8, attr: *Attr) E {
     return statAt(parent.fd, parent.name, attr);
 }
 
+/// In tests, how many `Parent.open`s (`lstatSafe`'s among them) this
+/// thread made, so tests can check what touches no file system.
+pub threadlocal var parents_opened: usize = 0;
+
 /// The directory holding a path's last component, opened for lookups
 /// only, and that component (`.` when the path ends in `/`).
 pub const Parent = struct {
@@ -66,6 +70,7 @@ pub const Parent = struct {
     /// Opens the directory refusing symbolic links on the way; `path` must
     /// be absolute and outlive `name`.
     pub fn open(p: *Parent, path: [*:0]const u8) E {
+        if (builtin.is_test) parents_opened += 1;
         const full = std.mem.span(path);
         const slash = std.mem.lastIndexOfScalar(u8, full, '/') orelse return .INVAL;
         const dir = if (slash + 1 == full.len) full else if (slash == 0) "/" else full[0..slash];

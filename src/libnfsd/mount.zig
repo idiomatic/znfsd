@@ -193,18 +193,22 @@ pub const Mount = struct {
                 try e.boolean(false);
             },
             .umnt => {
-                // Records hold MNT's canonical paths. A stranger's path isn't
-                // resolved, which could block on a dead network mount; its
-                // records, from before a rule change, match trimmed.
+                // Records hold MNT's canonical paths, export roots spelled
+                // as their rules spell them. A stranger's path touches no
+                // file system, which costs a stat per component and could
+                // block on a dead network mount: its records, from before a
+                // rule change, match by trimmed text, as do paths that no
+                // longer resolve.
                 const path = try d.string(max_path);
+                const table = m.currentTable();
                 var canonical_buf: [sys.max_path]u8 = undefined;
                 var canonical: []const u8 = undefined;
-                if (!m.currentTable().admits(ctx.from, null) or sys.canonical(path, &canonical_buf, &canonical) != .SUCCESS) {
-                    const trimmed = std.mem.trimEnd(u8, path, "/");
-                    canonical = if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
-                }
                 var spelled_buf: [sys.max_path]u8 = undefined;
-                try m.unmount(ctx.io, host, m.currentTable().respell(canonical, &spelled_buf));
+                const key = if (table.admits(ctx.from, null) and sys.canonical(path, &canonical_buf, &canonical) == .SUCCESS)
+                    table.respell(canonical, &spelled_buf)
+                else
+                    trimmedPath(path);
+                try m.unmount(ctx.io, host, key);
             },
             .umntall => try m.unmountAll(ctx.io, host),
             .@"export" => {
@@ -345,6 +349,12 @@ pub const Mount = struct {
     }
 };
 
+/// `path` without trailing slashes, `/` staying itself.
+fn trimmedPath(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    return if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
+}
+
 /// A client's address as text, without the port.
 fn hostName(address: net.IpAddress, buf: []u8) []const u8 {
     const c: exports.Cidr = switch (exports.normalize(address)) {
@@ -360,7 +370,7 @@ const testing = std.testing;
 
 fn callMount(m: *Mount, vers: u32, proc: Proc, args: []const u8, from: net.IpAddress, out: []u8) ![]const u8 {
     const programs = [_]server.Program{m.program()};
-    var buf: [256]u8 = undefined;
+    var buf: [max_path + 256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args };
     try call.encode(.init(&w));
@@ -563,8 +573,14 @@ test "a stranger's UMNT removes its record without resolving the path" {
     try m.restore(testing.io, "192.0.2.66", link);
     var args_buf: [sys.max_path + 8]u8 = undefined;
     var out: [64]u8 = undefined;
+    sys.parents_opened = 0;
     _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, sent), try .parse("192.0.2.66", 700), &out);
     try testing.expectEqual(0, m.records.items.len);
+    // Nothing of its path was looked up, however many components it has.
+    var many: [max_path]u8 = undefined;
+    for (0..many.len / 2) |i| many[2 * i ..][0..2].* = "/.".*;
+    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, &many), try .parse("192.0.2.66", 700), &out);
+    try testing.expectEqual(0, sys.parents_opened);
 }
 
 test "mount records are limited per address and in all" {
