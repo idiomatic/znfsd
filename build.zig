@@ -76,6 +76,20 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     return .{ .libnfsd = libnfsd, .znfsd = znfsd, .znfst = znfst, .torture_tests = torture_tests };
 }
 
+/// locker (tools/locktest), a client-side tool for timing blocked locks'
+/// grants: it runs in client VMs, so it builds for any client target.
+fn locker(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "locker",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/locktest/locker.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -97,6 +111,8 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run znfsd").dependOn(&run.step);
 
     b.step("torture", "Build znfst, the protocol test client").dependOn(&b.addInstallArtifact(main.znfst, .{}).step);
+
+    b.step("locktest", "Build locker, the fcntl lock holder for grant timing (tools/locktest)").dependOn(&b.addInstallArtifact(locker(b, target, optimize), .{}).step);
 
     const test_step = b.step("test", "Run unit tests");
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this (repeatable)") orelse &.{};
@@ -126,12 +142,13 @@ pub fn build(b: *std.Build) void {
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.
-    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, and their tests for every host target");
+    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, and locker for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
         const each = artifacts(b, b.resolveTargetQuery(query), optimize, build_options);
         check_step.dependOn(&each.znfsd.step);
         check_step.dependOn(&each.znfst.step);
+        check_step.dependOn(&locker(b, b.resolveTargetQuery(query), optimize).step);
         for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {
             check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
         }

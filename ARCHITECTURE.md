@@ -419,7 +419,7 @@ Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
 The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) has the commands and test tiers.
 
 - **Version:** from [build.zig.zon](build.zig.zon) alone; [build.zig](build.zig) passes it as `build_options.version`, which `znfsd --version` and `znfst --version` print.
-- **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
+- **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests, and [`locker`](tools/locktest/README.md), for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
 - **Unit tests:** `zig build test` runs libnfsd's and znfsd's tests, loopback tests running libnfsd in-process, the fuzz targets' fixed inputs, [layering.zig](src/layering.zig), and `znfst`'s self-tests: every case against libnfsd in-process.
 - **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig) or [state.zig](src/znfsd/state.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
 - **`znfst`:** `zig build torture` makes it ([test/torture/](test/torture/README.md)), an NFS, MOUNT, NLM, and NSM client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes. `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap` (`--locking` registers at `127.0.0.1:111`, for NLM and NSM); `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd). Judging znfsd, cases of open findings ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run.
@@ -441,6 +441,7 @@ Everything in sections 2 to 14 is built, except matching clients by host name ([
 | Linux interop | [run.sh](test/interop/run.sh) in CI on Fedora and Alpine, kernel groups required |
 | Connectathon, by hand | At `e9c4ce7`: Linux 7.2 (Fedora 45) passed basic, general, special, and lock, as root and as a user; macOS 27.2 basic, special, and lock |
 | Recovery, by hand | At `e9c4ce7`: Linux recovered locks after a server restart and a client crash, and kept handles across a restart and server-side renames, a remade file's old handle going stale; macOS's `rpc.statd` drops a restart's notice, so it doesn't reclaim |
+| Blocked-lock grants, by hand | At `2014906`: macOS 27.2 and Linux 7.2 waiters took znfsd's `GRANTED_MSG` within milliseconds of the holder's release ([tools/locktest](tools/locktest/README.md)) |
 | Windows 11, by hand | Mounted, wrote, locked, shared, and listed a 20,000-entry directory whole |
 | Crash consistency | Audited at `84486ca`; findings fixed ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |

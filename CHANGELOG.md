@@ -47,6 +47,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * [SECURITY.md](SECURITY.md): who and what znfsd trusts, how to report a vulnerability, and every parser of untrusted input with its bounds and fuzz target; new fuzz targets for replies to the server's own calls (now read by one function, `rpc.decodeReply`), Linux's mount points, and the state file
 * [tools/stop/loop.sh](tools/stop/README.md) starts and stops the daemon repeatedly, unprivileged, counting `stop`s that fail or hang
 * libnfsd's `callback.Caller.forgetHost`, forgetting every callback port remembered for a host, as when it restarts
+* [tools/locktest](tools/locktest/README.md)'s `locker` (`zig build locktest`) times a blocked `fcntl` lock's grant from a client VM; with it, macOS 27.2 and Linux 7.2 clients took znfsd's `GRANTED_MSG` within milliseconds, settling a review finding that macOS refuses them
 
 ### Changed
 
