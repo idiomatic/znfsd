@@ -123,7 +123,12 @@ pub const Nsm = struct {
     }
 
     pub fn program(n: *Nsm) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .reply_bound = replyBound };
+    }
+
+    /// The most bytes of results a call has: STAT's and MON's two words.
+    fn replyBound(_: *anyopaque, _: rpc.Call) usize {
+        return 8;
     }
 
     /// Records that `name`, at `address`, holds locks. Fails with
@@ -501,6 +506,25 @@ test "a host monitored again while its restart is handled stays monitored" {
     try n.monitor(io, "art", try .parse("192.168.213.11", 0));
     try notifyFrom(&n, try .parse("192.168.213.11", 800), "art");
     try testing.expect(n.hosts.contains(.{ .name = "art", .address = "192.168.213.11" }));
+}
+
+test "replies fit their bound" {
+    var n: Nsm = .init(testing.allocator, 3);
+    defer n.deinit();
+    var args: [max_name + 8]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(&@as([max_name]u8, @splat('a')));
+    for ([_]Proc{ .null, .stat, .mon, .unmon, .unmon_all, .simu_crash }) |proc| {
+        var out: [8]u8 = undefined;
+        var results: Io.Writer = .fixed(&out);
+        const c: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = w.buffered() };
+        try testing.expectEqual(rpc.Reply.success, n.handleCall(.{ .io = testing.io, .from = try .parse("192.168.213.11", 800), .protocol = .tcp }, c, &results));
+    }
+    var message: [max_name + 128]u8 = undefined;
+    var mw: Io.Writer = .fixed(&message);
+    const c: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.stat), .cred = .none, .verf = .none, .args = w.buffered() };
+    try c.encode(.init(&mw));
+    try testing.expectEqual(server.max_status_reply, server.replyRoom(&.{n.program()}, mw.buffered(), 1 << 24));
 }
 
 test "names of one host" {

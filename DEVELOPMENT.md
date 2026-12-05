@@ -285,7 +285,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **A failed write of a newly monitored host isn't retried:** the host stays in memory, unwritten, and later monitors return early ([state.zig:197](src/znfsd/state.zig:197)); NLM grants the lock anyway ([nlm.zig:360](src/libnfsd/nlm.zig:360)). Undo the add, or refuse the lock.
 * **Logs a stranger can grow:** NLM's callback warnings ([nlm.zig](src/libnfsd/nlm.zig)). Rate-limit them, as [server.zig](src/libnfsd/server.zig)'s `throttled` does connections' and datagrams'.
 * **Per-/64 limits let one subscriber fill every reserve:** about a /55 takes all locks, 76 /64s the blocked queue ([quota.zig:7](src/libnfsd/quota.zig:7)). Also cap per /56 or /48.
-* **No `reply_bound` for NLM or NSM:** each TCP call reserves a whole record, so a peer not reading NULL replies holds 16 MiB per connection ([server.zig](src/libnfsd/server.zig)). Bound each.
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
 * **Tests and tools:** dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
 

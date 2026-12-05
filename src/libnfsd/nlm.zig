@@ -42,6 +42,10 @@ pub const max_callbacks = 64;
 /// The length of the cookies GRANTED_MSG sends.
 pub const grant_cookie_len = 8;
 
+/// The most bytes of results a call has: TEST's refusal, with its cookie
+/// and the holder's owner handle, each up to `max_netobj`.
+pub const max_results = max_netobj * 2 + 64;
+
 /// GRANTED_MSG sends before an unconfirmed grant is released.
 pub const grant_sends = 5;
 
@@ -218,7 +222,11 @@ pub const Nlm = struct {
     }
 
     pub fn program(n: *Nlm) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .failure = failure };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = n, .handle = handle, .reply_bound = replyBound, .failure = failure };
+    }
+
+    fn replyBound(_: *anyopaque, _: rpc.Call) usize {
+        return max_results;
     }
 
     /// A synchronous procedure's refusal, after its cookie, for observers;
@@ -410,7 +418,7 @@ pub const Nlm = struct {
                 // source can't aim our callbacks at others.
                 if (!n.nfs.admits(ctx.from)) return .none;
                 const sync: Proc = @fromBackingInt(@intCast(call.proc - 5));
-                var buf: [max_netobj * 2 + 64]u8 = undefined;
+                var buf: [max_results]u8 = undefined;
                 var w: Io.Writer = .fixed(&buf);
                 try n.answer(ctx, call.cred, sync, &d, .init(&w));
                 n.sendLater(ctx.io, ctx.from, @fromBackingInt(call.proc + 5), w.buffered());
@@ -890,7 +898,7 @@ const Fixture = struct {
         var cw: Io.Writer = .fixed(&cred_buf);
         const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "art", .uid = f.uid, .gid = f.gid };
         try auth.encode(.init(&cw));
-        var b: [max_string + 512]u8 = undefined;
+        var b: [max_netobj * 4 + 512]u8 = undefined;
         var w: Io.Writer = .fixed(&b);
         const m: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .{ .flavor = .sys, .body = cw.buffered() }, .verf = .none, .args = args };
         try m.encode(.init(&w));
@@ -962,6 +970,30 @@ const Request = struct {
         return .{ .caller_name = r.who, .fh = fh_bytes, .oh = r.who, .svid = r.svid, .offset = r.offset, .len = r.len };
     }
 };
+
+test "replies fit their bound, TEST's longest refusal too" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    const long: [max_netobj]u8 = @splat('a');
+    var a: [max_netobj * 4]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = &long, .svid = 1 }).lockArgs(&a, &f.handle)));
+    const args = (Request{ .who = "hal", .svid = 2, .cookie = &long }).testArgs(&a, &f.handle);
+    var out: [server.max_status_reply - 8 + max_results]u8 = undefined;
+    const reply = (try f.dispatch(ctx, .@"test", args, &out)).?;
+    try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big)); // SUCCESS
+    var d: xdr.Decoder = .init(reply[24..]);
+    _ = try d.opaque_(max_netobj);
+    try testing.expectEqual(Stat.denied, try d.enumeration(Stat));
+    // The server gives a call no more room than that.
+    var call: [max_netobj * 4 + 128]u8 = undefined;
+    var w: Io.Writer = .fixed(&call);
+    const c: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.@"test"), .cred = .none, .verf = .none, .args = args };
+    try c.encode(.init(&w));
+    try testing.expectEqual(out.len, server.replyRoom(&f.programs, w.buffered(), 1 << 24));
+}
 
 test "client names reach logs escaped" {
     try testing.expectFmt("skynet\\x1b]0;hal\\x07 \\x5c\\xc2\\x9b~", "{f}", .{Printable{ .bytes = "skynet\x1b]0;hal\x07 \\\xc2\x9b~" }});
