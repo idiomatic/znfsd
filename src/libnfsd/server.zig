@@ -10,6 +10,54 @@ const quota = @import("quota.zig");
 const sys = @import("sys.zig");
 
 const log = std.log.scoped(.libnfsd);
+/// `log`, for `throttled`'s, whose own `log` hides it.
+const scoped_log = log;
+
+/// A message others' connections and datagrams can cause, before any export
+/// rule is checked: logged at most once a second, saying how many were
+/// left out since, so a flood can't grow the log. Each message has its own
+/// throttle, shared process-wide.
+fn throttled(comptime level: std.log.Level, comptime format: []const u8) type {
+    return struct {
+        var throttle: Throttle = .{};
+
+        fn log(io: Io, args: anytype) void {
+            const left_out = throttle.admit(now(io)) orelse return;
+            if (left_out == 0) return write(format, args);
+            write(format ++ " (and {d} more like it left out)", args ++ .{left_out});
+        }
+
+        fn write(comptime f: []const u8, args: anytype) void {
+            switch (level) {
+                .err => scoped_log.err(f, args),
+                .warn => scoped_log.warn(f, args),
+                .info => scoped_log.info(f, args),
+                .debug => scoped_log.debug(f, args),
+            }
+        }
+    };
+}
+
+/// When a throttled message may next be logged, and how many were left out
+/// meanwhile.
+const Throttle = struct {
+    /// Awake-clock nanoseconds.
+    next: std.atomic.Value(i64) = .init(0),
+    left_out: std.atomic.Value(u64) = .init(0),
+
+    const interval = std.time.ns_per_s;
+
+    /// At awake-clock time `at`, how many were left out since the last
+    /// message logged, if this one may be; else null, counting it left out.
+    fn admit(t: *Throttle, at: i64) ?u64 {
+        const due = t.next.load(.monotonic);
+        if (at < due or t.next.cmpxchgStrong(due, at + interval, .monotonic, .monotonic) != null) {
+            _ = t.left_out.fetchAdd(1, .monotonic);
+            return null;
+        }
+        return t.left_out.swap(0, .monotonic);
+    }
+};
 
 /// The name of a failing status of `S`, else null: a program's
 /// `failure`, for observers.
@@ -173,7 +221,7 @@ pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socke
         const message = socket.receive(io, in) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
-                log.warn("udp receive: {t}", .{err});
+                throttled(.warn, "udp receive: {t}").log(io, .{err});
                 continue;
             },
         };
@@ -182,7 +230,7 @@ pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socke
         const reply = dispatch(programs, ctx, message.data, out) orelse continue;
         socket.send(io, &message.from, reply) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            else => log.warn("udp send: {t}", .{err}),
+            else => throttled(.warn, "udp send: {t}").log(io, .{err}),
         };
     }
 }
@@ -364,13 +412,13 @@ pub fn serveTcp(
             // Until a descriptor or memory frees up, accepting fails at
             // once, so wait first.
             error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
-                if (backoff.nanoseconds == 0) log.warn("tcp accept: {t}; backing off", .{err});
+                if (backoff.nanoseconds == 0) throttled(.warn, "tcp accept: {t}; backing off").log(io, .{err});
                 backoff = .fromNanoseconds(std.math.clamp(backoff.nanoseconds * 2, 10 * std.time.ns_per_ms, std.time.ns_per_s));
                 try io.sleep(backoff, .awake);
                 continue;
             },
             else => {
-                log.warn("tcp accept: {t}", .{err});
+                throttled(.warn, "tcp accept: {t}").log(io, .{err});
                 continue;
             },
         };
@@ -381,14 +429,14 @@ pub fn serveTcp(
             stream.close(io);
             switch (err) {
                 error.Canceled => return error.Canceled,
-                else => |e| log.warn("tcp: refusing {f}: {t}", .{ stream.socket.address, e }),
+                else => |e| throttled(.warn, "tcp: refusing {f}: {t}").log(io, .{ stream.socket.address, e }),
             }
             continue;
         };
         std.debug.assert(sys.actingAsServer());
         connections.concurrent(io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
             pool.leave(io, peer);
-            log.warn("tcp connection: {t}", .{err});
+            throttled(.warn, "tcp connection: {t}").log(io, .{err});
             stream.close(io);
         };
     }
@@ -563,13 +611,13 @@ const Connection = struct {
         c.reserve(room, slot.held) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => |e| {
-                log.info("tcp: {f}: {t}", .{ c.ctx.from, e });
+                throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, e });
                 return c.broken();
             },
         };
         slot.held += room;
         slot.allocateReply(c.io, c.gpa, room) catch {
-            log.warn("tcp: out of memory", .{});
+            throttled(.warn, "tcp: out of memory").log(c.io, .{});
             return c.broken();
         };
         const reply = dispatch(c.programs, c.ctx, slot.message.items, slot.out) orelse return;
@@ -731,7 +779,7 @@ pub fn serveConnection(
         switch (err) {
             error.Canceled => return error.Canceled,
             else => |e| {
-                log.warn("tcp: refusing {f}: {t}", .{ stream.socket.address, e });
+                throttled(.warn, "tcp: refusing {f}: {t}").log(io, .{ stream.socket.address, e });
                 return;
             },
         }
@@ -784,11 +832,11 @@ fn serveAdmitted(
         const slot = c.takeSlot() catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Idle, error.RecordStalled => {
-                log.info("tcp: {f}: {t}", .{ c.ctx.from, err });
+                throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err });
                 break;
             },
             error.ReplyStalled => {
-                log.warn("tcp: {f}: {t}", .{ c.ctx.from, err });
+                throttled(.warn, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err });
                 c.broken();
                 break;
             },
@@ -804,12 +852,12 @@ fn serveAdmitted(
             switch (cause) {
                 error.Canceled => return error.Canceled,
                 error.EndOfStream => {},
-                error.Idle, error.RecordStalled => log.info("tcp: {f}: {t}", .{ c.ctx.from, cause }),
+                error.Idle, error.RecordStalled => throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, cause }),
                 error.ReplyStalled => {
-                    log.warn("tcp: {f}: {t}", .{ c.ctx.from, cause });
+                    throttled(.warn, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, cause });
                     c.broken();
                 },
-                else => log.warn("tcp read: {f}: {t}", .{ c.ctx.from, cause }),
+                else => throttled(.warn, "tcp read: {f}: {t}").log(c.io, .{ c.ctx.from, cause }),
             }
             break;
         };
@@ -832,6 +880,17 @@ fn serveAdmitted(
 }
 
 const testing = std.testing;
+
+test "throttled messages are logged at most once a second, counting the rest" {
+    var t: Throttle = .{};
+    const second = std.time.ns_per_s;
+    try testing.expectEqual(0, t.admit(5 * second));
+    for (0..99) |i| try testing.expectEqual(null, t.admit(5 * second + @as(i64, @intCast(i)) * 1000));
+    try testing.expectEqual(99, t.admit(6 * second));
+    try testing.expectEqual(null, t.admit(6 * second + 1));
+    try testing.expectEqual(1, t.admit(8 * second));
+    try testing.expectEqual(0, t.admit(10 * second));
+}
 
 const Echo = struct {
     calls: usize = 0,
