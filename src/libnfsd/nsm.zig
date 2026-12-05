@@ -91,8 +91,8 @@ pub const Nsm = struct {
     mutex: Io.Mutex = .init,
     /// Monitored hosts, owning their strings.
     hosts: std.HashMapUnmanaged(Host, void, Host.Context, std.hash_map.default_max_load_percentage) = .empty,
-    /// How many are monitored from each peer (`quota.Peer`), without zeros.
-    by_peer: std.AutoHashMapUnmanaged(quota.Peer, usize) = .empty,
+    /// How many are monitored from each peer and site (`quota.Tally`).
+    by_peer: quota.Tally = .{},
 
     pub fn init(gpa: std.mem.Allocator, state: u32) Nsm {
         return .{ .gpa = gpa, .state = state };
@@ -114,11 +114,7 @@ pub const Nsm = struct {
     fn removeLocked(n: *Nsm, key: *Host) void {
         const owned = key.*;
         n.hosts.removeByPtr(key);
-        if (quota.peerOfText(owned.address)) |p| {
-            const entry = n.by_peer.getEntry(p).?;
-            entry.value_ptr.* -= 1;
-            if (entry.value_ptr.* == 0) n.by_peer.removeByPtr(entry.key_ptr);
-        }
+        n.by_peer.remove(owned.address, 1);
         n.free(owned);
     }
 
@@ -141,14 +137,11 @@ pub const Nsm = struct {
         if (n.hosts.contains(host)) return;
         if (!n.fitsLocked(host)) return error.TooManyHosts;
         try n.hosts.ensureUnusedCapacity(n.gpa, 1);
-        try n.by_peer.ensureUnusedCapacity(n.gpa, 1);
+        try n.by_peer.ensureUnusedCapacity(n.gpa);
         const owned_name = try n.gpa.dupe(u8, name);
         errdefer n.gpa.free(owned_name);
         n.hosts.putAssumeCapacityNoClobber(.{ .name = owned_name, .address = try n.gpa.dupe(u8, host.address) }, {});
-        if (quota.peerOf(address)) |p| {
-            const gop = n.by_peer.getOrPutAssumeCapacity(p);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-        }
+        n.by_peer.add(host.address, 1);
         if (n.store) |s| s.monitor(s.ptr, host);
     }
 
@@ -163,8 +156,7 @@ pub const Nsm = struct {
 
     fn fitsLocked(n: *const Nsm, host: Host) bool {
         if (n.hosts.contains(host)) return true;
-        const held = if (quota.peerOfText(host.address)) |p| n.by_peer.get(p) orelse 0 else null;
-        return n.limits.admits(n.hosts.count(), held);
+        return n.limits.admitsHeld(n.hosts.count(), n.by_peer.held(host.address));
     }
 
     /// Whether `name` is monitored at `address`, the only place requests
@@ -613,7 +605,7 @@ test "monitored names count IPv6 by /64" {
     try n.forget(io, "skynet4");
     try n.forget(io, "skynet2");
     try n.forget(io, "skynet3");
-    try testing.expectEqual(0, n.by_peer.count());
+    try testing.expectEqual(0, n.by_peer.peers.count());
 }
 
 test "forget hosts by name or by address" {

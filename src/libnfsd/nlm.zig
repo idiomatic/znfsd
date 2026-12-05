@@ -574,22 +574,20 @@ pub const Nlm = struct {
     /// Fails with `TooManyWaiters` past the limits.
     fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, monitoring: Monitoring, lock: LockArgs, address: net.IpAddress) !void {
         var from_buf: [64]u8 = undefined;
-        const from = nsm_.addressText(address, &from_buf);
+        const from_text = nsm_.addressText(address, &from_buf);
         const peer = quota.peerOf(address);
+        const site = quota.siteOf(address);
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
-        var from_peer: usize = 0;
+        var from: quota.Held = .{ .peer = 0 };
         for (n.waiters.items) |*w| {
             var buf: [64]u8 = undefined;
             const owner = w.owner(&buf);
-            if (std.meta.eql(w.file, file) and owner.eql(lock.owner(from)) and std.meta.eql(w.lock.range(), lock.range())) return;
-            if (peer != null and std.meta.eql(quota.peerOf(w.address), peer)) from_peer += 1;
+            if (std.meta.eql(w.file, file) and owner.eql(lock.owner(from_text)) and std.meta.eql(w.lock.range(), lock.range())) return;
+            count(&from, w.address, peer, site);
         }
-        for (n.grants.items) |*g| {
-            if (peer != null and std.meta.eql(quota.peerOf(g.waiter.address), peer)) from_peer += 1;
-        }
-        const held: ?usize = if (peer != null) from_peer else null;
-        if (!n.limits.admits(n.waiters.items.len + n.grants.items.len, held)) return error.TooManyWaiters;
+        for (n.grants.items) |*g| count(&from, g.waiter.address, peer, site);
+        if (!n.limits.admitsHeld(n.waiters.items.len + n.grants.items.len, if (peer != null) from else null)) return error.TooManyWaiters;
         try n.waiters.ensureUnusedCapacity(n.gpa, 1);
         var owned: Waiter = .{
             .file = file,
@@ -604,6 +602,13 @@ pub const Nlm = struct {
         errdefer n.gpa.free(owned.lock.fh);
         owned.lock.oh = try n.gpa.dupe(u8, lock.oh);
         n.waiters.appendAssumeCapacity(owned);
+    }
+
+    /// Counts in `held` a request waiting from `address`, if from `peer`
+    /// or `site`.
+    fn count(held: *quota.Held, address: net.IpAddress, peer: ?quota.Peer, site: ?quota.Site) void {
+        if (peer != null and std.meta.eql(quota.peerOf(address), peer)) held.peer += 1;
+        if (site != null and std.meta.eql(quota.siteOf(address), site)) held.site += 1;
     }
 
     /// Stops a request waiting; if it was granted unbeknownst to its

@@ -282,7 +282,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 * **Directory changes need read permission on the directory:** CREATE, REMOVE, RENAME, and the others open their directory for reading through `where` ([nfs.zig](src/libnfsd/nfs.zig)), so they fail in a write-and-search-only (0300) directory, where Linux's server succeeds. Open with `openDirSafe`, as `openParent` now does.
 * **A failed write of a newly monitored host isn't retried:** the host stays in memory, unwritten, and later monitors return early ([state.zig:197](src/znfsd/state.zig:197)); NLM grants the lock anyway ([nlm.zig:360](src/libnfsd/nlm.zig:360)). Undo the add, or refuse the lock.
-* **Per-/64 limits let one subscriber fill every reserve:** about a /55 takes all locks, 76 /64s the blocked queue ([quota.zig:7](src/libnfsd/quota.zig:7)). Also cap per /56 or /48.
+* **Mount records count IPv6 only by /64:** one /48's /64s can fill the reserve ([mount.zig:331](src/libnfsd/mount.zig:331)), as locks' could; count them with `quota.Tally` and `Limits.admitsHeld`, as locks, blocked requests, and monitored hosts now are.
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
 * **Tests and tools:** dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
 
