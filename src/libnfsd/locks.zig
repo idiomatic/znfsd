@@ -400,24 +400,26 @@ pub const Locks = struct {
         }
     }
 
-    /// Releases every lock `host` holds; returns how many.
-    pub fn releaseHost(l: *Locks, io: Io, host: []const u8) !usize {
+    /// Releases every lock held under the name `key`, or from the address
+    /// `key` (`nsm.addressText`); returns how many.
+    pub fn releaseHost(l: *Locks, io: Io, key: []const u8) !usize {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
-        return l.releaseWhere(HostMatch{ .host = host });
+        return l.releaseWhere(KeyMatch{ .key = key });
     }
 
-    /// Releases the locks `host` holds on `file`; returns how many.
-    pub fn releaseHostFile(l: *Locks, io: Io, host: []const u8, file: File) !usize {
+    /// Releases the locks on `file` held under the name `key`, or from the
+    /// address `key`; returns how many.
+    pub fn releaseHostFile(l: *Locks, io: Io, key: []const u8, file: File) !usize {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
-        return l.releaseWhereIn(file, HostMatch{ .host = host });
+        return l.releaseWhereIn(file, KeyMatch{ .key = key });
     }
 
-    const HostMatch = struct {
-        host: []const u8,
-        fn matches(m: HostMatch, o: Owner) bool {
-            return std.mem.eql(u8, o.host, m.host);
+    const KeyMatch = struct {
+        key: []const u8,
+        fn matches(m: KeyMatch, o: Owner) bool {
+            return std.mem.eql(u8, o.host, m.key) or std.mem.eql(u8, o.address, m.key);
         }
     };
 
@@ -583,6 +585,10 @@ test "release a host's locks" {
     try testing.expectEqual(1, try l.releaseHost(io, "hal"));
     try testing.expect(!try l.hostHolds(io, "hal"));
     try testing.expectEqual(1, l.count);
+    // By address, too.
+    try testing.expectEqual(0, try l.releaseHostFile(io, art.address, file_a));
+    try testing.expectEqual(1, try l.releaseHost(io, art.address));
+    try testing.expectEqual(0, l.count);
 }
 
 test "only the owner's own address releases its locks" {

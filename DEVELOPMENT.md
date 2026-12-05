@@ -288,7 +288,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **Per-/64 limits let one subscriber fill every reserve:** about a /55 takes all locks, 76 /64s the blocked queue ([quota.zig:7](src/libnfsd/quota.zig:7)). Also cap per /56 or /48.
 * **No `reply_bound` for NLM or NSM:** each TCP call reserves a whole record, so a peer not reading NULL replies holds 16 MiB per connection ([server.zig](src/libnfsd/server.zig)). Bound each.
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
-* **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
 * **Tests and tools:** dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
 
 ## Documentation findings

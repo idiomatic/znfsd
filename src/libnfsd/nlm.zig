@@ -264,37 +264,46 @@ pub const Nlm = struct {
         return .{ .ptr = n, .call = S.call };
     }
 
-    /// Releases `host`'s locks and waits everywhere, then grants what
-    /// waited on them. Returns how many locks went.
-    pub fn releaseHost(n: *Nlm, io: Io, host: []const u8) !usize {
-        const released = try n.locks.releaseHost(io, host);
+    /// Releases the locks and waits held under the name `key`, or from the
+    /// address `key` (`nsm.addressText`), everywhere, as for an
+    /// administrator, then grants what waited on them. Returns how many
+    /// locks went.
+    pub fn releaseHost(n: *Nlm, io: Io, key: []const u8) !usize {
+        const released = try n.locks.releaseHost(io, key);
         const Match = struct {
-            host: []const u8,
+            key: []const u8,
             fn matches(m: @This(), w: Waiter) bool {
-                return std.mem.eql(u8, w.lock.caller_name, m.host);
+                return keyMatches(w, m.key);
             }
         };
-        try n.dropWaits(io, Match{ .host = host });
-        try n.unmonitorIdleNamed(io, host);
+        try n.dropWaits(io, Match{ .key = key });
+        try n.unmonitorIdleMatching(io, key);
         try n.wake(io);
         return released;
     }
 
-    /// Releases `host`'s locks and waits on `file`, then grants what waited
-    /// on them. Returns how many locks went.
-    pub fn releaseHostFile(n: *Nlm, io: Io, host: []const u8, file: locks_.File) !usize {
-        const released = try n.locks.releaseHostFile(io, host, file);
+    /// Releases the locks and waits on `file` held under the name `key`, or
+    /// from the address `key`, then grants what waited on them. Returns how
+    /// many locks went.
+    pub fn releaseHostFile(n: *Nlm, io: Io, key: []const u8, file: locks_.File) !usize {
+        const released = try n.locks.releaseHostFile(io, key, file);
         const Match = struct {
-            host: []const u8,
+            key: []const u8,
             file: locks_.File,
             fn matches(m: @This(), w: Waiter) bool {
-                return std.mem.eql(u8, w.lock.caller_name, m.host) and std.meta.eql(w.file, m.file);
+                return keyMatches(w, m.key) and std.meta.eql(w.file, m.file);
             }
         };
-        try n.dropWaits(io, Match{ .host = host, .file = file });
-        try n.unmonitorIdleNamed(io, host);
+        try n.dropWaits(io, Match{ .key = key, .file = file });
+        try n.unmonitorIdleMatching(io, key);
         try n.wake(io);
         return released;
+    }
+
+    /// Whether `w` waits under the name `key`, or from the address `key`.
+    fn keyMatches(w: Waiter, key: []const u8) bool {
+        var buf: [64]u8 = undefined;
+        return std.mem.eql(u8, w.lock.caller_name, key) or std.mem.eql(u8, nsm_.addressText(w.address, &buf), key);
     }
 
     /// Releases the locks and waits `host` holds from `address`, as when it
@@ -342,13 +351,12 @@ pub const Nlm = struct {
         if (!try n.locks.hostHoldsAt(io, host.name, host.address)) n.nsm.unmonitor(io, host) catch {};
     }
 
-    /// Unmonitors `name` wherever it holds no locks.
-    fn unmonitorIdleNamed(n: *Nlm, io: Io, name: []const u8) !void {
+    /// Unmonitors each host named `key`, or at the address `key`, that
+    /// holds no locks.
+    fn unmonitorIdleMatching(n: *Nlm, io: Io, key: []const u8) !void {
         var arena_state: std.heap.ArenaAllocator = .init(n.gpa);
         defer arena_state.deinit();
-        for (try n.nsm.addressesOf(io, arena_state.allocator(), name)) |at| {
-            try n.unmonitorIdle(io, .{ .name = name, .address = at });
-        }
+        for (try n.nsm.hostsMatching(io, arena_state.allocator(), key)) |h| try n.unmonitorIdle(io, h);
     }
 
     /// Takes a lock for LOCK, monitoring its host; returns whether it was

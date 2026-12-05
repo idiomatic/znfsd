@@ -572,18 +572,21 @@ const Daemon = struct {
             },
             .del => {
                 if (args.len < 1 or args.len > 2) return usage(err, "lock del HOST [PATH]");
+                // HOST is a name, or an address written as locks record it.
+                var key_buf: [64]u8 = undefined;
+                const key = if (Io.net.IpAddress.parse(args[0], 0)) |a| libnfsd.nsm.addressText(a, &key_buf) else |_| args[0];
                 const released = if (args.len == 2) released: {
                     const file = try fileOf(d.io, d.files, args[1]) orelse {
                         try err.print("znfsd: {s}: no such file\n", .{args[1]});
                         return 1;
                     };
-                    break :released try d.nlm.releaseHostFile(d.io, args[0], file);
-                } else try d.nlm.releaseHost(d.io, args[0]);
+                    break :released try d.nlm.releaseHostFile(d.io, key, file);
+                } else try d.nlm.releaseHost(d.io, key);
                 if (released == 0) {
                     try err.writeAll("znfsd: no such locks\n");
                     return 1;
                 }
-                if (args.len == 1) try d.nsm.forget(d.io, args[0]);
+                if (args.len == 1) try d.nsm.forget(d.io, key);
                 return 0;
             },
             .add, .set => unreachable,
@@ -1359,6 +1362,28 @@ test "mount and lock lists escape what clients send, so it can't drive the termi
         \\hal\x0d\x0a  inode 2  0-0  exclusive
         \\
     , h.out.written());
+}
+
+test "lock del releases a host's locks by name or address, and forgets its monitor" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const io = testing.io;
+    const file: libnfsd.locks.File = .{ .fsid = 1, .inode = 2, .generation = 0 };
+    const hal: libnfsd.locks.Owner = .{ .host = "hal", .address = "fd00::12", .svid = 1, .oh = "x" };
+    const art: libnfsd.locks.Owner = .{ .host = "art", .address = "192.168.213.11", .svid = 1, .oh = "y" };
+    try testing.expect(try h.locks.acquire(io, file, hal, true, .{ .start = 0, .end = 1 }));
+    try testing.expect(try h.locks.acquire(io, file, art, true, .{ .start = 2, .end = 3 }));
+    try h.nsm.monitor(io, "hal", try .parse("fd00::12", 0));
+    try h.nsm.monitor(io, "art", try .parse("192.168.213.11", 0));
+    try testing.expectEqual(1, h.command(&.{ "lock", "del", "skynet" }));
+    // An address, in any spelling.
+    try testing.expectEqual(0, h.command(&.{ "lock", "del", "fd00:0::0012" }));
+    try testing.expect(!try h.locks.hostHolds(io, "hal"));
+    try testing.expectEqual(1, h.nsm.hosts.count());
+    try testing.expectEqual(0, h.command(&.{ "lock", "del", "art" }));
+    try testing.expectEqual(0, h.nsm.hosts.count());
+    try testing.expectEqual(0, try h.locks.len(io));
 }
 
 test "mount list and del act on this run's records, and del forgets the host's monitor" {

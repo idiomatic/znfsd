@@ -171,14 +171,16 @@ pub const Nsm = struct {
         return n.hosts.contains(.{ .name = name, .address = addressText(address, &buf) });
     }
 
-    /// The addresses `name` is monitored at, in `arena`.
-    pub fn addressesOf(n: *Nsm, io: Io, arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
+    /// The monitored hosts named `key`, or at the address `key`, in
+    /// `arena`.
+    pub fn hostsMatching(n: *Nsm, io: Io, arena: std.mem.Allocator, key: []const u8) ![]const Host {
+        var out: std.ArrayList(Host) = .empty;
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
         var it = n.hosts.keyIterator();
         while (it.next()) |h| {
-            if (std.mem.eql(u8, h.name, name)) try out.append(arena, try arena.dupe(u8, h.address));
+            if (!std.mem.eql(u8, h.name, key) and !std.mem.eql(u8, h.address, key)) continue;
+            try out.append(arena, .{ .name = try arena.dupe(u8, h.name), .address = try arena.dupe(u8, h.address) });
         }
         return out.items;
     }
