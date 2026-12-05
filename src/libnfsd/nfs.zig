@@ -55,7 +55,6 @@ pub const Proc = enum(u32) {
     fsinfo = 19,
     pathconf = 20,
     commit = 21,
-    _,
 };
 
 pub const Status = enum(u32) {
@@ -276,7 +275,9 @@ pub const Nfs = struct {
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
         const n: *Nfs = @ptrCast(@alignCast(ptr));
-        if (call.proc == @backingInt(Proc.null)) return .success;
+        // RFC 5531 §9: a procedure the program lacks is PROC_UNAVAIL.
+        const proc = std.enums.fromInt(Proc, call.proc) orelse return .proc_unavail;
+        if (proc == .null) return .success;
         if (call.cred.flavor != .sys) return .{ .auth_error = .tooweak };
         const auth = rpc.AuthSys.decode(call.cred.body) catch return .{ .auth_error = .badcred };
         var r: Request = .{
@@ -289,7 +290,7 @@ pub const Nfs = struct {
             .results = results,
         };
         defer if (n.root) sys.revert();
-        r.dispatch(@fromBackingInt(@intCast(call.proc))) catch |err| return switch (err) {
+        r.dispatch(proc) catch |err| return switch (err) {
             error.Truncated, error.TooLong, error.Invalid => .garbage_args,
             error.WriteFailed, error.OutOfMemory, error.Canceled, error.ResumeFailed => .system_err,
         };
@@ -389,7 +390,6 @@ const Request = struct {
             .rename => try r.rename(),
             .link => try r.link(),
             .commit => try r.commit(),
-            _ => try r.status(.notsupp),
         }
     }
 
@@ -2281,6 +2281,17 @@ fn createdHandle(results: []const u8) ![fh.size]u8 {
     var d = try expectStatus(.ok, results);
     try testing.expect(try d.boolean());
     return (try d.opaque_(64))[0..fh.size].*;
+}
+
+test "procedures past COMMIT are PROC_UNAVAIL" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_]u32{ @backingInt(Proc.commit) + 1, 0xffff_ffff }) |proc| {
+        const reply = try f.callWhole(f.nfs.program(), proc, "");
+        try testing.expectEqual(@backingInt(rpc.AcceptStat.proc_unavail), std.mem.readInt(u32, reply[20..24], .big));
+        try testing.expectEqual(24, reply.len);
+    }
 }
 
 test "a request that can't act as its caller again fails" {

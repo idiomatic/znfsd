@@ -5,7 +5,6 @@
 //! this list with its fix. The self-tests skip them.
 
 pub const failures = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "rpc.proc-unavail", .why = "NFS answers an unknown procedure NFS3ERR_NOTSUPP, not PROC_UNAVAIL" },
     .{ .name = "nlm.removed-file", .why = "locks outlive their removed file, held on a new one given its inode (Linux; APFS never reuses inodes)" },
 };
 
