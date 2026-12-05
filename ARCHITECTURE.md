@@ -304,7 +304,7 @@ Each request returns to the server's identity when it ends. Handles are found as
 
 ### Owner override
 
-znfsd opens files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, through its directory opened for lookups only, so a directory the owner may search but not list (0711) serves, then restores the mode, checking the inode throughout. Not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. SETATTR's sync opens a file as COMMIT does, owner override included (§6).
+znfsd opens files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, through its directory opened for lookups only, so a directory the owner may search but not list (0711) serves, then restores the mode, checking the inode throughout. Overrides, and SETATTR's mode changes, hold one lock from reading the mode to restoring it, so two at once can't restore the mode the other set for the moment, nor undo a SETATTR made meanwhile; nothing held waits, the open being nonblocking. Not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. SETATTR's sync opens a file as COMMIT does, owner override included (§6).
 
 ### `--run-as` and unprivileged servers
 
@@ -364,6 +364,7 @@ libnfsd's dispatcher tells an optional observer (`Config.observer`) of every ans
 | --- | --- | --- |
 | The export table | an atomic pointer | Swapped whole after each change; replaced tables kept until exit, as requests may still read them. |
 | Last-known paths | the path cache's lock | Waited on as the server, never while acting as a caller. |
+| A file's mode during an owner override | the override lock | Waited on as the server; held only for calls that don't wait (§9). |
 | Locks, blocked requests, monitored hosts | NLM's and NSM's locks | Callbacks and notices go in the background, at most 64 at once. |
 | A TCP connection's replies | a per-connection write lock | Replies written whole, in any order. |
 | Call buffers | the process-wide budget | Calls wait only on calls not waiting (§4). |

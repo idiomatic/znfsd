@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* Owner overrides made at once on one file no longer leave its mode changed (in tests, a 0444 file was left 0644 in about half of rounds of eight): overrides, and SETATTR's mode changes, take turns from reading the mode to restoring it
 * SETATTR, LINK, and the owner override need only search permission on the file's directory, as a local program does, not read: SETATTR no longer answers STALE, and owners can again write files they made read-only, in a directory they may search but not list (0711)
 * RENAME and LINK answer ACCES, not STALE, when the caller can't reach the target directory: their second handle is found as the server, as the first is, and only then used as the caller
 * A UMNT from a host no export rule covers no longer looks up each component of its path as the server; its records match by the path's text, trailing slashes trimmed

@@ -635,7 +635,7 @@ const Request = struct {
         var e = if (f.match.rule.options.read_only)
             sys.openVerified(f.path, .{}, f.handle.inode, &fd, &now)
         else
-            sys.openOwned(f.path, .{}, f.handle.inode, &fd, &now);
+            try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &now);
         if (e == .SUCCESS) {
             e = sys.readFd(fd, offset, data, &got);
             sys.closeFd(fd);
@@ -936,7 +936,7 @@ const Request = struct {
     }
 
     /// Checks and applies `s` to `f`'s file.
-    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) sys.ResumeError!Status {
+    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) (Io.Cancelable || sys.ResumeError)!Status {
         if (f.match.rule.options.read_only) return .rofs;
         if (guard) |g| if (g.sec != f.attr.ctime.sec or g.nsec != f.attr.ctime.nsec) return .not_sync;
         const c = r.creds(f.match.rule);
@@ -965,7 +965,7 @@ const Request = struct {
         if (s.size) |size| {
             var fd: sys.Fd = undefined;
             var now: sys.Attr = undefined;
-            var e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
+            var e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
             if (e != .SUCCESS) return .fromErrno(e);
             defer sys.closeFd(fd);
             e = sys.truncateFd(fd, size);
@@ -979,7 +979,7 @@ const Request = struct {
         if (pe != .ok) return pe;
         defer sys.closeFd(parent.fd);
         if (s.mode) |mode| if (kind != .lnk) {
-            const e = sys.chmodIn(parent.fd, parent.name, mode & 0o7777);
+            const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, mode & 0o7777);
             if (e != .SUCCESS) return .fromErrno(e);
         };
         if (s.uid != null or s.gid != null) {
@@ -992,7 +992,7 @@ const Request = struct {
         }
         // RFC 1813 §4.7: the change reaches storage before the reply, as
         // Linux's server's `commit_metadata` does.
-        return if (try syncChanged(f, kind, parent.fd) == .SUCCESS) .ok else .io;
+        return if (try syncChanged(r.ctx.io, f, kind, parent.fd) == .SUCCESS) .ok else .io;
     }
 
     /// Flushes `f`'s changed attributes to stable storage. A file is opened
@@ -1001,14 +1001,14 @@ const Request = struct {
     /// sync needs it open. What can't be opened (links, devices, and FIFOs,
     /// unsafe to open, or what the server can't read either) is flushed
     /// through `parent`'s file system.
-    fn syncChanged(f: Found, kind: Ftype, parent: sys.Fd) sys.ResumeError!sys.E {
+    fn syncChanged(io: Io, f: Found, kind: Ftype, parent: sys.Fd) (Io.Cancelable || sys.ResumeError)!sys.E {
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
         var e: sys.E = undefined;
         switch (kind) {
             .reg => {
-                e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
-                if (e == .ACCES) e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &now);
+                e = try sys.openOwned(io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &now);
+                if (e == .ACCES) e = try sys.openOwned(io, f.path, .{}, f.handle.inode, &fd, &now);
             },
             .dir => {
                 e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
@@ -1101,7 +1101,7 @@ const Request = struct {
         const n = @min(count, data.len);
         var fd: sys.Fd = undefined;
         var post: sys.Attr = undefined;
-        var e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
+        var e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
         if (e == .SUCCESS) {
             e = sys.writeAt(fd, offset, data[0..n]);
             if (e == .SUCCESS and stable != .unstable) e = sys.sync(fd);
@@ -1138,8 +1138,8 @@ const Request = struct {
             if (f.match.rule.options.read_only) {
                 e = sys.openVerified(f.path, .{}, f.handle.inode, &fd, &post);
             } else {
-                e = sys.openOwned(f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
-                if (e == .ACCES) e = sys.openOwned(f.path, .{}, f.handle.inode, &fd, &post);
+                e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
+                if (e == .ACCES) e = try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &post);
             }
             if (e == .SUCCESS) {
                 e = sys.sync(fd);
@@ -1272,7 +1272,7 @@ const Request = struct {
             .unchecked => |*s| {
                 r.inward(s);
                 const e = r.createNew(&w, s.*);
-                return r.made(&w, if (e == .EXIST) r.truncateExisting(&w, s.size) else e);
+                return r.made(&w, if (e == .EXIST) try r.truncateExisting(&w, s.size) else e);
             },
             .guarded => |*s| {
                 r.inward(s);
@@ -1287,7 +1287,7 @@ const Request = struct {
     /// a non-owner's CREATE isn't refused for want of changing them.
     /// Truncating needs write permission or ownership, as WRITE does;
     /// unprivileged, nothing else checks it.
-    fn truncateExisting(r: *Request, w: *const Where, size: ?u64) sys.E {
+    fn truncateExisting(r: *Request, w: *const Where, size: ?u64) (Io.Cancelable || sys.ResumeError)!sys.E {
         var existing: sys.Attr = undefined;
         var e = sys.statAt(w.fd, w.name, &existing);
         if (e != .SUCCESS) return e;
@@ -1304,7 +1304,7 @@ const Request = struct {
         const path = w.path(&buf) orelse return .NAMETOOLONG;
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
-        e = sys.openOwned(path, .{ .ACCMODE = .WRONLY }, existing.ino, &fd, &now);
+        e = try sys.openOwned(r.ctx.io, path, .{ .ACCMODE = .WRONLY }, existing.ino, &fd, &now);
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
         e = sys.truncateFd(fd, to);

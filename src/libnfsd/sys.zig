@@ -415,12 +415,18 @@ pub fn chmodIn(dir: Fd, name: [*:0]const u8, mode: u32) E {
     return check(c.fchmodat(dir, name, @intCast(mode & 0o7777), c.AT.SYMLINK_NOFOLLOW));
 }
 
+/// Serializes owner overrides, and mode changes made meanwhile, so none
+/// restores a mode another set briefly as the file's own. Held only for
+/// calls that don't wait (a stat, two mode changes, and a nonblocking open),
+/// and taken as the server.
+var override_mutex: std.Io.Mutex = .init;
+
 /// Opens like `openVerified`, but when refused for want of permission on a
 /// file the effective user owns (the caller being acted as, else this
 /// process), briefly grants the owner read and write to open it, as a local
 /// owner could: an owner may always change a file's mode, and a file stays
 /// usable once open. Linux's kernel server calls this the owner override.
-pub fn openOwned(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) E {
+pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) (std.Io.Cancelable || ResumeError)!E {
     const e = openVerified(path, flags, ino, fd, attr);
     if (e != .ACCES) return e;
     const owner = if (acting) |a| a.uid else c.geteuid();
@@ -437,6 +443,8 @@ pub fn openOwned(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr
     @memcpy(name_buf[0..base.len], base);
     name_buf[base.len] = 0;
     const name = name_buf[0..base.len :0];
+    try lockAsServer(&override_mutex, io);
+    defer override_mutex.unlock(io);
     var before: Attr = undefined;
     if (statAt(dir, name, &before) != .SUCCESS or before.ino != ino) return .STALE;
     if (before.uid != owner or before.mode & std.posix.S.IFMT != std.posix.S.IFREG) return e;
@@ -456,6 +464,14 @@ pub fn openOwned(path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr
         return .STALE;
     }
     return .SUCCESS;
+}
+
+/// `chmodIn`, never during an owner override, which would restore the mode
+/// it read before this change.
+pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, mode: u32) (std.Io.Cancelable || ResumeError)!E {
+    try lockAsServer(&override_mutex, io);
+    defer override_mutex.unlock(io);
+    return chmodIn(dir, name, mode);
 }
 
 pub fn setTimesIn(dir: Fd, name: [*:0]const u8, atime: SetTime, mtime: SetTime) E {
@@ -1389,12 +1405,46 @@ test "an owner opens their own file whatever its mode" {
     closeFd(fd);
 
     try testing.expectEqual(E.ACCES, openVerified(path, .{ .ACCMODE = .WRONLY }, attr.ino, &fd, &attr));
-    try testing.expectEqual(E.SUCCESS, openOwned(path, .{ .ACCMODE = .WRONLY }, attr.ino, &fd, &attr));
+    try testing.expectEqual(E.SUCCESS, try openOwned(testing.io, path, .{ .ACCMODE = .WRONLY }, attr.ino, &fd, &attr));
     try testing.expectEqual(E.SUCCESS, writeAt(fd, 0, "2001"));
     closeFd(fd);
     // The mode is as it was.
     try testing.expectEqual(E.SUCCESS, lstat(path, &attr));
     try testing.expectEqual(0, attr.mode & 0o7777);
+}
+
+test "owner overrides at once leave the file's mode as it was" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [max_path]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/ro", .{buf[0..n]}, 0);
+    defer std.testing.allocator.free(path);
+    const Override = struct {
+        fn run(p: [*:0]const u8, ino: u64) std.Io.Cancelable!void {
+            var fd: Fd = undefined;
+            var at: Attr = undefined;
+            const e = openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at) catch |err| switch (err) {
+                error.ResumeFailed => unreachable, // nothing paused
+                else => |x| return x,
+            };
+            if (e == .SUCCESS) closeFd(fd);
+        }
+    };
+    for (0..200) |_| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "ro", .data = "x" });
+        try std.testing.expectEqual(0, c.chmod(path, 0o444));
+        var a: Attr = undefined;
+        try std.testing.expectEqual(E.SUCCESS, lstat(path, &a));
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        for (0..8) |_| try group.concurrent(io, Override.run, .{ path.ptr, a.ino });
+        try group.await(io);
+        try std.testing.expectEqual(E.SUCCESS, lstat(path, &a));
+        try std.testing.expectEqual(0o444, a.mode & 0o777);
+        try tmp.dir.deleteFile(io, "ro");
+    }
 }
 
 test "offsets past the largest file offset" {

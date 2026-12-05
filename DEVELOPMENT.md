@@ -276,7 +276,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### Medium
 
-* **Concurrent owner overrides leave modes changed:** each override reads the mode, adds 0600, and restores what it read, so two at once can restore the other's temporary mode; 102 of 200 rounds left a 0444 file 0644 ([sys.zig:402](src/libnfsd/sys.zig:402)). Count overrides per inode and restore at the last; SETATTR updates the mode to restore.
 * **A remounted volume loses its filesystem ID:** IDs are kept by device and mount for good ([volumes.zig:99](src/libnfsd/volumes.zig:99)), so a disk unmounted and remounted under another device number while the daemon runs is taken for a clone and gets its device number; on macOS (inferred) another volume reusing a device number gets the old one's ID. On a clash, hand the ID over if the earlier mount is gone.
 * **On macOS, a forged handle reads a nested export under its parent's rules:** `resolve` matches the kernel's path (`fsgetpath`, spelled as on disk) without `respell` ([files.zig:253](src/libnfsd/files.zig:253)), so where a rule spells a nested export differently from the disk, enumerating inodes reaches it under the parent's rule. Respell before `exportOf`.
 * **Refusing a resent grant drops a lock the client holds** (inferred): a client whose first GRANTED_RES was lost or late refuses the resend, and the server releases ([nlm.zig:604](src/libnfsd/nlm.zig:604), [nlm.zig:702](src/libnfsd/nlm.zig:702)). Release on refusal only of the first send, or resend later.
