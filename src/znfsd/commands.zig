@@ -204,6 +204,11 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 try c.err.print("znfsd: no such group or member\n", .{});
                 return 1;
             }
+            // A running daemon's ephemeral rule may name a stored group.
+            if (!e.config.hasGroup(args[0])) if (groupUser(c, args[0])) |path| {
+                try c.err.print("znfsd: group {s}: ephemeral rule {s} uses it, until serve restarts without it\n", .{ args[0], path });
+                return 1;
+            };
             return commit(c, &e);
         },
         .set => unreachable,
@@ -306,6 +311,15 @@ fn mapUser(c: Context, cfg: *const config.Config, name: []const u8) ?[]const u8 
     return null;
 }
 
+/// The path of a running daemon's ephemeral rule for `@name`.
+fn groupUser(c: Context, name: []const u8) ?[]const u8 {
+    for (c.ephemera.lines.items) |l| if (l.entry) |e| if (e == .@"export") {
+        const who = e.@"export".client.client;
+        if (who == .group and std.mem.eql(u8, who.group, name)) return e.@"export".path;
+    };
+    return null;
+}
+
 /// Prints rows in columns separated by two spaces; a row's trailing empty
 /// cells are left off.
 pub fn table(out: *Io.Writer, comptime n: usize, rows: []const [n][]const u8) !void {
@@ -402,6 +416,14 @@ test "rules name only maps that exist, and maps in use stay" {
     try testing.expectEqual(0, try run(live, .map, .add, &.{ "hal", "501" }));
     try testing.expectEqual(1, try run(live, .map, .del, &.{"hal"}));
     try testing.expectStringEndsWith(s.err.written(), "znfsd: map hal: /srv uses it; change or delete its rules first\n");
+
+    // Likewise a stored group an ephemeral rule names, while members stay.
+    try live.ephemera.append(arena, .{ .@"export" = .{ .path = "/srv", .client = .{ .client = .{ .group = "lab" }, .key = "@lab" }, .options = .{} } });
+    try testing.expectEqual(0, try run(live, .group, .add, &.{ "lab", "10.1.0.0/16", "10.2.0.0/16" }));
+    try testing.expectEqual(0, try run(live, .group, .del, &.{ "lab", "10.1.0.0/16" }));
+    try testing.expectEqual(1, try run(live, .group, .del, &.{"lab"}));
+    try testing.expectStringEndsWith(s.err.written(), "znfsd: group lab: ephemeral rule /srv uses it, until serve restarts without it\n");
+    try testing.expectEqual(1, try run(live, .group, .del, &.{ "lab", "10.2.0.0/16" }));
 }
 
 test "ephemeral entries are listed, marked, and can't be changed or deleted" {

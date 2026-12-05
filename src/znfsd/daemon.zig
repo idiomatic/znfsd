@@ -106,7 +106,6 @@ pub fn serve(
             return 1;
         };
     }
-    const rules = (try ephemera.load(arena)).rules;
 
     var d: Daemon = .{
         .io = io,
@@ -128,19 +127,11 @@ pub fn serve(
     defer d.activity.deinit();
     defer d.tables.deinit();
     d.seen = config_file.identify(io, config_path);
+    // Ephemeral rules naming no group or map stop it here too.
     const table = d.build(stderr) catch return 1;
     d.table = table;
-    for (rules.items) |r| if (r.client == .group and !table.groups.contains(r.client.group)) {
-        try stderr.print("znfsd: {s}: no group {s}\n", .{ r.path, r.client.group });
-        return 2;
-    };
-    for (table.rules) |r| if (r.options.map) |m| {
-        if (drop != null) {
-            try stderr.print("znfsd: {s}: map={s} is ignored: --run-as disables maps\n", .{ r.path, m });
-        } else if (!table.maps.contains(m)) {
-            try stderr.print("znfsd: {s}: no map {s}\n", .{ r.path, m });
-            return 2;
-        }
+    if (drop != null) for (table.rules) |r| if (r.options.map) |m| {
+        try stderr.print("znfsd: {s}: map={s} is ignored: --run-as disables maps\n", .{ r.path, m });
     };
 
     // Before anything stored changes, so a second `serve` leaves the
@@ -332,6 +323,22 @@ const Daemon = struct {
             while (maps.next()) |m| try table.maps.put(arena, m.key_ptr.*, .{ .entries = m.value_ptr.items });
         }
         table.rules = rules.items;
+        // The file may name only its own maps, but ephemeral rules may name
+        // stored maps and groups, which a hand edit, or a command without
+        // the daemon, can take away; unmapped, IDs would pass through.
+        var bad = false;
+        for (d.ephemera.lines.items) |l| if (l.entry) |e| if (e == .@"export") {
+            const r = e.@"export";
+            if (r.client.client == .group and !table.groups.contains(r.client.client.group)) {
+                try err.print("znfsd: ephemeral {f}: {s} names no group, as {s} has none\n", .{ e, r.client.key, d.config_path });
+                bad = true;
+            }
+            if (d.maps_enabled) if (r.options.map) |m| if (!table.maps.contains(m)) {
+                try err.print("znfsd: ephemeral {f}: map={s} names no map, as {s} has none\n", .{ e, m, d.config_path });
+                bad = true;
+            };
+        };
+        if (bad) return error.BadConfig;
         return table;
     }
 
@@ -1192,6 +1199,31 @@ test "a stored entry given an ephemeral one's key later is left out until serve 
         \\
     , .{ h.dir, h.dir }), h.out.written());
     try testing.expectEqual(1, h.command(&.{ "group", "add", "lab", "10.3.0.0/16" }));
+}
+
+test "a file taking away a map or group an ephemeral rule names isn't put in force" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    const d = &h.d;
+    try d.ephemera.append(arena, .{ .@"export" = .{ .path = h.dir, .client = .{ .client = .any, .key = "*" }, .options = .{ .map = "art" } } });
+    try d.ephemera.append(arena, .{ .@"export" = .{ .path = h.dir, .client = .{ .client = .{ .group = "lab" }, .key = "@lab" }, .options = .{} } });
+    try h.writeConfig("map art 501 1000\ngroup lab 10.1.0.0/16\n", .{});
+    try testing.expectEqual(0, try d.reread(&h.err.writer));
+    const current = d.table;
+
+    // By hand, or by a command without the daemon.
+    inline for (.{ "group lab 10.1.0.0/16\n", "map art 501 1000\n" }, .{
+        "znfsd: ephemeral export {s} *: map=art names no map, as {s} has none\n",
+        "znfsd: ephemeral export {s} @lab: @lab names no group, as {s} has none\n",
+    }) |text, message| {
+        h.err.clearRetainingCapacity();
+        try h.writeConfig("{s}", .{text});
+        try testing.expectEqual(1, try d.reread(&h.err.writer));
+        try testing.expectEqual(current, d.table);
+        try testing.expectStringStartsWith(h.err.written(), try std.fmt.allocPrint(arena, message, .{ h.dir, d.config_path }));
+    }
 }
 
 test "mount list and del act on this run's records, and del forgets the host's monitor" {
