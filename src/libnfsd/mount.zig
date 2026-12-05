@@ -71,6 +71,9 @@ pub const Mount = struct {
     files: *Files,
     mutex: Io.Mutex = .init,
     records: std.ArrayList(Record) = .empty,
+    /// DUMP's bytes for all the records, read without the lock to bound
+    /// DUMP's reply.
+    records_size: usize = 0,
     /// Mount records per address and in all; MNT of a path not yet
     /// recorded is refused past them, so no host can grow them unbounded.
     limits: quota.Limits = .{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 },
@@ -143,7 +146,22 @@ pub const Mount = struct {
     }
 
     pub fn program(m: *Mount) server.Program {
-        return .{ .prog = prog, .low = 1, .high = 3, .ptr = m, .handle = handle, .failure = failure };
+        return .{ .prog = prog, .low = 1, .high = 3, .ptr = m, .handle = handle, .reply_bound = replyBound, .failure = failure };
+    }
+
+    /// The most bytes of results a call can produce: a few, but for DUMP
+    /// and EXPORT, those of the records and rules there are now; should
+    /// they grow meanwhile, each sends as many as fit.
+    fn replyBound(ptr: *anyopaque, call: rpc.Call) usize {
+        const m: *Mount = @ptrCast(@alignCast(ptr));
+        return switch (@as(Proc, @fromBackingInt(@intCast(call.proc)))) {
+            // A procedure it lacks has no results.
+            .null, .umnt, .umntall, _ => 0,
+            // Status, handle, and one flavor.
+            .mnt => 4 + 4 + fh.size + 4 + 4,
+            .dump => @atomicLoad(usize, &m.records_size, .monotonic) + 4,
+            .@"export" => exportSize(m.currentTable()),
+        };
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -184,8 +202,7 @@ pub const Mount = struct {
                 defer m.mutex.unlock(ctx.io);
                 for (m.records.items) |r| {
                     if (!std.mem.eql(u8, r.host, host)) continue;
-                    const size = 4 + 4 + r.host.len + xdr.padding(r.host.len) + 4 + r.path.len + xdr.padding(r.path.len);
-                    if (results.end + size + 4 > results.buffer.len) break;
+                    if (results.end + dumpSize(r) + 4 > results.buffer.len) break;
                     try e.boolean(true);
                     try e.string(r.host);
                     try e.string(r.path);
@@ -223,6 +240,9 @@ pub const Mount = struct {
                     var buf: [max_name]u8 = undefined;
                     var w: Io.Writer = .fixed(&buf);
                     try match.rule.client.format(&w);
+                    // As many as fit, should the table have grown since
+                    // its reply was bounded.
+                    if (results.end + exportEntrySize(path) + 4 > results.buffer.len) break;
                     try e.boolean(true);
                     try e.string(path);
                     try e.boolean(true);
@@ -326,9 +346,12 @@ pub const Mount = struct {
     }
 
     fn insert(m: *Mount, host: []const u8, path: []const u8) !void {
-        const record: Record = .{ .host = try m.gpa.dupe(u8, host), .path = try m.gpa.dupe(u8, path) };
-        errdefer m.freeRecord(record);
+        const host_copy = try m.gpa.dupe(u8, host);
+        errdefer m.gpa.free(host_copy);
+        const record: Record = .{ .host = host_copy, .path = try m.gpa.dupe(u8, path) };
+        errdefer m.gpa.free(record.path);
         try m.records.append(m.gpa, record);
+        @atomicStore(usize, &m.records_size, m.records_size + dumpSize(record), .monotonic);
     }
 
     /// Drops the records `match.matches`, without storing that.
@@ -338,7 +361,9 @@ pub const Mount = struct {
         var i: usize = 0;
         while (i < m.records.items.len) {
             if (match.matches(m.records.items[i])) {
-                m.freeRecord(m.records.orderedRemove(i));
+                const r = m.records.orderedRemove(i);
+                @atomicStore(usize, &m.records_size, m.records_size - dumpSize(r), .monotonic);
+                m.freeRecord(r);
             } else i += 1;
         }
     }
@@ -348,6 +373,24 @@ pub const Mount = struct {
         m.gpa.free(r.path);
     }
 };
+
+/// A record's bytes in DUMP's reply, its list's `true` included.
+fn dumpSize(r: Record) usize {
+    return 4 + 4 + r.host.len + xdr.padding(r.host.len) + 4 + r.path.len + xdr.padding(r.path.len);
+}
+
+/// An export's most bytes in EXPORT's reply, its list's `true` included:
+/// the path, then one client, as long as `max_name`.
+fn exportEntrySize(path: []const u8) usize {
+    return 4 + 4 + path.len + xdr.padding(path.len) + 4 + 4 + max_name + xdr.padding(max_name) + 4;
+}
+
+/// The most bytes EXPORT's results can take with `table`'s rules.
+fn exportSize(table: *const exports.Table) usize {
+    var size: usize = 4;
+    for (table.rules) |r| size += exportEntrySize(r.path);
+    return size;
+}
 
 /// `path` without trailing slashes, `/` staying itself.
 fn trimmedPath(path: []const u8) []const u8 {
@@ -581,6 +624,72 @@ test "a stranger's UMNT removes its record without resolving the path" {
     for (0..many.len / 2) |i| many[2 * i ..][0..2].* = "/.".*;
     _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, &many), try .parse("192.0.2.66", 700), &out);
     try testing.expectEqual(0, sys.parents_opened);
+}
+
+test "replies hold no more than they need, DUMP's and EXPORT's as their tables grow" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "share");
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root_buf[0..root_len]});
+    defer testing.allocator.free(share);
+    var rules = [_]exports.Rule{
+        .{ .path = share, .client = .any, .options = .{} },
+        .{ .path = "/srv/a-rather-longer-export-path", .client = try .parse("fd12:3456:789a:bcde::/64"), .options = .{} },
+    };
+    var table: exports.Table = .{ .rules = rules[0..1] };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
+    defer m.deinit();
+    const from = try net.IpAddress.parse("fd12:3456:789a:bcde::1", 700);
+    const programs = [_]server.Program{m.program()};
+    const max_record = 1 << 20;
+
+    const Room = struct {
+        /// Answers `proc` into the room its bound gives, checking it's
+        /// small (a TCP call holds it from the pool) and fits.
+        fn answer(ps: []const server.Program, at: net.IpAddress, proc: Proc, args: []const u8, out: []u8) ![]const u8 {
+            var buf: [sys.max_path + 256]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = 3, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args };
+            try call.encode(.init(&w));
+            const room = server.replyRoom(ps, w.buffered(), max_record);
+            try testing.expect(room <= out.len);
+            const reply = server.dispatch(ps, .{ .io = testing.io, .from = at, .protocol = .tcp }, w.buffered(), out[0..room]).?;
+            try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+            return reply[24..];
+        }
+    };
+    var out: [8192]u8 = undefined;
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    _ = try Room.answer(&programs, from, .null, "", &out);
+    const r = try Room.answer(&programs, from, .mnt, pathArg(&args_buf, share), &out);
+    try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
+
+    // DUMP lists every record, however many there are.
+    var path_buf: [64]u8 = undefined;
+    for (0..20) |i| try m.restore(testing.io, "fd12:3456:789a:bcde::1", try std.fmt.bufPrint(&path_buf, "/srv/{d}", .{i}));
+    var d: xdr.Decoder = .init(try Room.answer(&programs, from, .dump, "", &out));
+    var count: usize = 0;
+    while (try d.boolean()) : (count += 1) {
+        _ = try d.string(max_name);
+        _ = try d.string(max_path);
+    }
+    try testing.expectEqual(21, count);
+    _ = try Room.answer(&programs, from, .umntall, "", &out);
+    try testing.expectEqual(0, m.records_size);
+
+    // EXPORT lists every export, the longest client included.
+    table.rules = &rules;
+    d = .init(try Room.answer(&programs, from, .@"export", "", &out));
+    count = 0;
+    while (try d.boolean()) : (count += 1) {
+        _ = try d.string(max_path);
+        while (try d.boolean()) _ = try d.string(max_name);
+    }
+    try testing.expectEqual(2, count);
 }
 
 test "mount records are limited per address and in all" {
