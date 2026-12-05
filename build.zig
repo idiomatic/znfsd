@@ -70,6 +70,7 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .imports = &.{
             .{ .name = "wire", .module = libnfsd },
             .{ .name = "libnfsd", .module = libnfsd },
+            .{ .name = "build_options", .module = build_options },
         },
     });
     return .{ .libnfsd = libnfsd, .znfsd = znfsd, .znfst = znfst, .torture_tests = torture_tests };

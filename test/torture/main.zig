@@ -8,6 +8,7 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const h = @import("harness.zig");
+const known = @import("known.zig");
 
 pub const suites = .{
     @import("suites/rpc.zig"),
@@ -362,7 +363,7 @@ const Fixture = struct {
 
 // ---------------------------------------------------------------- run
 
-pub const Counts = struct { passed: usize = 0, failed: usize = 0, skipped: usize = 0 };
+pub const Counts = struct { passed: usize = 0, failed: usize = 0, skipped: usize = 0, expected: usize = 0 };
 
 /// Runs every case `filter` matches against `env`, one line each.
 pub fn runCases(env: *const h.Env, filter: ?[]const u8, out: *Io.Writer, verbose: bool) !Counts {
@@ -371,16 +372,26 @@ pub fn runCases(env: *const h.Env, filter: ?[]const u8, out: *Io.Writer, verbose
         if (filter == null or globMatch(filter.?, c.name)) {
             var t = h.T.init(env, c.name);
             defer t.deinit();
+            // Open findings' cases, judged as znfsd: see known.zig.
+            const expected = if (env.profile == .znfsd) known.why(c.name) else null;
             if (c.run(&t)) |_| {
-                counts.passed += 1;
-                try out.print("PASS {s}\n", .{c.name});
+                if (expected != null) {
+                    counts.failed += 1;
+                    try out.print("XPASS {s}: expected to fail ({s}); if fixed, drop it from known.zig\n", .{ c.name, expected.? });
+                } else {
+                    counts.passed += 1;
+                    try out.print("PASS {s}\n", .{c.name});
+                }
                 if (verbose) try t.writeTrace(out);
             } else |err| switch (err) {
                 error.SkipTest => {
                     counts.skipped += 1;
                     try out.print("SKIP {s}: {s}\n", .{ c.name, t.skip_reason });
                 },
-                else => {
+                else => if (expected) |why| {
+                    counts.expected += 1;
+                    try out.print("XFAIL {s}: {s} ({s}); an open finding\n", .{ c.name, t.failure orelse @errorName(err), why });
+                } else {
                     counts.failed += 1;
                     try out.print("FAIL {s}: {s} ({s})\n", .{ c.name, t.failure orelse @errorName(err), c.spec });
                     try t.writeTrace(out);
@@ -456,7 +467,7 @@ fn run(init: std.process.Init) !u8 {
     try out.print("profile {t}, {s}, calling as {d}:{d}\n", .{ env.profile, if (env.root) "server as root" else "server unprivileged", env.cred.uid, env.cred.gid });
 
     const counts = try runCases(&env, o.filter, out, o.verbose);
-    try out.print("\n{d} passed, {d} failed, {d} skipped\n", .{ counts.passed, counts.failed, counts.skipped });
+    try out.print("\n{d} passed, {d} failed, {d} skipped, {d} expected failures\n", .{ counts.passed, counts.failed, counts.skipped, counts.expected });
     if (counts.failed == 0) return 0;
     if (fixture) |f| {
         const text = Io.Dir.cwd().readFileAlloc(io, f.log, gpa, .limited(1 << 20)) catch null;

@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Added
 
+* `znfst` reports a case failing for an open finding ([known.zig](test/torture/known.zig)) as `XFAIL`, not failing the run, so CI runs every case against znfsd; one that passes is `XPASS` and fails it, until its entry goes with the fix
 * `znfsd --version` and `znfst --version` print the version, which lives only in [build.zig.zon](build.zig.zon); `znfsd --help` prints the usage, as `help` does, and a command-line error prints it to stderr with the exit status 2
 * `zig build torture` builds `znfst` ([test/torture](test/torture/README.md)), a protocol test client with 113 cases in 10 suites (RPC, record marking, UDP, MOUNT, handles, NFS procedures, directories, exports, NLM, NSM) against a znfsd it starts or a running server (`--profile linux` sets expectations for Linux's kernel nfsd); `zig build test` runs them against libnfsd in-process. It found that unknown NFS procedures answer NOTSUPP rather than PROC_UNAVAIL, and that locks outlive a removed file and lock a new one given its inode ([DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings))
 * `zig build check` type-checks libnfsd, znfsd, and their tests for macOS and Linux (musl and glibc) on x86_64 and aarch64 from any one host, emitting nothing

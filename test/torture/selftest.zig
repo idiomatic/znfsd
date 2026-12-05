@@ -14,18 +14,9 @@ const libnfsd = @import("libnfsd");
 const exports = libnfsd.exports;
 const h = @import("harness.zig");
 const runner = @import("main.zig");
+const known = @import("known.zig");
 
 const testing = std.testing;
-
-/// Cases failing for open findings in DEVELOPMENT.md (Protocol test
-/// findings), left out here until they're fixed; `znfst` still runs them.
-const known_failures = [_][]const u8{
-    // NFS answers an unknown procedure NFS3ERR_NOTSUPP, not PROC_UNAVAIL.
-    "rpc.proc-unavail",
-    // Locks outlive their removed file, held on a new one given its inode
-    // (on Linux; APFS never reuses inodes, so it skips on macOS).
-    "nlm.removed-file",
-};
 
 test {
     _ = @import("client.zig");
@@ -126,10 +117,9 @@ test "every suite against libnfsd in-process" {
     defer out.deinit();
     var failed: usize = 0;
     inline for (runner.suites) |s| for (s.cases) |c| {
-        const known = for (known_failures) |k| {
-            if (std.mem.eql(u8, k, c.name)) break true;
-        } else false;
-        if (!known) {
+        // Open findings' cases are left out until they're fixed; `znfst`
+        // still runs them, as expected failures.
+        if (known.why(c.name) == null) {
             const counts = try runner.runCases(&env, c.name, &out.writer, false);
             failed += counts.failed;
         }

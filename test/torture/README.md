@@ -18,7 +18,7 @@ zig-out/bin/znfst --target 192.168.213.10 --profile linux \
 * As root (`--server` run by root, or `--target` without `--unprivileged`), the server acts as its callers, so cases of owners and squashing run; they call as 4242:4242 under `--server`, or `--uid` and `--gid`, and as root to see squashing, which `--nobody` names the UID of.
 * `-f PATTERN` selects cases (`*` and `?`; a bare suite name matches its cases; matching none is a usage error), `--list` lists them with what each checks, `--timeout` bounds each reply (default 5 s), `--slow` also runs `record.half-sent`, which waits out the server's 30 s record timeout, and `-v` shows passing cases' calls.
 
-Output is `PASS`, `FAIL`, or `SKIP` (with why) per case, then a summary; a failure shows the reason, what it checks, and each connection's last calls and replies. The exit status is 1 on any failure, 2 on a usage error.
+Output is `PASS`, `FAIL`, or `SKIP` (with why) per case, then a summary; a failure shows the reason, what it checks, and each connection's last calls and replies. Judging znfsd (profile `znfsd`), a case failing for an open [finding](../../DEVELOPMENT.md#protocol-test-findings), listed in [known.zig](known.zig), is `XFAIL` and doesn't fail the run, so CI runs every case; one that passes is `XPASS` and does, until its entry leaves the list with the fix. The exit status is 1 on any failure, 2 on a usage error; `--version` prints the version.
 
 Exports `--server` makes, and `--target` takes:
 
@@ -55,6 +55,7 @@ Not covered: callbacks (GRANTED_MSG, `_MSG` results, restart notices), which rea
 * [client.zig](client.zig): RPC calls and replies, AUTH_SYS, record marking over TCP (reads time out with `poll`), UDP, and the programs' numbers, arguments, and results, copied from the RFCs, so a wrong constant on either side fails rather than agreeing with itself.
 * [suites/](suites): one file per area, each listing its `cases`.
 * [selftest.zig](selftest.zig): `zig build test`'s run of the client's encoders and of every case against libnfsd served in-process (all four programs on one port, the record timeout a second), but those failing for open [findings](../../DEVELOPMENT.md#protocol-test-findings).
+* [known.zig](known.zig): those findings' cases, with why.
 
 `znfst` sees libnfsd only through [wire.zig](../../src/libnfsd/wire.zig), its XDR and RPC: [build.zig](../../build.zig) gives it no other module, Zig refuses imports outside a module's directory, and [ARCHITECTURE.md](../../ARCHITECTURE.md#module-dependencies)'s list, which `zig build test` checks, keeps `wire.zig` to those two files. Only the self-tests see the rest, to serve it.
 
