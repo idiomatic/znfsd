@@ -373,6 +373,8 @@ Everything that waits (networking, waiting, concurrency) goes through `std.Io`, 
 
 Identity belongs to the OS thread, not the task, so nothing waits while acting except as the server: a request that finds the path cache's lock taken pauses the caller's identity, waits as the server, then resumes the caller on whatever thread it's then on, and no task is started while acting (debug builds assert it), as a new thread would inherit the caller's credentials. That's enough for `std.Io.Threaded`, which never interleaves tasks on a thread; an `Io` that switches tasks only at waits would be too.
 
+Handlers run with cancelation blocked (`server.dispatch`): they answer `error.Canceled` with a status, as with any failure, and `std.Io` reports a cancelation once, so one a handler saw would be lost, and UDP's loop, or a TCP reader answering a call itself for want of a task, would serve on, and `stop` would wait for good. Blocked, a cancelation waits for the handler to return (none waits on a client, as callbacks go in the background), then ends the loop at its next wait.
+
 znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a server: `std.Io.Evented` stubs TCP listen and accept on Linux (io_uring) and also UDP bind on macOS (Grand Central Dispatch). Switching later touches only znfsd's `main`. Its allocator is `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; not std's for ReleaseSafe, which never reuses memory, nor `std.heap.smp_allocator`, which grows without bound when blocks are freed on other threads than allocated them, as call buffers are.
 
 ---

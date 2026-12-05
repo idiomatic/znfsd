@@ -82,6 +82,11 @@ pub const max_status_reply = success_header + 8;
 /// Answers `message`, writing the reply into `out`, which must hold at
 /// least `max_status_reply` bytes. Returns the reply, or null when the
 /// message gets none.
+///
+/// Handlers run with cancelation blocked, so a cancelation arriving
+/// meanwhile waits for the caller's next cancelation point: handlers turn
+/// `error.Canceled` into a status, and `std.Io` reports a cancelation once,
+/// so one they saw would be lost, and the caller would serve on.
 pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, out: []u8) ?[]const u8 {
     std.debug.assert(out.len >= max_status_reply);
     const call, const reply: rpc.Reply = switch (rpc.decodeCall(message)) {
@@ -99,6 +104,9 @@ pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, ou
                 var results: Io.Writer = .fixed(out[success_header..]);
                 log.debug("{f} {t}: prog {d} vers {d} proc {d}: arrived", .{ ctx.from, ctx.protocol, call.prog, call.vers, call.proc });
                 const started = if (ctx.observer != null) Io.Clock.awake.now(ctx.io) else undefined;
+                // Observers, which return nothing, swallow it likewise.
+                const protection = ctx.io.swapCancelProtection(.blocked);
+                defer _ = ctx.io.swapCancelProtection(protection);
                 const reply = program.handle(program.ptr, ctx, call, &results);
                 // Handlers return as the server, so nothing after, nor the
                 // thread's next task, runs as a caller.
@@ -963,6 +971,81 @@ test "serve over UDP and TCP on loopback" {
     defer reply.deinit(testing.allocator);
     try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
     try testing.expectEqualStrings("art\x00", reply.items[24..]);
+}
+
+/// A program whose one procedure waits a while, turning a cancelation into
+/// a status, as NFS's, MOUNT's, NLM's, and NSM's handlers do.
+const Sleeper = struct {
+    started: Io.Event = .unset,
+
+    fn handle(ptr: *anyopaque, ctx: Context, _: rpc.Call, _: *Io.Writer) rpc.Reply {
+        const s: *Sleeper = @ptrCast(@alignCast(ptr));
+        s.started.set(ctx.io);
+        ctx.io.sleep(.fromMilliseconds(200), .awake) catch return .system_err;
+        return .success;
+    }
+
+    fn program(s: *Sleeper) Program {
+        return .{ .prog = 400000, .low = 1, .high = 1, .ptr = s, .handle = handle };
+    }
+
+    /// Cancels `serving` once a call has started, and fails unless it ends
+    /// soon after the call would, rather than serving on.
+    fn cancelMidCall(s: *Sleeper, io: Io, serving: *Io.Future(Io.Cancelable!void)) !void {
+        try s.started.wait(io);
+        const Canceler = struct {
+            fn run(io_: Io, f: *Io.Future(Io.Cancelable!void), done: *Io.Event) void {
+                f.cancel(io_) catch {};
+                done.set(io_);
+            }
+        };
+        var done: Io.Event = .unset;
+        var canceler = try io.concurrent(Canceler.run, .{ io, serving, &done });
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
+            // Unrecoverable: the server would never end, nor the test.
+            error.Timeout => @panic("serving went on after its cancelation"),
+            error.Canceled => return error.Canceled,
+        };
+        canceler.await(io);
+    }
+};
+
+test "UDP serving ends when canceled mid-call" {
+    const io = testing.io;
+    var sleeper: Sleeper = .{};
+    const programs = [_]Program{sleeper.program()};
+    const lo: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const udp = try lo.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer udp.close(io);
+    var serving = try io.concurrent(serveUdp, .{ io, testing.allocator, &programs, udp, null });
+    var call_buf: [64]u8 = undefined;
+    const client = try lo.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer client.close(io);
+    try client.send(io, &udp.address, encodeCall(&call_buf, 400000, 1, 1, ""));
+    try sleeper.cancelMidCall(io, &serving);
+}
+
+test "a call answered without a task to spare ends when canceled mid-call" {
+    // One task at most: the connection's, so its calls are answered inline.
+    var threaded: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var sleeper: Sleeper = .{};
+    const programs = [_]Program{sleeper.program()};
+    const pair = try testPair();
+    defer pair[1].close(io);
+    var pool: Pool = .{};
+    var serving = try io.concurrent(serveConnection, .{ io, testing.allocator, &programs, pair[0], .{ .max_record = 4096, .pool = &pool } });
+    var write_buf: [128]u8 = undefined;
+    var writer = pair[1].writer(io, &write_buf);
+    var call_buf: [64]u8 = undefined;
+    try rpc.record.write(&writer.interface, encodeCall(&call_buf, 400000, 1, 1, ""));
+    try writer.interface.flush();
+    // The canceler needs a task of its own, so the limit rises once the
+    // call is being answered, inline, and nothing else asks for a task.
+    try sleeper.started.wait(io);
+    threaded.concurrent_limit = .unlimited;
+    try sleeper.cancelMidCall(io, &serving);
 }
 
 /// A connected pair of Unix stream sockets, as `Stream`s.

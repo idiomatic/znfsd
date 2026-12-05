@@ -150,3 +150,4 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * NLM UNLOCK, CANCEL, and the `_MSG` callbacks answer only hosts an export covers; FREE_ALL and SM_NOTIFY act only for a host at its monitored address
 * A failed switch to a caller's identity restores the server's on Linux
 * `znfsd portmap` records who registered each mapping, as Linux's `rpcbind` does, and a root `serve` registers from a reserved port, so other local users can no longer unregister or replace a root server's registrations, nor fill the whole table
+* Stopping no longer hangs when it arrives while a UDP call, or a TCP call answered without a task to spare, is being handled: handlers run with cancelation blocked, so none can lose it
