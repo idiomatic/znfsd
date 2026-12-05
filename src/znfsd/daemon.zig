@@ -430,7 +430,7 @@ const Daemon = struct {
                 // included.
                 return d.reloadLocked(err);
             },
-            .serve, .portmap, .help => {
+            .serve, .portmap, .help, .version => {
                 try err.print("znfsd: {t}: not a command for the daemon\n", .{c.noun});
                 return 2;
             },
@@ -670,10 +670,12 @@ pub fn become(name: [:0]const u8, uid: u32, gid: u32, diag: *libnfsd.service.Dia
 
 extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 
-/// `serve`'s synopsis: the usage text's global options and `serve`.
+/// `serve`'s synopsis: the usage text's global options and `serve`,
+/// without its `--version` line.
 fn serveSynopsis() []const u8 {
     const text = @embedFile("usage.txt");
-    return text[0..std.mem.indexOf(u8, text, "    portmap").?];
+    const start = std.mem.indexOf(u8, text, "znfsd [").?;
+    return text[start..std.mem.indexOf(u8, text, "    portmap").?];
 }
 
 fn usage(err: *Io.Writer, text: []const u8) !u8 {

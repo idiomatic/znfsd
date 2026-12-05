@@ -14,6 +14,7 @@ const daemon = @import("daemon.zig");
 const portmapper = @import("portmapper.zig");
 
 const usage = @embedFile("usage.txt");
+const version = @import("build_options").version;
 
 pub fn main(init: std.process.Init) !u8 {
     // Connections and files each take a descriptor.
@@ -58,10 +59,20 @@ fn run(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
-    const invocation = try cli.parse(arena, args);
+    const invocation = cli.parse(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try stderr.print("znfsd: {t}\n{s}", .{ err, usage });
+            return 2;
+        },
+    };
     const c = invocation.command;
     if (c.noun == .help) {
         try stdout.writeAll(usage);
+        return 0;
+    }
+    if (c.noun == .version) {
+        try stdout.print("znfsd {s}\n", .{version});
         return 0;
     }
     // Shares nothing with the daemon: no control socket or files.
@@ -136,7 +147,7 @@ fn run(
             const ctx: commands.Context = .{ .io = io, .config = config_path, .arena = arena, .out = stdout, .err = stderr };
             return commands.run(ctx, c.noun, c.verb.?, c.args);
         },
-        .help, .serve, .portmap => unreachable,
+        .help, .version, .serve, .portmap => unreachable,
     }
 }
 

@@ -23,6 +23,7 @@ const usage =
     \\usage: znfst --server PATH [--locking] [options]
     \\       znfst --target ADDR --profile NAME --nfs-port PORT --mount-port PORT
     \\             --rw PATH [target options] [options]
+    \\       znfst --version | --help
     \\
     \\  --server PATH       start this znfsd, on loopback ports of its own, with
     \\                      exports, config, and state in var/torture/
@@ -76,6 +77,7 @@ const Options = struct {
     slow: bool = false,
     keep: bool = false,
     verbose: bool = false,
+    version: bool = false,
 };
 
 fn usageExit(msg: ?[]const u8) noreturn {
@@ -101,6 +103,10 @@ fn parseArgs(args: []const []const u8) Options {
             }
         } else false;
         if (flag) continue;
+        if (std.mem.eql(u8, a, "--version")) {
+            o.version = true;
+            return o;
+        }
         if (std.mem.eql(u8, a, "--help")) {
             std.debug.print("{s}", .{usage});
             std.process.exit(0);
@@ -404,6 +410,10 @@ fn run(init: std.process.Init) !u8 {
     const out = &out_w.interface;
     defer out.flush() catch {};
 
+    if (o.version) {
+        try out.print("znfst {s}\n", .{@import("build_options").version});
+        return 0;
+    }
     if (o.list) {
         inline for (suites) |s| for (s.cases) |c| try out.print("{s}\t{s}\n", .{ c.name, c.spec });
         return 0;

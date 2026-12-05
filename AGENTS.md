@@ -176,6 +176,7 @@ NFS v3 server daemon with few options and sensible defaults.
 * **libc:** linked; file-system and identity calls `std.Io` lacks go through `std.c` and `std.posix`, or Linux system calls directly where libc's would act process-wide or don't exist
 * **znfsd's allocator:** `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; not std's for ReleaseSafe (never reuses memory) nor `std.heap.smp_allocator` (grows without bound when blocks are freed on other threads than allocated them, as call buffers are)
 * **znfsd's `Io`:** `std.Io.Threaded`; revisit `std.Io.Evented` once it supports TCP listen and UDP bind
+* **Version:** semantic, in [build.zig.zon](build.zig.zon) only; [build.zig](build.zig) passes it to the code as `build_options.version`, which `znfsd --version` and `znfst --version` print
 * **Entry points:** `zig build`, `zig build test`, `zig build torture`, and `zig build check`, which type-checks libnfsd, znfsd, `znfst`, and their tests for macOS and Linux (musl and glibc) on x86_64 and aarch64; Windows and Android aren't hosts
 * **Protocol tests:** `zig build torture` makes `znfst` ([test/torture/](test/torture/README.md)), an NFS, MOUNT, NLM, and NSM client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as build.zig gives it no other module; its self-tests run every case against libnfsd in-process in `zig build test`; `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap` (`--locking` registers at `127.0.0.1:111`, for NLM and NSM); `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd)
 
@@ -187,6 +188,7 @@ NFS v3 server daemon with few options and sensible defaults.
 ## Usage
 
 ```
+znfsd --version | --help
 znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
       [--config PATH] [--state PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]

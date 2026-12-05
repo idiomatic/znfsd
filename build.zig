@@ -22,7 +22,7 @@ const Artifacts = struct {
     torture_tests: *std.Build.Module,
 };
 
-fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Artifacts {
+fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Module) Artifacts {
     const libnfsd = b.createModule(.{
         .root_source_file = b.path("src/libnfsd/root.zig"),
         .target = target,
@@ -38,6 +38,7 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .link_libc = true,
             .imports = &.{
                 .{ .name = "libnfsd", .module = libnfsd },
+                .{ .name = "build_options", .module = build_options },
             },
         }),
     });
@@ -53,7 +54,10 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "wire", .module = wire }},
+            .imports = &.{
+                .{ .name = "wire", .module = wire },
+                .{ .name = "build_options", .module = build_options },
+            },
         }),
     });
     // Its self-tests serve libnfsd in-process, so there `wire` is libnfsd
@@ -75,7 +79,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const main = artifacts(b, target, optimize);
+    // The version has one source, build.zig.zon; znfsd and znfst read it
+    // as @import("build_options").version.
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const build_options = options.createModule();
+
+    const main = artifacts(b, target, optimize, build_options);
     // Embedders import libnfsd by name.
     b.modules.put(b.graph.arena, "libnfsd", main.libnfsd) catch @panic("OOM");
     b.installArtifact(main.znfsd);
@@ -118,7 +128,7 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, and their tests for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
-        const each = artifacts(b, b.resolveTargetQuery(query), optimize);
+        const each = artifacts(b, b.resolveTargetQuery(query), optimize, build_options);
         check_step.dependOn(&each.znfsd.step);
         check_step.dependOn(&each.znfst.step);
         for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {

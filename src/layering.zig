@@ -50,7 +50,8 @@ fn qualify(arena: std.mem.Allocator, component: []const u8, word: []const u8) ![
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ component, word });
 }
 
-/// The files `source` imports, by name (`std` and `builtin` aside), as
+/// The files `source` imports, by name (`std`, `builtin`, and
+/// `build_options` aside), as
 /// `@import("FILE.zig")` and `@import("libnfsd")` name them.
 fn importsOf(arena: std.mem.Allocator, component: []const u8, source: []const u8) ![]const Name {
     var found: std.ArrayList(Name) = .empty;
@@ -61,7 +62,9 @@ fn importsOf(arena: std.mem.Allocator, component: []const u8, source: []const u8
         const end = std.mem.indexOfScalarPos(u8, source, start, '"') orelse break;
         i = end;
         const target = source[start..end];
-        if (std.mem.eql(u8, target, "std") or std.mem.eql(u8, target, "builtin")) continue;
+        // `build_options` is build.zig's (the version), importing nothing.
+        if (std.mem.eql(u8, target, "std") or std.mem.eql(u8, target, "builtin") or
+            std.mem.eql(u8, target, "build_options")) continue;
         const name = if (std.mem.endsWith(u8, target, ".zig"))
             try qualify(arena, component, target[0 .. target.len - ".zig".len])
         else

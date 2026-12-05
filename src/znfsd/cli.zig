@@ -11,13 +11,15 @@ pub const Globals = struct {
     binds: []const []const u8 = &.{},
 };
 
-pub const Noun = enum { serve, portmap, stop, reload, activity, help, @"export", group, map, mount, lock };
+/// `version` is given only as `--version`, not as a command word.
+pub const Noun = enum { serve, portmap, stop, reload, activity, help, version, @"export", group, map, mount, lock };
 
 pub const Verb = enum { list, add, set, del };
 
 pub const Command = struct {
     noun: Noun,
-    /// Null for `serve`, `portmap`, `stop`, `reload`, `activity`, and `help`.
+    /// Null for `serve`, `portmap`, `stop`, `reload`, `activity`, `help`,
+    /// and `version`.
     verb: ?Verb = null,
     /// Arguments after the command, unparsed.
     args: []const []const u8 = &.{},
@@ -48,6 +50,9 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     var i: usize = 0;
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
         const option = args[i];
+        // `--help` and `--version` take no value and end the options.
+        if (std.mem.eql(u8, option, "--help")) return .{ .globals = globals, .command = .{ .noun = .help } };
+        if (std.mem.eql(u8, option, "--version")) return .{ .globals = globals, .command = .{ .noun = .version } };
         i += 1;
         if (i == args.len) return error.MissingValue;
         const value = args[i];
@@ -70,6 +75,7 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     if (i == args.len) return .{ .globals = globals, .command = .{ .noun = .help } };
     const words = args[i..];
     const noun = std.meta.stringToEnum(Noun, args[i]) orelse return error.UnknownCommand;
+    if (noun == .version) return error.UnknownCommand;
     i += 1;
     switch (noun) {
         .serve, .portmap, .stop, .reload, .activity, .help => return .{
@@ -77,7 +83,8 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
             .command = .{ .noun = noun, .args = args[i..] },
             .words = words,
         },
-        else => {},
+        .version => unreachable,
+        .@"export", .group, .map, .mount, .lock => {},
     }
     if (i == args.len) return error.MissingVerb;
     const verb = parseVerb(args[i]) orelse return error.UnknownVerb;
@@ -181,7 +188,7 @@ fn allows(noun: Noun, verb: Verb) bool {
         .@"export" => true,
         .group, .map => verb != .set,
         .mount, .lock => verb == .list or verb == .del,
-        .serve, .portmap, .stop, .reload, .activity, .help => false,
+        .serve, .portmap, .stop, .reload, .activity, .help, .version => false,
     };
 }
 
@@ -268,6 +275,14 @@ test "activity takes no verb" {
     try testing.expectEqual(Noun.activity, inv.command.noun);
     try testing.expectEqual(null, inv.command.verb);
     try testing.expectEqualStrings("activity", inv.words[0]);
+}
+
+test "--help and --version, after global options too" {
+    try testing.expectEqual(Noun.help, (try parseTest(&.{"--help"})).command.noun);
+    try testing.expectEqual(Noun.version, (try parseTest(&.{"--version"})).command.noun);
+    const inv = try parseTest(&.{ "--config", "/etc/znfsd/test.conf", "--version", "serve" });
+    try testing.expectEqual(Noun.version, inv.command.noun);
+    try testing.expectError(error.UnknownCommand, parseTest(&.{"version"}));
 }
 
 test "bad options and commands" {
