@@ -280,7 +280,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 ### Low
 
 * **Directory changes need read permission on the directory:** CREATE, REMOVE, RENAME, and the others open their directory for reading through `where` ([nfs.zig](src/libnfsd/nfs.zig)), so they fail in a write-and-search-only (0300) directory, where Linux's server succeeds. Open with `openDirSafe`, as `openParent` now does.
-* **Mount records count IPv6 only by /64:** one /48's /64s can fill the reserve ([mount.zig:331](src/libnfsd/mount.zig:331)), as locks' could; count them with `quota.Tally` and `Limits.admitsHeld`, as locks, blocked requests, and monitored hosts now are.
 
 ## Documentation findings
 

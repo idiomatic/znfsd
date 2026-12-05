@@ -328,14 +328,24 @@ pub const Mount = struct {
         try m.mutex.lock(io);
         defer m.mutex.unlock(io);
         if (m.known(host, path)) return .known;
-        const peer = quota.peerOfText(host);
-        var held: usize = 0;
-        if (peer != null) for (m.records.items) |r| {
-            if (std.meta.eql(quota.peerOfText(r.host), peer)) held += 1;
-        };
-        if (!m.limits.admits(m.records.items.len, if (peer != null) held else null)) return .full;
+        if (!m.limits.admitsHeld(m.records.items.len, m.held(host))) return .full;
         try m.insert(host, path);
         return .new;
+    }
+
+    /// What `host`'s peer and its IPv6 /48 hold, or null for an
+    /// unspecified address, which counts in none.
+    fn held(m: *const Mount, host: []const u8) ?quota.Held {
+        const a = net.IpAddress.parse(host, 0) catch return null;
+        const peer = quota.peerOf(a) orelse return null;
+        const site = quota.siteOf(a);
+        var h: quota.Held = .{ .peer = 0 };
+        for (m.records.items) |r| {
+            const ra = net.IpAddress.parse(r.host, 0) catch continue;
+            if (std.meta.eql(quota.peerOf(ra), peer)) h.peer += 1;
+            if (site != null and std.meta.eql(quota.siteOf(ra), site)) h.site += 1;
+        }
+        return h;
     }
 
     fn known(m: *const Mount, host: []const u8, path: []const u8) bool {
@@ -730,4 +740,40 @@ test "mount records are limited per address and in all" {
     // Restored records aren't limited.
     try m.restore(testing.io, "10.0.0.1", "/srv/old");
     try testing.expectEqual(4, m.records.items.len);
+}
+
+test "mount records are limited per IPv6 /48 too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "share");
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root_buf[0..root_len]});
+    defer testing.allocator.free(share);
+    const rules = [_]exports.Rule{.{ .path = share, .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
+    defer m.deinit();
+    m.limits = .{ .per_address = 1, .total = 100, .reserve = 10, .reserve_each = 1 };
+
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    var out: [512]u8 = undefined;
+    const Case = struct { []const u8, Status };
+    for ([_]Case{
+        // One /48's /64s together hold four addresses' limits.
+        .{ "2001:db8:1:1::1", .ok },
+        .{ "2001:db8:1:2::1", .ok },
+        .{ "2001:db8:1:3::1", .ok },
+        .{ "2001:db8:1:4::1", .ok },
+        .{ "2001:db8:1:5::1", .serverfault },
+        // Another /48, and IPv4, are counted apart.
+        .{ "2001:db8:2:1::1", .ok },
+        .{ "10.0.0.1", .ok },
+    }) |c| {
+        const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, share), try net.IpAddress.parse(c[0], 700), &out);
+        try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, r[0..4], .big));
+    }
+    try testing.expectEqual(6, m.records.items.len);
 }

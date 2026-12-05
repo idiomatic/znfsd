@@ -201,7 +201,7 @@ Writes reach storage before the reply, except those a client sends as unstable, 
 
 ## Limits
 
-Whatever clients send, znfsd's memory and state file stay bounded. Each limit applies per address (IPv6 by /64, which one subscriber typically holds) and in all, and those on locks, blocked requests, and monitored hosts also per IPv6 /48, whose /64s together get four addresses' worth, as a subscriber may hold a whole /48; the lock and mount limits keep the last part of their total for addresses holding little, so a few busy hosts can't shut out the rest.
+Whatever clients send, znfsd's memory and state file stay bounded. Each limit applies per address (IPv6 by /64, which one subscriber typically holds) and in all, and those on locks, blocked requests, monitored hosts, and mount records also per IPv6 /48, whose /64s together get four addresses' worth, as a subscriber may hold a whole /48; the lock and mount limits keep the last part of their total for addresses holding little, so a few busy hosts can't shut out the rest.
 
 | What | Per address | In all |
 | --- | --- | --- |
