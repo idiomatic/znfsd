@@ -264,7 +264,7 @@ None open.
 
 Found by the [Interoperability](#routine) routine; fixed ones leave this list. On 2026-12-04, at `e9c4ce7`, no client test failed.
 
-* **`export list` with a bad config file:** after a hand edit added an unknown line, `reload` refused it (`znfsd.conf:7: bogus: not export, group, or map`, "the rules in force stay", exit 1) and the daemon kept serving, but `export list` printed the same error and listed nothing, rather than the rules in force; [AGENTS.md](AGENTS.md) doesn't say which a list shows
+* **`export list` with a bad config file:** after a hand edit added an unknown line, the daemon refused it (then by `reload`, since removed) (`znfsd.conf:7: bogus: not export, group, or map`, "the rules in force stay", exit 1) and the daemon kept serving, but `export list` printed the same error and listed nothing, rather than the rules in force; [AGENTS.md](AGENTS.md) doesn't say which a list shows
 
 ## To do
 

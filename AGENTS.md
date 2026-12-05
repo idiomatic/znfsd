@@ -103,7 +103,7 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **`--run-as USER`:** drops root after binding low ports, then accesses the host as USER; disables maps; gives USER the state and config files and each one's directory (made if missing) only if it holds nothing but those, their temporary files, and the control socket
 * **Control socket:** a Unix socket at `--socket`, default `CONFIG.sock`, as zsmbd's, beside the file it applies; mode 0600, its directory made if missing; at most 103 bytes (macOS) or 107 (Linux), longer refused with exit 2, naming `--socket PATH` and `--socket none`, as running without one should be chosen
 * **Socket peers and claim:** the daemon answers only its user and root, and a command trusts a socket and peer only as theirs, so nobody else's can pass for the daemon; `serve` claims the socket before changing stored state, so a second `serve` changes nothing, and replaces only a stale socket (§11); peers get 5 s to send and 5 s to take the reply
-* **`--socket none`:** no socket: commands edit the config file, which SIGHUP puts in force; `stop`, `reload`, and `activity` fail
+* **`--socket none`:** no socket: commands edit the config file, and the daemon picks it up as for a hand edit; `stop` and `activity` fail
 * **Limit:** without a control socket, nothing stops a second `serve` changing stored state (advancing the NSM state number) before its ports collide
 * **`activity`:** a JSON snapshot from the daemon: clients, calls by procedure with timing, the latest calls, exports, mounts, and locks, bounded whatever callers send (§11); errors include programs' own failing statuses; no web monitor (deferred, [DEVELOPMENT.md](DEVELOPMENT.md#web-admin))
 
@@ -114,8 +114,12 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **File writes:** each file replaced whole, so a crash leaves the old or the new (§10); mode kept (new: config 0644, state 0600), and as root its owner; each must be a regular file with no other name, as a rename would turn a link into a copy
 * **Config format:** a line per rule, group, or map, in the commands' words: `export PATH CLIENT [OPTION ...]`, `group GROUP CLIENT ...`, `map MAP LOCAL [REMOTE ...]` (no REMOTE: the anon); a group's or map's lines merge; `#` starts a comment where a word would; CRLF reads as LF; a word holding whitespace, `"`, or `\`, or starting with `#`, is written `"..."` with `\\`, `\"`, and `\n`, so any path reads back
 * **Parsing:** strict and whole, at most 16 MiB, each problem as `PATH:LINE: message`, refusing the file: unknown keywords, bad words, relative paths, host and `*.domain` clients, groups in groups, a second rule for one path and CLIENT key, a second entry for one REMOTE or anon, and unknown maps; paths canonical when they exist; no file is an empty config
-* **Edits:** under an exclusive `flock` of the file's directory, read fresh, written only if changed; changed lines rewritten canonically keeping trailing comments, other lines byte for byte (§10); `reload` and SIGHUP reread the file; a bad one is reported and the rules in force stay; a command through the daemon puts the file in force as written, hand edits included
-* **Limit:** a hand edit saved while a command edits the file can be lost, as editors take no lock; reload after editing by hand
+* **Edits:** under an exclusive `flock` of the file's directory, read fresh, written only if changed; changed lines rewritten canonically keeping trailing comments, other lines byte for byte (§10); a command through the daemon puts the file in force as written, hand edits included
+* **Hand edits:** never overwritten: under the `flock`, a command writes only if the file still holds the bytes it read, else exits 1 saying the file changed, as editors take no lock (§10)
+* **Rereading:** hand edits apply without a restart: when a request (MOUNT, NFS, NLM) or `activity` next needs the rules, the daemon compares the file's inode, size, and modification time with those it last read, requests at most once a second, and rereads it if they differ; checked on need, not on a timer, so an idle daemon does nothing (§10)
+* **Bad file:** a reread finding problems logs each as `PATH:LINE: message` to the daemon's stderr, once per change, and the rules in force stay; commands refuse the file the same way
+* **SIGHUP:** ignored, rather than ending the daemon as by default, as nothing needs a reload; no `reload` command
+* **Limit:** a hand edit saved in the instant between a command's last check and its rename is lost, as no rename compares first; the window is a read's length, not the command's
 * **State format:** a `#` comment line, `state N`, then `monitor NAME ADDRESS` per host; NAME as the client gave it, `%`, space, and bytes outside printable ASCII as `%XX`; ADDRESS as `nsm.addressText` writes it; read once, at start, at most 64 MiB; no file is state 0 with no hosts; any line znfsd doesn't write refuses the start, rather than risk repeating a state number
 * **Durable at once:** the state number at each start before anything is served, and each newly monitored host before its LOCK's reply or blocked lock's grant, so a crash can't lose a host holding a lock; dropped hosts written lazily, `forget` at once (§10)
 * **Limit:** a crash before a dropped host is written keeps it, so it hears the next notice and opens a grace period for nothing, harmless and rare
@@ -134,7 +138,6 @@ znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT]                      # for hosts without rpcbind
     stop
-    reload                                     # rereads the config file
     activity                                   # live activity, as JSON
 
     export list [PATH]

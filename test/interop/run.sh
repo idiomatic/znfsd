@@ -239,20 +239,25 @@ export_add_through_daemon() {
         Z activity | grep -q "\"$W/late\""
 }
 
-reload_hand_edit() {
+# A hand edit applies without a restart: `activity` rereads a changed file.
+hand_edit_applies() {
     printf 'export %s %s rw squash=none # by hand\n' "$W/hand" "$CLI" >>"$W/znfsd.conf" &&
-        ! Z activity | grep -q "\"$W/hand\"" &&
-        Z reload && Z activity | grep -q "\"$W/hand\""
+        Z activity | grep -q "\"$W/hand\""
 }
 
-reload_refuses_bad_file() {
+# A bad edit is reported with its line, by commands and in the daemon's
+# log, and the rules in force stay.
+bad_edit_keeps_rules() {
     echo 'skynet everything' >>"$W/znfsd.conf"
-    out=$(Z reload 2>&1)
+    out=$(Z export list 2>&1)
     s=$?
     echo "$out"
+    Z activity | grep -q "\"$W/hand\""
+    kept=$?
     sed -i '/^skynet/d' "$W/znfsd.conf"
-    [ $s = 1 ] && echo "$out" | grep -q 'znfsd.conf:[0-9]*:' &&
-        Z activity | grep -q "\"$W/hand\"" && Z reload
+    [ $s = 1 ] && [ $kept = 0 ] && echo "$out" | grep -q 'znfsd.conf:[0-9]*: skynet' &&
+        grep -q 'znfsd.conf:[0-9]*: skynet' "$W/server.log" &&
+        grep -q 'not put in force; the rules in force stay' "$W/server.log"
 }
 
 kernel_mount_sees_added_export() {
@@ -260,8 +265,16 @@ kernel_mount_sees_added_export() {
         echo w >"$M2/w" && [ "$(cat "$W/late/w")" = w ] && umount "$M2"
 }
 
-kernel_mount_sees_reloaded_export() {
+kernel_mount_sees_hand_edit() {
     nfs_mount "$W/hand" "$M2" nolock && [ "$(cat "$M2/f")" = hand ] && umount "$M2"
+}
+
+# Requests reread a changed file too, once a second has passed since the
+# last check: the mount's own calls put this export in force.
+kernel_mount_rereads_hand_edit() {
+    printf 'export %s %s rw squash=none\n' "$W/hand2" "$CLI" >>"$W/znfsd.conf" &&
+        sleep 2 && nfs_mount "$W/hand2" "$M2" nolock &&
+        [ "$(cat "$M2/f")" = hand2 ] && umount "$M2"
 }
 
 kernel_flock() {
@@ -306,10 +319,11 @@ kernel_lock_listed() {
 
 # ---------------------------------------------------------------- run
 
-mkdir -p "$M" "$M2" "$W/exp" "$W/late" "$W/hand" "$W/t/rw/outer/nested" \
+mkdir -p "$M" "$M2" "$W/exp" "$W/late" "$W/hand" "$W/hand2" "$W/t/rw/outer/nested" \
     "$W/t/ro" "$W/t/all" "$W/t/v4only" "$W/t/hidden"
 echo late >"$W/late/f"
 echo hand >"$W/hand/f"
+echo hand2 >"$W/hand2/f"
 echo read-only >"$W/t/ro/file"
 # znfst calls as 4242, who must be able to write in the exports.
 chmod 777 "$W/t/rw" "$W/t/rw/outer" "$W/t/rw/outer/nested" "$W/t/all" \
@@ -412,11 +426,12 @@ fi
 
 echo "== control socket"
 t export-add-through-daemon export_add_through_daemon
-t reload-hand-edit reload_hand_edit
-t reload-refuses-bad-file reload_refuses_bad_file
+t hand-edit-applies hand_edit_applies
+t bad-edit-keeps-rules bad_edit_keeps_rules
 if [ -n "$KERNEL" ]; then
     t kernel-mount-sees-added-export kernel_mount_sees_added_export
-    t kernel-mount-sees-reloaded-export kernel_mount_sees_reloaded_export
+    t kernel-mount-sees-hand-edit kernel_mount_sees_hand_edit
+    t kernel-mount-rereads-hand-edit kernel_mount_rereads_hand_edit
 fi
 
 echo "== kernel NFS client, lock (NLM)"

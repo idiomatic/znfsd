@@ -124,7 +124,7 @@ fn run(
     }
     const unreached: Unreached = if (socket) |path| .{ .path = path } else .none;
     switch (c.noun) {
-        .stop, .reload, .activity => {
+        .stop, .activity => {
             try stderr.print("znfsd: {t}: {f}\n", .{ c.noun, unreached });
             return 1;
         },
@@ -221,8 +221,8 @@ test "--socket none reaches no daemon, and commands edit the config file" {
     var environ: std.process.Environ.Map = .init(arena);
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(1, try run(io, std.testing.allocator, arena, &environ, &.{ "--socket", "none", "--config", config_path, "reload" }, &out.writer, &err.writer));
-    try std.testing.expectEqualStrings("znfsd: reload: --socket none reaches no daemon\n", err.written());
+    try std.testing.expectEqual(1, try run(io, std.testing.allocator, arena, &environ, &.{ "--socket", "none", "--config", config_path, "activity" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: activity: --socket none reaches no daemon\n", err.written());
     err.clearRetainingCapacity();
     try std.testing.expectEqual(0, try run(io, std.testing.allocator, arena, &environ, &.{ "--socket", "none", "--config", config_path, "export", "add", dir, "*" }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", err.written());

@@ -12,14 +12,14 @@ pub const Globals = struct {
 };
 
 /// `version` is given only as `--version`, not as a command word.
-pub const Noun = enum { serve, portmap, stop, reload, activity, help, version, @"export", group, map, mount, lock };
+pub const Noun = enum { serve, portmap, stop, activity, help, version, @"export", group, map, mount, lock };
 
 pub const Verb = enum { list, add, set, del };
 
 pub const Command = struct {
     noun: Noun,
-    /// Null for `serve`, `portmap`, `stop`, `reload`, `activity`, `help`,
-    /// and `version`.
+    /// Null for `serve`, `portmap`, `stop`, `activity`, `help`, and
+    /// `version`.
     verb: ?Verb = null,
     /// Arguments after the command, unparsed.
     args: []const []const u8 = &.{},
@@ -78,7 +78,7 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     if (noun == .version) return error.UnknownCommand;
     i += 1;
     switch (noun) {
-        .serve, .portmap, .stop, .reload, .activity, .help => return .{
+        .serve, .portmap, .stop, .activity, .help => return .{
             .globals = globals,
             .command = .{ .noun = noun, .args = args[i..] },
             .words = words,
@@ -188,7 +188,7 @@ fn allows(noun: Noun, verb: Verb) bool {
         .@"export" => true,
         .group, .map => verb != .set,
         .mount, .lock => verb == .list or verb == .del,
-        .serve, .portmap, .stop, .reload, .activity, .help, .version => false,
+        .serve, .portmap, .stop, .activity, .help, .version => false,
     };
 }
 
@@ -264,10 +264,11 @@ test "portmap takes global binds and --run-as, and --port" {
     try testing.expectError(error.BadPort, parsePortmap(&.{ "--port", "skynet" }));
 }
 
-test "reload takes no verb, and --config a path" {
-    const inv = try parseTest(&.{ "--config", "/etc/znfsd/test.conf", "reload" });
-    try testing.expectEqual(Noun.reload, inv.command.noun);
+test "stop takes no verb, and --config a path; reload is gone" {
+    const inv = try parseTest(&.{ "--config", "/etc/znfsd/test.conf", "stop" });
+    try testing.expectEqual(Noun.stop, inv.command.noun);
     try testing.expectEqualStrings("/etc/znfsd/test.conf", inv.globals.config.?);
+    try testing.expectError(error.UnknownCommand, parseTest(&.{"reload"}));
 }
 
 test "activity takes no verb" {

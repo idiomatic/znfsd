@@ -1,7 +1,8 @@
 //! `serve`: the daemon. It builds the export table from the config file
 //! and its ephemeral exports, runs libnfsd's service, and answers commands
-//! on the control socket, applying changes at once; `reload` and SIGHUP
-//! reread the config file.
+//! on the control socket, applying changes at once; a request or command
+//! needing the rules rereads the config file if it changed, checking at
+//! most once a second.
 
 const std = @import("std");
 const Io = std.Io;
@@ -118,9 +119,12 @@ pub fn serve(
         .nsm = undefined,
         .table = undefined,
         .activity = .init(gpa, io),
+        .log = stderr,
+        .checked = .init(now(io)),
     };
     defer d.activity.deinit();
     defer d.tables.deinit();
+    d.seen = config_file.identify(io, config_path);
     const table = d.build(stderr) catch return 1;
     d.table = table;
     for (rules.items) |r| if (r.client == .group and !table.groups.contains(r.client.group)) {
@@ -188,13 +192,17 @@ pub fn serve(
     d.files = &files;
     d.nlm = &nlm;
     d.nsm = &status;
+    // The programs using the rules check the config file first.
+    var watched_mount: Watched = .{ .d = &d, .inner = mount.program() };
+    var watched_nfs: Watched = .{ .d = &d, .inner = nfs.program() };
+    var watched_nlm: Watched = .{ .d = &d, .inner = nlm.program() };
     var registrations: std.ArrayList(libnfsd.service.Registration) = .empty;
     try registrations.appendSlice(arena, &.{
-        .{ .program = mount.program(), .service = .mount },
-        .{ .program = nfs.program(), .service = .nfs },
+        .{ .program = watched_mount.program(), .service = .mount },
+        .{ .program = watched_nfs.program(), .service = .nfs },
     });
     if (locking) try registrations.appendSlice(arena, &.{
-        .{ .program = nlm.program(), .service = .lock },
+        .{ .program = watched_nlm.program(), .service = .lock },
         .{ .program = status.program(), .service = .stat },
     });
 
@@ -219,13 +227,13 @@ pub fn serve(
     var controller: ?Io.Future(Io.Cancelable!void) = if (socket) |*s| try io.concurrent(control.serve, .{ io, gpa, &s.server, d.handler(), control.default_deadline }) else null;
     var caller: libnfsd.callback.Caller = .{};
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &caller, &status, state, started.recovering, if (locking) previous else &.{}, number, &started.registered });
-    // SIGHUP rereads the config file; the others stop.
+    // SIGHUP does nothing, as changes to the config file apply without
+    // it, but isn't left to end the daemon, as by default; the others
+    // stop.
     var signal: c_int = 0;
     while (true) {
         _ = std.c.sigwait(&signals, &signal);
         if (signal != @backingInt(posix.SIG.HUP)) break;
-        _ = d.reload(stderr) catch {};
-        stderr.flush() catch {};
     }
     notifier.cancel(io);
     if (controller) |*f| f.cancel(io) catch {};
@@ -268,8 +276,15 @@ const Daemon = struct {
     io: Io,
     gpa: std.mem.Allocator,
     config_path: []const u8,
-    /// Held by commands and reloads, so they apply one at a time.
+    /// Held by commands and rereads, so they apply one at a time.
     mutex: Io.Mutex = .init,
+    /// Where rereads report a bad config file; written under `mutex`.
+    log: *Io.Writer,
+    /// The config file's identity when last read, under `mutex`.
+    seen: config_file.Identity = .missing,
+    /// When the config file was last checked for changes, in nanoseconds
+    /// of the awake clock.
+    checked: std.atomic.Value(i64),
     /// Every table built, kept until exit: requests may still be reading
     /// a replaced one.
     tables: std.heap.ArenaAllocator,
@@ -362,18 +377,42 @@ const Daemon = struct {
         @atomicStore(*const exports.Table, &d.table, table, .release);
     }
 
-    /// Rereads the config file and puts it into force; a bad one is
-    /// reported to `err` and changes nothing.
-    fn reload(d: *Daemon, err: *Io.Writer) !u8 {
-        try d.mutex.lock(d.io);
-        defer d.mutex.unlock(d.io);
-        return d.reloadLocked(err);
+    /// Rereads the config file if it changed since it was last read, at
+    /// most once a second: called as a request or command needs the rules,
+    /// so an idle daemon checks nothing.
+    fn refresh(d: *Daemon) void {
+        d.refreshAt(now(d.io));
     }
 
-    fn reloadLocked(d: *Daemon, err: *Io.Writer) !u8 {
+    fn refreshAt(d: *Daemon, at: i64) void {
+        const last = d.checked.load(.monotonic);
+        if (at - last < std.time.ns_per_s) return;
+        // One caller checks; the rest go on under the rules in force.
+        if (d.checked.cmpxchgStrong(last, at, .monotonic, .monotonic) != null) return;
+        // A command holding it rereads the file itself.
+        if (!d.mutex.tryLock()) return;
+        defer d.mutex.unlock(d.io);
+        d.rereadIfChanged();
+    }
+
+    /// Rereads the config file if its identity changed, reporting a bad
+    /// one to the log, once.
+    fn rereadIfChanged(d: *Daemon) void {
+        if (config_file.identify(d.io, d.config_path).eql(d.seen)) return;
+        _ = d.reread(d.log) catch |e| {
+            d.log.print("znfsd: {s}: {t}; the rules in force stay\n", .{ d.config_path, e }) catch {};
+        };
+        d.log.flush() catch {};
+    }
+
+    /// Rereads the config file and puts it into force; a bad one is
+    /// reported to `err` and changes nothing.
+    fn reread(d: *Daemon, err: *Io.Writer) !u8 {
+        // Before reading, so a change made meanwhile is seen next time.
+        d.seen = config_file.identify(d.io, d.config_path);
         const table = d.build(err) catch |e| switch (e) {
             error.BadConfig => {
-                try err.print("znfsd: {s}: not reloaded; the rules in force stay\n", .{d.config_path});
+                try err.print("znfsd: {s}: not put in force; the rules in force stay until it's fixed\n", .{d.config_path});
                 return 1;
             },
             else => return e,
@@ -403,12 +442,9 @@ const Daemon = struct {
                 _ = std.c.kill(std.c.getpid(), .TERM);
                 return 0;
             },
-            .reload => {
-                if (c.args.len > 0) return usage(err, "reload");
-                return d.reloadLocked(err);
-            },
             .activity => {
                 if (c.args.len > 0) return usage(err, "activity");
+                d.rereadIfChanged();
                 try writeSnapshot(d, arena, out);
                 try out.writeByte('\n');
                 return 0;
@@ -426,9 +462,9 @@ const Daemon = struct {
                 };
                 const status = try commands.run(ctx, c.noun, c.verb.?, c.args);
                 if (status != 0 or c.verb.? == .list) return status;
-                // The file as written, hand edits since the last reload
+                // The file as written, hand edits since it was last read
                 // included.
-                return d.reloadLocked(err);
+                return d.reread(err);
             },
             .serve, .portmap, .help, .version => {
                 try err.print("znfsd: {t}: not a command for the daemon\n", .{c.noun});
@@ -523,6 +559,37 @@ const Daemon = struct {
         }
     }
 };
+
+/// A program whose calls first have the daemon check the config file for
+/// changes, as they may need the rules.
+const Watched = struct {
+    d: *Daemon,
+    inner: libnfsd.server.Program,
+
+    fn program(w: *Watched) libnfsd.server.Program {
+        var p = w.inner;
+        p.ptr = w;
+        p.handle = handle;
+        if (w.inner.reply_bound != null) p.reply_bound = replyBound;
+        return p;
+    }
+
+    fn handle(ptr: *anyopaque, ctx: libnfsd.server.Context, call: libnfsd.rpc.Call, results: *Io.Writer) libnfsd.rpc.Reply {
+        const w: *Watched = @ptrCast(@alignCast(ptr));
+        w.d.refresh();
+        return w.inner.handle(w.inner.ptr, ctx, call, results);
+    }
+
+    fn replyBound(ptr: *anyopaque, call: libnfsd.rpc.Call) usize {
+        const w: *Watched = @ptrCast(@alignCast(ptr));
+        return w.inner.reply_bound.?(w.inner.ptr, call);
+    }
+};
+
+/// The awake clock, in nanoseconds, for `Daemon.checked`.
+fn now(io: Io) i64 {
+    return @intCast(Io.Clock.awake.now(io).nanoseconds);
+}
 
 /// Once every port is bound and registered, and before any request is
 /// served: drops root for --run-as, then starts restart recovery, so hosts
@@ -949,9 +1016,12 @@ const Harness = struct {
             .nsm = &h.nsm,
             .table = &empty,
             .activity = .init(testing.allocator, io),
+            .log = undefined,
+            .checked = .init(0),
         };
         h.out = .init(arena);
         h.err = .init(arena);
+        h.d.log = &h.err.writer;
     }
 
     fn deinit(h: *Harness) void {
@@ -982,41 +1052,76 @@ const Harness = struct {
     }
 };
 
-test "reload and commands put the config file in force; a bad one changes nothing" {
+test "hand edits apply when the rules are next needed, checked at most once a second; a bad one changes nothing" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
     const arena = h.arena_state.allocator();
     const d = &h.d;
+    const second = std.time.ns_per_s;
     try h.writeConfig("export {s} * ro\n", .{h.dir});
-    try testing.expectEqual(0, try d.reload(&h.err.writer));
+    d.refreshAt(1 * second);
     try testing.expectEqual(1, d.table.rules.len);
     try testing.expect(d.table.rules[0].options.read_only);
     try testing.expectEqual(d.table, h.nfs.table);
 
-    // A bad file is refused, and the rules in force stay.
-    const before = d.table;
+    // Within the second, nothing is checked; after it, the change applies.
+    try h.writeConfig("export {s} * rw\n", .{h.dir});
+    d.refreshAt(1 * second + second / 2);
+    try testing.expect(d.table.rules[0].options.read_only);
+    d.refreshAt(2 * second);
+    try testing.expect(!d.table.rules[0].options.read_only);
+    // Unchanged, it isn't read again.
+    const current = d.table;
+    d.refreshAt(3 * second);
+    try testing.expectEqual(current, d.table);
+
+    // A bad edit is reported once, and the rules in force stay.
     try h.writeConfig("export {s} * ro\nexport {s} * skynet\n", .{ h.dir, h.dir });
-    try testing.expectEqual(1, h.command(&.{"reload"}));
-    try testing.expectEqual(before, d.table);
+    d.refreshAt(4 * second);
+    try testing.expectEqual(current, d.table);
     try testing.expect(std.mem.indexOf(u8, h.err.written(), "znfsd.conf:2: skynet: not rw, ro") != null);
-    try testing.expect(std.mem.indexOf(u8, h.err.written(), "not reloaded; the rules in force stay") != null);
+    try testing.expect(std.mem.indexOf(u8, h.err.written(), "not put in force; the rules in force stay until it's fixed") != null);
+    const reported = h.err.written().len;
+    d.refreshAt(5 * second);
+    try testing.expectEqual(reported, h.err.written().len);
     // Commands refuse to edit it.
     try testing.expectEqual(1, h.command(&.{ "export", "add", h.dir, "10.0.0.0/8" }));
-    try testing.expectEqual(before, d.table);
+    try testing.expectEqual(current, d.table);
 
-    // Fixed by hand and reloaded; then a command applies at once, to the
-    // file as it is.
-    try h.writeConfig("# by hand\nexport {s} * rw\n", .{h.dir});
-    try testing.expectEqual(0, h.command(&.{"reload"}));
-    try testing.expect(!d.table.rules[0].options.read_only);
+    // Fixed by hand; then a command applies at once, to the file as it is.
+    try h.writeConfig("# by hand\nexport {s} * ro\n", .{h.dir});
     try testing.expectEqual(0, h.command(&.{ "export", "add", h.dir, "10.0.0.0/8", "ro" }));
     try testing.expectEqual(2, d.table.rules.len);
     try testing.expectEqual(d.table, h.mount.table);
     try testing.expectEqualStrings(
-        try std.fmt.allocPrint(arena, "# by hand\nexport {s} * rw\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ h.dir, h.dir }),
+        try std.fmt.allocPrint(arena, "# by hand\nexport {s} * ro\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ h.dir, h.dir }),
         try h.tmp.dir.readFileAlloc(testing.io, "znfsd.conf", arena, .unlimited),
     );
+}
+
+test "a hand edit applies within about a second as requests arrive" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const io = testing.io;
+    const d = &h.d;
+    d.checked.store(now(io), .monotonic);
+    var watched: Watched = .{ .d = d, .inner = h.mount.program() };
+    const program = watched.program();
+    try h.writeConfig("export {s} * ro\n", .{h.dir});
+    const start = now(io);
+    // MOUNT's NULL procedure, every 50 ms.
+    const call: libnfsd.rpc.Call = .{ .xid = 1, .prog = libnfsd.mount.prog, .vers = 3, .proc = 0, .cred = .none, .verf = .none, .args = &.{} };
+    while (d.table.rules.len == 0) {
+        try testing.expect(now(io) - start < 2 * std.time.ns_per_s);
+        try io.sleep(.fromMilliseconds(50), .awake);
+        var buf: [64]u8 = undefined;
+        var results: Io.Writer = .fixed(&buf);
+        _ = program.handle(program.ptr, .{ .io = io, .from = .{ .ip4 = .loopback(0) }, .protocol = .udp }, call, &results);
+    }
+    try testing.expect(now(io) - start >= std.time.ns_per_s);
+    try testing.expectEqual(d.table, h.mount.table);
 }
 
 test "mount list and del act on this run's records, and del forgets the host's monitor" {

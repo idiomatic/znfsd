@@ -12,6 +12,7 @@
 //! place: the lines they change are rewritten in canonical form (keeping a
 //! trailing comment), new lines go after their path's, group's, or map's
 //! last line, and comments, blank lines, and other lines stay as written.
+//! An edit never overwrites a hand edit saved since it read the file.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -349,6 +350,30 @@ pub const Loaded = struct {
     maps: std.StringHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty,
 };
 
+/// What tells a changed config file: its inode, size, and modification
+/// time, or that there's none.
+pub const Identity = union(enum) {
+    missing,
+    file: struct { inode: Io.File.INode, size: u64, mtime: i96 },
+    /// It couldn't be examined; never equal to what was seen before.
+    unknown,
+
+    pub fn eql(a: Identity, b: Identity) bool {
+        if (a == .unknown or b == .unknown) return false;
+        return std.meta.eql(a, b);
+    }
+};
+
+/// The config file's identity now; its last component isn't followed, as
+/// a link is refused anyway.
+pub fn identify(io: Io, path: []const u8) Identity {
+    const st = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| return switch (e) {
+        error.FileNotFound => .missing,
+        else => .unknown,
+    };
+    return .{ .file = .{ .inode = st.inode, .size = st.size, .mtime = st.mtime.nanoseconds } };
+}
+
 /// Reads and parses the config file at `path`; a missing file is an empty
 /// config. Reports failures and problems to `err`, then returns null.
 pub fn read(io: Io, arena: std.mem.Allocator, path: []const u8, err: *Io.Writer) !?Config {
@@ -362,10 +387,15 @@ pub fn read(io: Io, arena: std.mem.Allocator, path: []const u8, err: *Io.Writer)
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer file.close();
-    return readFrom(arena, &file, err);
+    const r = try readFrom(arena, &file, err) orelse return null;
+    return r.config;
 }
 
-fn readFrom(arena: std.mem.Allocator, file: *const durable.File, err: *Io.Writer) !?Config {
+/// A config file as read: its text, null if there was none, and what it
+/// holds.
+const Read = struct { bytes: ?[]const u8, config: Config };
+
+fn readFrom(arena: std.mem.Allocator, file: *const durable.File, err: *Io.Writer) !?Read {
     var diag: durable.Diagnostic = .{};
     const text = file.read(arena, max_size, &diag) catch |e| switch (e) {
         error.Failed => {
@@ -373,9 +403,9 @@ fn readFrom(arena: std.mem.Allocator, file: *const durable.File, err: *Io.Writer
             return null;
         },
         error.OutOfMemory => return error.OutOfMemory,
-    } orelse return .{};
+    } orelse return .{ .bytes = null, .config = .{} };
     switch (try parse(arena, text)) {
-        .ok => |c| return c,
+        .ok => |c| return .{ .bytes = text, .config = c },
         .bad => |problems| {
             for (problems) |p| try err.print("znfsd: {s}:{d}: {s}\n", .{ file.path, p.line, p.message });
             return null;
@@ -385,10 +415,15 @@ fn readFrom(arena: std.mem.Allocator, file: *const durable.File, err: *Io.Writer
 
 /// An edit of the config file: locked against others from `begin` to
 /// `end`, read fresh, so it applies to the file as it is, hand edits too.
+/// Editors take no lock, so `commit` writes only if the file still holds
+/// the bytes `begin` read.
 pub const Edit = struct {
     file: durable.File,
     config: Config,
-    /// The text read, so an edit changing nothing writes nothing.
+    /// The file's text as read, null if there was none.
+    bytes: ?[]const u8,
+    /// The config as read, rendered, so an edit changing nothing writes
+    /// nothing.
     original: []const u8,
 
     /// Opens, locks, and reads the file, creating its directory; reports
@@ -411,19 +446,33 @@ pub const Edit = struct {
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-        const config = try readFrom(arena, &file, err) orelse {
+        const r = try readFrom(arena, &file, err) orelse {
             file.close();
             return null;
         };
-        return .{ .file = file, .config = config, .original = try config.render(arena) };
+        return .{ .file = file, .config = r.config, .bytes = r.bytes, .original = try r.config.render(arena) };
     }
 
-    /// Writes the edited file, durably, unless nothing changed; reports a
-    /// failure to `err` and returns false.
+    /// Writes the edited file, durably, unless nothing changed; refuses if
+    /// the file changed since `begin` read it, so a hand edit saved
+    /// meanwhile is kept, not overwritten. Reports a failure or refusal to
+    /// `err` and returns false.
     pub fn commit(e: *Edit, io: Io, arena: std.mem.Allocator, err: *Io.Writer) !bool {
         const text = try e.config.render(arena);
         if (std.mem.eql(u8, text, e.original)) return true;
         var diag: durable.Diagnostic = .{};
+        const now = e.file.read(arena, max_size, &diag) catch |x| switch (x) {
+            error.Failed => {
+                try err.print("znfsd: {s}\n", .{diag.message()});
+                return false;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const same = if (now) |n| (if (e.bytes) |b| std.mem.eql(u8, n, b) else false) else e.bytes == null;
+        if (!same) {
+            try err.print("znfsd: {s} changed while this command was editing it; nothing written, so the change there stays; run the command again\n", .{e.file.path});
+            return false;
+        }
         e.file.replace(io, text, mode, .durable, &diag) catch |x| switch (x) {
             error.Failed => {
                 try err.print("znfsd: {s}\n", .{diag.message()});
@@ -919,6 +968,45 @@ test "edits keep comments and untouched lines, rewriting only what they change" 
         \\group lab fd00::/8
         \\
     , try c.render(arena));
+}
+
+test "an edit refuses to overwrite a change saved since it read the file" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{buf[0..try tmp.dir.realPath(io, &buf)]});
+    var err: Io.Writer.Allocating = .init(arena);
+    const ops: Member = .{ .client = .any, .key = "*" };
+
+    // Saved by hand while a command edits it, as editors do, without the
+    // lock: kept, and the command's change refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = "group lab 10.1.0.0/16\n" });
+    var e = (try Edit.begin(io, arena, path, &err.writer)).?;
+    try e.config.addMembers(arena, "ops", &.{ops});
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = "group lab 10.2.0.0/16\n" });
+    try testing.expect(!try e.commit(io, arena, &err.writer));
+    e.end();
+    try testing.expectEqualStrings("group lab 10.2.0.0/16\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
+    try testing.expectStringEndsWith(err.written(), "znfsd.conf changed while this command was editing it; nothing written, so the change there stays; run the command again\n");
+
+    // Created meanwhile, too.
+    try tmp.dir.deleteFile(io, "znfsd.conf");
+    e = (try Edit.begin(io, arena, path, &err.writer)).?;
+    try e.config.addMembers(arena, "ops", &.{ops});
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = "" });
+    try testing.expect(!try e.commit(io, arena, &err.writer));
+    e.end();
+
+    // Unchanged, the edit is written.
+    e = (try Edit.begin(io, arena, path, &err.writer)).?;
+    try e.config.addMembers(arena, "ops", &.{ops});
+    try testing.expect(try e.commit(io, arena, &err.writer));
+    e.end();
+    try testing.expectEqualStrings("group ops *\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
 }
 
 test "words that need it are quoted, and read back" {

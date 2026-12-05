@@ -8,7 +8,6 @@ znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT]                      # for hosts without rpcbind
     stop
-    reload                                     # rereads the config file
     activity                                   # live activity, as JSON
 
     export list [PATH]

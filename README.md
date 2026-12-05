@@ -48,7 +48,7 @@ sudo znfsd export add /srv/projects 10.0.0.9 rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`. The socket lives beside the config file, at its path plus `.sock` (`/etc/znfsd/znfsd.conf.sock` as root), so each config file has its own daemon; `--socket PATH` puts it elsewhere, and `--socket none` runs without one: then `stop`, `reload`, and `activity` can't reach the daemon, and `export`, `group`, and `map` edit the config file, which the daemon puts in force on SIGHUP.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`. The socket lives beside the config file, at its path plus `.sock` (`/etc/znfsd/znfsd.conf.sock` as root), so each config file has its own daemon; `--socket PATH` puts it elsewhere, and `--socket none` runs without one: then `stop` and `activity` can't reach the daemon, and `export`, `group`, and `map` edit the config file, which the daemon picks up as it does a hand edit.
 
 Where things live, unless `--config`, `--state`, and `--socket` say otherwise:
 
@@ -106,7 +106,7 @@ export "/srv/team files" 10.0.0.0/8 rw squash=none
 
 Commands edit the file in place. A line they change is rewritten in a standard form (the client as `export list` shows it, every option spelled out) but keeps its trailing comment; a new line goes after the last line for the same path, group, or map; comments, blank lines, and every other line stay exactly as written. Each edit is written to a temporary file beside it, synced, and renamed over it, so a crash leaves the old file or the new. The file must be a plain file, not a symbolic or hard link, since that rename would replace a link with a copy.
 
-After editing the file by hand, `znfsd reload` (or `kill -HUP`) puts it into force. A file with problems is reported and refused, and the rules already in force stay. A command sent to the daemon also puts the file into force as it stands, hand edits included; an edit saved by hand at the same moment as a command's can be lost, as editors take no lock.
+Edits made by hand apply without a restart or a reload: the daemon notices the file changed (its inode, size, or modification time) when a client's request next needs the rules, checking at most once a second, and rereads it. A file with problems is reported in the daemon's log, each problem with its line number, and the rules already in force stay until it's fixed; `znfsd export list` reports them too. A command sent to the daemon puts the file into force as it stands, hand edits included. Commands never overwrite a hand edit: if the file changed between a command reading and writing it, the command writes nothing, says so, and exits 1; run it again. SIGHUP is ignored.
 
 ## Exports
 
