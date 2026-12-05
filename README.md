@@ -218,7 +218,7 @@ Two limits remain. Over UDP, a source address can be forged, so whatever is keye
 
 ## Activity
 
-While serving, `znfsd activity` prints a snapshot of live activity as JSON: clients, calls by procedure with their timing, the latest calls, exports, mounts, and locks. It goes through the control socket, so only you (and root) can read it. For a live view, run it again, as often as you like.
+While serving, `znfsd activity` prints a snapshot of live activity as JSON: clients, calls by procedure with their timing, the latest calls, exports (`serve`'s ephemeral ones marked `"ephemeral": true`), mounts, and locks. It goes through the control socket, so only you (and root) can read it. For a live view, run it again, as often as you like.
 
 ## How it was made
 

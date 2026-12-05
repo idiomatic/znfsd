@@ -354,7 +354,7 @@ Peers are checked by their credentials (`getpeereid` on macOS, `SO_PEERCRED` on 
 
 ### Activity
 
-libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Errors are RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. `znfsd activity` returns a JSON snapshot of them over the control socket, adding exports, mounts, and locks.
+libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Errors are RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. `znfsd activity` returns a JSON snapshot of them over the control socket, adding exports (each marked `ephemeral` or not, as lists mark them), mounts, and locks.
 
 ---
 

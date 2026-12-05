@@ -114,7 +114,7 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **Socket peers and claim:** the daemon answers only its user and root, and a command trusts a socket and peer only as theirs, so nobody else's can pass for the daemon; `serve` claims the socket before changing stored state, so a second `serve` changes nothing, and replaces only a stale socket, checking, removing, and binding under `SOCKET.lock` (as config edits lock), so two can't both claim one (§11); peers get 5 s to send and 5 s to take the reply
 * **`--socket none`:** no socket: commands edit the config file, and the daemon picks it up as for a hand edit; `stop` and `activity` fail
 * **Limit:** without a control socket, nothing stops a second `serve` changing stored state (advancing the NSM state number) before its ports collide
-* **`activity`:** a JSON snapshot from the daemon: clients, calls by procedure with timing, the latest calls, exports, mounts, and locks, bounded whatever callers send (§11); errors include programs' own failing statuses; no web monitor (deferred, [DEVELOPMENT.md](DEVELOPMENT.md#web-admin))
+* **`activity`:** a JSON snapshot from the daemon: clients, calls by procedure with timing, the latest calls, exports (each with `ephemeral`, true for `serve`'s, as lists mark them), mounts, and locks, bounded whatever callers send (§11); errors include programs' own failing statuses; no web monitor (deferred, [DEVELOPMENT.md](DEVELOPMENT.md#web-admin))
 
 ### Config and state files
 * **Storage:** exports, groups, and maps in the config file (`--config`); the NSM state number and monitor list in the state file (`--state`); locks, mount records, and handles' paths not stored; an earlier build's SQLite database ignored

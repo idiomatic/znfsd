@@ -360,16 +360,18 @@ const Daemon = struct {
 
     /// `activity`'s snapshot: activity, exports, mounts, and locks.
     fn writeSnapshot(d: *Daemon, arena: std.mem.Allocator, w: *Io.Writer) !void {
-        const Row3 = struct { path: []const u8, client: []const u8, options: []const u8 };
+        const ExportRow = struct { path: []const u8, client: []const u8, options: []const u8, ephemeral: bool };
         const LockRow = struct { host: []const u8, path: []const u8, range: []const u8, kind: []const u8 };
         const table = @atomicLoad(*const exports.Table, &d.table, .acquire);
-        var export_rows: std.ArrayList(Row3) = .empty;
+        var export_rows: std.ArrayList(ExportRow) = .empty;
         for (table.rules) |r| {
             var cw: Io.Writer.Allocating = .init(arena);
             try r.client.format(&cw.writer);
             var ow: Io.Writer.Allocating = .init(arena);
             try config_file.formatOptions(r.options, &ow.writer);
-            try export_rows.append(arena, .{ .path = r.path, .client = cw.written(), .options = ow.written() });
+            // Marked as lists mark them; keys are the client's format.
+            const is_ephemeral = d.ephemera.ruleAt(r.path, cw.written()) != null;
+            try export_rows.append(arena, .{ .path = r.path, .client = cw.written(), .options = ow.written(), .ephemeral = is_ephemeral });
         }
         var lock_rows: std.ArrayList(LockRow) = .empty;
         for (try d.nlm.locks.snapshot(d.io, arena)) |l| {
@@ -1298,6 +1300,13 @@ test "a stored entry given an ephemeral one's key later is left out until serve 
         \\
     , .{ h.dir, h.dir }), h.out.written());
     try testing.expectEqual(1, h.command(&.{ "group", "add", "lab", "10.3.0.0/16" }));
+
+    // So does activity.
+    h.out.clearRetainingCapacity();
+    try testing.expectEqual(0, h.command(&.{"activity"}));
+    try testing.expect(std.mem.indexOf(u8, h.out.written(), try std.fmt.allocPrint(arena,
+        \\"exports":[{{"path":"{s}","client":"@lab","options":"ro,squash=root","ephemeral":true}},{{"path":"{s}","client":"*","options":"ro,squash=root","ephemeral":false}}]
+    , .{ h.dir, h.dir })) != null);
 }
 
 test "a file taking away a map or group an ephemeral rule names isn't put in force" {

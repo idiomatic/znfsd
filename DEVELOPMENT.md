@@ -300,7 +300,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 Found by the documentation audit at `6ade490`; each leaves this list when the docs, the spec, or the code settles it.
 
 * **A settled interoperability finding:** [`export list` with a bad config file](#interoperability-findings) asks which a list shows; [AGENTS.md](AGENTS.md)'s Bad file line now says commands refuse the file, [commands.zig](src/znfsd/commands.zig)'s test "a bad file is refused, by lists and edits, and left alone" and [run.sh](test/interop/run.sh)'s control-socket group check it, and [README.md](README.md) says so, so the finding can leave once confirmed as intended
-* **`activity` doesn't mark ephemeral exports:** lists through the daemon mark them `ephemeral`, but `znfsd activity`'s `exports` give only path, client, and options; [AGENTS.md](AGENTS.md) says nothing either way
 
 ## To do
 
