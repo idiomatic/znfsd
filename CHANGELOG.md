@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* MNT keeps the path of the handle it answers, so a mounted subdirectory's handle resolves on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root), rather than going stale at the client's first call; and MNT records a mount only once its handle is made, so a failure leaves no record
 * Large config files parse quickly: duplicate rules and map entries, and `map=` naming no map, are found through hash maps rather than by comparing every line with every other, so a 20,000-line file parses in 90 ms rather than 35 s in a Debug build (17 ms rather than 1.3 s in ReleaseSafe); its messages and line numbers are unchanged
 * `stop` no longer leaves the daemon hung (about one in five, on macOS) with the command printing `EndOfStream`: the daemon signaled itself before writing the reply, and a cancelation arriving mid-write was logged as `WriteFailed` and the control server went back to waiting for commands, so `serve` waited for it forever. The reply now goes first, a cancelation ends the control server wherever it lands, and commands run whole, shielded from it
 * A removed file's NLM locks no longer lock a new file given its inode number (Linux; ext4 and XFS soon reuse one): locks are kept by filesystem ID, inode, and generation, as handles name files, so TEST no longer names the removed file's owner as the new one's holder, nor LOCK is denied; the owner still unlocks by the old handle (found by znfst, `nlm.removed-file`)

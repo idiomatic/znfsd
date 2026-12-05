@@ -272,7 +272,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### High
 
-* **MNT doesn't record the path it mounts:** [mount.zig:287](src/libnfsd/mount.zig:287) makes the handle but never calls `files.remember`, against AGENTS.md's Last-known paths; on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, unprivileged), a mounted subdirectory's handle is stale at the client's first call. Remember it after `handleOf`.
 * **macOS refuses every GRANTED_MSG** (inferred from Apple's NFS source): the server's cookie is 8 bytes, the size of macOS's own message ID (`la_xid`), so its `rpc.lockd` takes it as one, finds no request, and answers GRANTED_RES denied, releasing the grant; the blocked process retries after 30 s ([nlm.zig:43](src/libnfsd/nlm.zig:43), [nlm.zig:669](src/libnfsd/nlm.zig:669)). Use another length, such as 16 random bytes, and test with a macOS client.
 
 ### Medium
@@ -306,7 +305,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **Ephemeral entries aren't checked against each other:** `serve /srv:rw /srv:ro` keeps the first silently ([daemon.zig:72](src/znfsd/daemon.zig:72)). Run `config.check` over them.
 * **Runtime failures exit 2,** a usage error's code ([main.zig:44](src/znfsd/main.zig:44)); `stop now` stops and exits 0; parse errors print the whole usage, not the command's synopsis.
 * **Two `serve`s can both claim a stale socket** (inferred; [control.zig:251](src/znfsd/control.zig:251)). `flock` around the check, unlink, and bind.
-* **MNT records a mount before making its handle** ([mount.zig:281](src/libnfsd/mount.zig:281)), so a failure keeps the record. SETATTR's sync may answer IO on `ETXTBSY` after applying the change (inferred).
+* **SETATTR's sync may answer IO on `ETXTBSY`** after applying the change (inferred).
 * **Tests and tools:** the interop script leaks `znfsd portmap` (`$!` is a subshell, [run.sh:369](test/interop/run.sh:369)); known.zig's names aren't checked to be cases; no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig) (`Sync.eventual`, `File.owns`).
 * **Docs:** SECURITY.md's mount-scan cap of 4096 holds only for the ID map ([sys.zig:1029](src/libnfsd/sys.zig:1029)); CI pulls `fedora:latest` and `alpine:latest` by tag; zig.sh minisign-checked only Linux's tarballs, though macOS archives are built with macOS's Zig.
 

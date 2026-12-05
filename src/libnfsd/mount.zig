@@ -275,6 +275,11 @@ pub const Mount = struct {
             else => return .acces,
         }
         if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
+        // The handle first, so a failure records nothing, and its path
+        // kept, so it's found where the kernel can't find it by handle.
+        var h: fh.Handle = undefined;
+        if (try m.files.handleOf(ctx.io, exportId(match.path), z[0..spelled.len :0], &attr, &h) != .SUCCESS) return .acces;
+        if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
         // Past the limits, SERVERFAULT: the path may be mounted, but the
         // server can't record it now; ACCES would send an administrator
         // to the export rules, and some clients remember it.
@@ -283,8 +288,11 @@ pub const Mount = struct {
             .known => {},
             .full => return .serverfault,
         }
-        var h: fh.Handle = undefined;
-        if (try m.files.handleOf(ctx.io, exportId(match.path), z[0..spelled.len :0], &attr, &h) != .SUCCESS) return .acces;
+        m.files.remember(ctx.io, h, spelled) catch |err| switch (err) {
+            // Only a cache: the handle still resolves where the kernel finds it.
+            error.OutOfMemory => {},
+            else => |e| return e,
+        };
         out.* = h.encode();
         return .ok;
     }
@@ -485,6 +493,51 @@ test "mount, list, and unmount" {
     try testing.expect(!try d.boolean());
     r = try callMount(&m, 1, .@"export", "", skynet, &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
+}
+
+test "MNT keeps the path of the handle it makes, and records only what it answers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "share/sub");
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root_buf[0..root_len]});
+    defer testing.allocator.free(share);
+    const sub = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/sub", .{share}, 0);
+    defer testing.allocator.free(sub);
+    const rules = [_]exports.Rule{.{ .path = share, .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
+    defer m.deinit();
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    var out: [512]u8 = undefined;
+    const from = try net.IpAddress.parse("10.0.0.1", 700);
+
+    // A failure making the handle (here, acting as the caller again)
+    // leaves no record.
+    sys.fail_next_resume = true;
+    defer sys.fail_next_resume = false;
+    const programs = [_]server.Program{m.program()};
+    var buf: [sys.max_path + 64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = 3, .proc = @backingInt(Proc.mnt), .cred = .none, .verf = .none, .args = pathArg(&args_buf, sub) };
+    try call.encode(.init(&w));
+    const reply = server.dispatch(&programs, .{ .io = testing.io, .from = from, .protocol = .udp }, w.buffered(), &out).?;
+    try testing.expectEqual(@backingInt(rpc.AcceptStat.system_err), std.mem.readInt(u32, reply[20..24], .big));
+    try testing.expectEqual(0, m.records.items.len);
+
+    // Without the kernel (no export it could search), the handle resolves
+    // by the path MNT kept, as on Linux without `CAP_DAC_READ_SEARCH`.
+    const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, sub), from, &out);
+    try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
+    try testing.expectEqual(1, m.records.items.len);
+    const h: fh.Handle = try .decode(r[8 .. 8 + fh.size]);
+    const nothing: exports.Table = .{};
+    var p: [sys.max_path + 1]u8 = undefined;
+    var attr: sys.Attr = undefined;
+    try testing.expectEqualStrings(sub, try files.resolve(testing.io, h, &nothing, &p, &attr));
 }
 
 test "a stranger's UMNT removes its record without resolving the path" {
