@@ -1,4 +1,6 @@
-//! The `export`, `group`, and `map` commands, on the config file.
+//! The `export`, `group`, and `map` commands, on the config file. Through
+//! a running daemon, they list its ephemeral entries too, marked, and
+//! refuse to change or delete them.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,15 +16,9 @@ pub const Context = struct {
     arena: std.mem.Allocator,
     out: *Io.Writer,
     err: *Io.Writer,
-    /// What a running daemon serves beyond the config file.
-    ephemera: Ephemera = .{},
-};
-
-/// A running daemon's ephemeral maps and rules, which stored rules may
-/// name and which may name stored maps.
-pub const Ephemera = struct {
-    maps: []const []const u8 = &.{},
-    rules: []const exports.Rule = &.{},
+    /// A running daemon's ephemeral entries, from `serve`'s command line;
+    /// none share a key with a stored entry.
+    ephemera: config.Config = .{},
 };
 
 pub fn run(c: Context, noun: cli.Noun, verb: cli.Verb, args: []const []const u8) !u8 {
@@ -71,6 +67,23 @@ fn begin(c: Context) !?config.Edit {
     return config.Edit.begin(c.io, c.arena, c.config, c.err);
 }
 
+/// Refuses a change to an ephemeral entry, which lives as long as `serve`.
+fn ephemeral(c: Context, e: config.Entry) !u8 {
+    try c.err.print("znfsd: {f}: ephemeral, given to serve on its command line; it can't be changed or deleted while serve runs\n", .{e});
+    return 1;
+}
+
+/// Whether a list shows `e`: not a stored entry with an ephemeral one's
+/// key, which the daemon leaves out until it restarts.
+fn listed(c: Context, e: config.Entry, is_ephemeral: bool) bool {
+    return is_ephemeral or c.ephemera.find(e) == null;
+}
+
+/// The mark a listed row gets.
+fn mark(is_ephemeral: bool) []const u8 {
+    return if (is_ephemeral) "ephemeral" else "";
+}
+
 /// Writes an edit, returning the command's status.
 fn commit(c: Context, e: *config.Edit) !u8 {
     return if (try e.commit(c.io, c.arena, c.err)) 0 else 1;
@@ -82,15 +95,17 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             if (args.len > 1) return usage(c, "export list [PATH]");
             const path = if (args.len == 1) try exportPath(c, args[0], false) else null;
             const cfg = try read(c) orelse return 1;
-            var rows: std.ArrayList([3][]const u8) = .empty;
-            for (cfg.lines.items) |l| if (l.entry) |e| if (e == .@"export") {
-                const r = e.@"export";
-                if (path) |p| if (!std.mem.eql(u8, p, r.path)) continue;
-                var w: Io.Writer.Allocating = .init(c.arena);
-                try config.formatOptions(r.options, &w.writer);
-                try rows.append(c.arena, .{ r.path, r.client.key, w.written() });
-            };
-            try table(c.out, 3, rows.items);
+            var rows: std.ArrayList([4][]const u8) = .empty;
+            for ([_]*const config.Config{ &cfg, &c.ephemera }, [_]bool{ false, true }) |list, is_ephemeral| {
+                for (list.lines.items) |l| if (l.entry) |e| if (listed(c, e, is_ephemeral) and e == .@"export") {
+                    const r = e.@"export";
+                    if (path) |p| if (!std.mem.eql(u8, p, r.path)) continue;
+                    var w: Io.Writer.Allocating = .init(c.arena);
+                    try config.formatOptions(r.options, &w.writer);
+                    try rows.append(c.arena, .{ r.path, r.client.key, w.written(), mark(is_ephemeral) });
+                };
+            }
+            try table(c.out, 4, rows.items);
             return 0;
         },
         .add, .set => {
@@ -99,6 +114,8 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             }
             const path = try exportPath(c, args[0], true) orelse return 1;
             const who = try client(c, args[1]) orelse return 2;
+            const entry: config.Entry = .{ .@"export" = .{ .path = path, .client = who, .options = .{} } };
+            if (c.ephemera.find(entry) != null) return ephemeral(c, entry);
             var e = try begin(c) orelse return 1;
             defer e.end();
             // `add` merges into the rule's options; `set` replaces them.
@@ -117,7 +134,9 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             // serving, and treating it as unmapped would pass IDs through
             // that the rule meant to translate.
             if (options.map) |m| if (!e.config.hasMap(m)) {
-                try c.err.print("znfsd: map={s}: no such stored map; add it with map add\n", .{m});
+                if (c.ephemera.hasMap(m)) {
+                    try c.err.print("znfsd: map={s}: ephemeral, given to serve; a stored rule may name only a stored map\n", .{m});
+                } else try c.err.print("znfsd: map={s}: no such stored map; add it with map add\n", .{m});
                 return 1;
             };
             try e.config.putRule(c.arena, .{ .path = path, .client = who, .options = options });
@@ -126,9 +145,13 @@ fn exportCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .del => {
             if (args.len < 1 or args.len > 2) return usage(c, "export del PATH [CLIENT]");
             const path = try exportPath(c, args[0], false) orelse return 1;
+            const key = if (args.len == 2) try config.clientKey(c.arena, args[1]) else null;
+            // Deleting a path's rules would leave its ephemeral ones.
+            for (c.ephemera.lines.items) |l| if (l.entry) |x| if (x == .@"export" and std.mem.eql(u8, x.@"export".path, path)) {
+                if (key == null or std.mem.eql(u8, key.?, x.@"export".client.key)) return ephemeral(c, x);
+            };
             var e = try begin(c) orelse return 1;
             defer e.end();
-            const key = if (args.len == 2) try config.clientKey(c.arena, args[1]) else null;
             if (e.config.deleteRules(path, key) == 0) {
                 try c.err.print("znfsd: no such rule\n", .{});
                 return 1;
@@ -143,12 +166,14 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .list => {
             if (args.len > 1) return usage(c, "group list [GROUP]");
             const cfg = try read(c) orelse return 1;
-            var rows: std.ArrayList([2][]const u8) = .empty;
-            for (cfg.lines.items) |l| if (l.entry) |e| if (e == .group) {
-                if (args.len == 1 and !std.mem.eql(u8, args[0], e.group.name)) continue;
-                for (e.group.members.items) |m| try rows.append(c.arena, .{ e.group.name, m.key });
-            };
-            try table(c.out, 2, rows.items);
+            var rows: std.ArrayList([3][]const u8) = .empty;
+            for ([_]*const config.Config{ &cfg, &c.ephemera }, [_]bool{ false, true }) |list, is_ephemeral| {
+                for (list.lines.items) |l| if (l.entry) |e| if (listed(c, e, is_ephemeral) and e == .group) {
+                    if (args.len == 1 and !std.mem.eql(u8, args[0], e.group.name)) continue;
+                    for (e.group.members.items) |m| try rows.append(c.arena, .{ e.group.name, m.key, mark(is_ephemeral) });
+                };
+            }
+            try table(c.out, 3, rows.items);
             return 0;
         },
         .add => {
@@ -162,6 +187,7 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 }
                 try members.append(c.arena, who);
             }
+            if (c.ephemera.hasGroup(args[0])) return ephemeral(c, .{ .group = .{ .name = args[0], .members = .empty } });
             var e = try begin(c) orelse return 1;
             defer e.end();
             try e.config.addMembers(c.arena, args[0], members.items);
@@ -171,6 +197,7 @@ fn groupCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
             if (args.len < 1) return usage(c, "group del GROUP [CLIENT ...]");
             var keys: std.ArrayList([]const u8) = .empty;
             for (args[1..]) |who| try keys.append(c.arena, try config.clientKey(c.arena, who));
+            if (c.ephemera.hasGroup(args[0])) return ephemeral(c, .{ .group = .{ .name = args[0], .members = .empty } });
             var e = try begin(c) orelse return 1;
             defer e.end();
             if (e.config.deleteMembers(args[0], if (args.len == 1) null else keys.items) == 0) {
@@ -188,15 +215,17 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
         .list => {
             if (args.len > 1) return usage(c, "map list [MAP]");
             const cfg = try read(c) orelse return 1;
-            var rows: std.ArrayList([3][]const u8) = .empty;
-            for (cfg.lines.items) |l| if (l.entry) |e| if (e == .map) {
-                const m = e.map;
-                if (args.len == 1 and !std.mem.eql(u8, args[0], m.name)) continue;
-                const local = try formatIds(c.arena, m.local);
-                if (m.remotes.items.len == 0) try rows.append(c.arena, .{ m.name, local, "anon" });
-                for (m.remotes.items) |r| try rows.append(c.arena, .{ m.name, local, try formatIds(c.arena, r) });
-            };
-            try table(c.out, 3, rows.items);
+            var rows: std.ArrayList([4][]const u8) = .empty;
+            for ([_]*const config.Config{ &cfg, &c.ephemera }, [_]bool{ false, true }) |list, is_ephemeral| {
+                for (list.lines.items) |l| if (l.entry) |e| if (listed(c, e, is_ephemeral) and e == .map) {
+                    const m = e.map;
+                    if (args.len == 1 and !std.mem.eql(u8, args[0], m.name)) continue;
+                    const local = try formatIds(c.arena, m.local);
+                    if (m.remotes.items.len == 0) try rows.append(c.arena, .{ m.name, local, "anon", mark(is_ephemeral) });
+                    for (m.remotes.items) |r| try rows.append(c.arena, .{ m.name, local, try formatIds(c.arena, r), mark(is_ephemeral) });
+                };
+            }
+            try table(c.out, 4, rows.items);
             return 0;
         },
         .add => {
@@ -213,6 +242,7 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 }
                 return 2;
             });
+            if (c.ephemera.hasMap(args[0])) return ephemeral(c, .{ .map = .{ .name = args[0], .local = .{}, .remotes = .empty } });
             var e = try begin(c) orelse return 1;
             defer e.end();
             try e.config.putMapEntries(c.arena, args[0], local, remotes.items);
@@ -225,6 +255,7 @@ fn mapCommand(c: Context, verb: cli.Verb, args: []const []const u8) !u8 {
                 try c.err.print("znfsd: {s}: not [UID][:GID] in numbers\n", .{text});
                 return 2;
             });
+            if (c.ephemera.hasMap(args[0])) return ephemeral(c, .{ .map = .{ .name = args[0], .local = .{}, .remotes = .empty } });
             var e = try begin(c) orelse return 1;
             defer e.end();
             // A map with no entries left is gone, so rules mustn't name it.
@@ -264,28 +295,30 @@ fn formatIds(arena: std.mem.Allocator, ids: exports.Ids) ![]const u8 {
 }
 
 /// The path of a rule that needs stored map `name`: any stored rule naming
-/// it, or a running daemon's ephemeral one unless its own map shadows it.
+/// it, or a running daemon's ephemeral one, as no ephemeral map has a
+/// stored one's name.
 fn mapUser(c: Context, cfg: *const config.Config, name: []const u8) ?[]const u8 {
-    for (cfg.lines.items) |l| if (l.entry) |e| if (e == .@"export") if (e.@"export".options.map) |m| {
-        if (std.mem.eql(u8, m, name)) return e.@"export".path;
-    };
-    for (c.ephemera.maps) |m| if (std.mem.eql(u8, m, name)) return null;
-    for (c.ephemera.rules) |r| if (r.options.map) |m| {
-        if (std.mem.eql(u8, m, name)) return r.path;
-    };
+    for ([_]*const config.Config{ cfg, &c.ephemera }) |list| {
+        for (list.lines.items) |l| if (l.entry) |e| if (e == .@"export") if (e.@"export".options.map) |m| {
+            if (std.mem.eql(u8, m, name)) return e.@"export".path;
+        };
+    }
     return null;
 }
 
-/// Prints rows in columns separated by two spaces.
+/// Prints rows in columns separated by two spaces; a row's trailing empty
+/// cells are left off.
 pub fn table(out: *Io.Writer, comptime n: usize, rows: []const [n][]const u8) !void {
     var widths: [n]usize = @splat(0);
     for (rows) |row| for (row, &widths) |cell, *w| {
         w.* = @max(w.*, cell.len);
     };
     for (rows) |row| {
-        for (row, 0..) |cell, i| {
+        var last: usize = n;
+        while (last > 1 and row[last - 1].len == 0) last -= 1;
+        for (row[0..last], 0..) |cell, i| {
             try out.writeAll(cell);
-            if (i + 1 < n) try out.splatByteAll(' ', widths[i] - cell.len + 2);
+            if (i + 1 < last) try out.splatByteAll(' ', widths[i] - cell.len + 2);
         }
         try out.writeByte('\n');
     }
@@ -357,15 +390,67 @@ test "rules name only maps that exist, and maps in use stay" {
     try testing.expectEqual(0, try run(c, .@"export", .del, &.{s.dir}));
     try testing.expectEqual(0, try run(c, .map, .del, &.{"art"}));
 
-    // A running daemon's own maps don't count, as the next start may lack
-    // them, but its rules keep stored maps.
+    // A running daemon's ephemeral maps can't be named, as the next start
+    // may lack them, but its ephemeral rules keep stored maps.
+    const arena = s.arena.allocator();
     var live = c;
-    const rule: exports.Rule = .{ .path = "/srv", .client = .any, .options = .{ .map = "hal" } };
-    live.ephemera = .{ .maps = &.{"perihelion"}, .rules = &.{rule} };
+    try live.ephemera.append(arena, .{ .map = .{ .name = "perihelion", .local = .{ .uid = 501 }, .remotes = .empty } });
+    try live.ephemera.append(arena, .{ .@"export" = .{ .path = "/srv", .client = .{ .client = .any, .key = "*" }, .options = .{ .map = "hal" } } });
     try testing.expectEqual(1, try run(live, .@"export", .add, &.{ s.dir, "*", "map=perihelion" }));
+    try testing.expectStringEndsWith(s.err.written(), "znfsd: map=perihelion: ephemeral, given to serve; a stored rule may name only a stored map\n");
     try testing.expectEqual(0, try s.rules());
     try testing.expectEqual(0, try run(live, .map, .add, &.{ "hal", "501" }));
     try testing.expectEqual(1, try run(live, .map, .del, &.{"hal"}));
+    try testing.expectStringEndsWith(s.err.written(), "znfsd: map hal: /srv uses it; change or delete its rules first\n");
+}
+
+test "ephemeral entries are listed, marked, and can't be changed or deleted" {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    const arena = s.arena.allocator();
+    var c = s.context();
+    try c.ephemera.append(arena, .{ .@"export" = .{ .path = s.dir, .client = .{ .client = try .parse("10.0.0.0/8"), .key = "10.0.0.0/8" }, .options = .{ .read_only = true } } });
+    var lab: std.ArrayList(config.Member) = .empty;
+    try lab.append(arena, .{ .client = try .parse("10.1.0.0/16"), .key = "10.1.0.0/16" });
+    try c.ephemera.append(arena, .{ .group = .{ .name = "lab", .members = lab } });
+    var remotes: std.ArrayList(exports.Ids) = .empty;
+    try remotes.append(arena, .{ .uid = 1000 });
+    try c.ephemera.append(arena, .{ .map = .{ .name = "art", .local = .{ .uid = 501 }, .remotes = remotes } });
+
+    // Their keys, however written, are refused, by every verb.
+    const refusals = [_]struct { cli.Noun, cli.Verb, []const []const u8, []const u8 }{
+        .{ .@"export", .add, &.{ s.dir, "10.0.0.1/8", "rw" }, "10.0.0.0/8" },
+        .{ .@"export", .set, &.{ s.dir, "10.0.0.0/8", "rw" }, "10.0.0.0/8" },
+        .{ .@"export", .del, &.{ s.dir, "10.0.0.0/8" }, "10.0.0.0/8" },
+        .{ .@"export", .del, &.{s.dir}, "10.0.0.0/8" },
+        .{ .group, .add, &.{ "lab", "10.2.0.0/16" }, "group lab" },
+        .{ .group, .del, &.{"lab"}, "group lab" },
+        .{ .map, .add, &.{ "art", "502", "1001" }, "map art" },
+        .{ .map, .del, &.{ "art", "1000" }, "map art" },
+    };
+    for (refusals) |r| {
+        try testing.expectEqual(1, try run(c, r[0], r[1], r[2]));
+        try testing.expect(std.mem.indexOf(u8, s.err.written(), r[3]) != null);
+        try testing.expectStringEndsWith(s.err.written(), ": ephemeral, given to serve on its command line; it can't be changed or deleted while serve runs\n");
+    }
+    try testing.expectEqualStrings("", try s.text());
+
+    // Stored entries of other keys are free, and lists show both.
+    try testing.expectEqual(0, try run(c, .@"export", .add, &.{ s.dir, "*" }));
+    try testing.expectEqual(0, try run(c, .group, .add, &.{ "ops", "10.3.0.0/16" }));
+    try testing.expectEqual(0, try run(c, .@"export", .list, &.{}));
+    try testing.expectEqual(0, try run(c, .group, .list, &.{}));
+    try testing.expectEqual(0, try run(c, .map, .list, &.{}));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+        \\{s}  *           rw,squash=root
+        \\{s}  10.0.0.0/8  ro,squash=root  ephemeral
+        \\ops  10.3.0.0/16
+        \\lab  10.1.0.0/16  ephemeral
+        \\art  501  1000  ephemeral
+        \\
+    , .{ s.dir, s.dir }), s.out.written());
+    try testing.expectEqual(0, try run(c, .@"export", .del, &.{ s.dir, "*" }));
 }
 
 test "commands edit the file, keeping its comments, and list it" {

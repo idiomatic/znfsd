@@ -68,24 +68,19 @@ pub fn serve(
     }
 
     // Ephemeral groups, maps, and exports, checked once.
-    var maps: std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty;
+    var ephemera: config_file.Config = .{};
     for (options.maps) |text| {
-        const m = ephemeral.parseMap(arena, text) catch |err| {
+        try ephemera.append(arena, .{ .map = ephemeral.parseMap(arena, text) catch |err| {
             try stderr.print("znfsd: --map {s}: {t}\n", .{ text, err });
             return 2;
-        };
-        const gop = try maps.getOrPut(arena, m.name);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.appendSlice(arena, m.entries);
+        } });
     }
-    var groups: std.ArrayList(ephemeral.Group) = .empty;
     for (options.groups) |text| {
-        try ephemeral.mergeGroup(arena, &groups, ephemeral.parseGroup(arena, text) catch |err| {
+        try ephemera.append(arena, .{ .group = ephemeral.parseGroup(arena, text) catch |err| {
             try stderr.print("znfsd: --group {s}: {t}\n", .{ text, err });
             return 2;
-        });
+        } });
     }
-    var rules: std.ArrayList(exports.Rule) = .empty;
     for (options.exports) |text| {
         const parsed = ephemeral.parseExport(arena, text) catch |err| {
             try stderr.print("znfsd: {s}: {t}\n", .{ text, err });
@@ -99,18 +94,26 @@ pub fn serve(
             return 2;
         }
         for (parsed.clients) |client| {
-            try rules.append(arena, .{ .path = path, .client = client, .options = parsed.options });
+            try ephemera.append(arena, .{ .@"export" = .{ .path = path, .client = client, .options = parsed.options } });
         }
     }
+    // None may take a stored entry's key, so none hides one, and commands
+    // can tell which they may change.
+    {
+        const stored = try config_file.read(io, arena, config_path, stderr) orelse return 1;
+        for (ephemera.lines.items) |l| if (stored.find(l.entry.?)) |s| {
+            try stderr.print("znfsd: ephemeral {f}: {s}:{d} has it stored; an ephemeral entry can't take a stored one's place, so leave out one of them\n", .{ l.entry.?, config_path, s.number });
+            return 1;
+        };
+    }
+    const rules = (try ephemera.load(arena)).rules;
 
     var d: Daemon = .{
         .io = io,
         .gpa = gpa,
         .config_path = config_path,
         .tables = .init(gpa),
-        .ephemeral_rules = rules.items,
-        .ephemeral_groups = groups.items,
-        .ephemeral_maps = &maps,
+        .ephemera = ephemera,
         .maps_enabled = drop == null,
         .mount = undefined,
         .nfs = undefined,
@@ -288,9 +291,9 @@ const Daemon = struct {
     /// Every table built, kept until exit: requests may still be reading
     /// a replaced one.
     tables: std.heap.ArenaAllocator,
-    ephemeral_rules: []const exports.Rule,
-    ephemeral_groups: []const ephemeral.Group,
-    ephemeral_maps: *const std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)),
+    /// `serve`'s ephemeral entries, none sharing a key with an entry
+    /// stored when it started.
+    ephemera: config_file.Config,
     /// False under --run-as, which can't act as other users.
     maps_enabled: bool,
     mount: *libnfsd.mount.Mount,
@@ -302,32 +305,31 @@ const Daemon = struct {
     table: *const exports.Table,
     activity: activity_.Activity,
 
-    /// Builds the table: the config file's rules, groups, and maps, with
-    /// ephemeral ones laid over them by path and client, and by name.
-    /// Reports a bad config file to `err`.
+    /// Builds the table: the config file's rules, groups, and maps, and the
+    /// ephemeral ones. A stored entry given an ephemeral one's key since
+    /// `serve` started is left out, with a warning to `err`, until it
+    /// restarts. Reports a bad config file to `err`.
     fn build(d: *Daemon, err: *Io.Writer) !*const exports.Table {
         const arena = d.tables.allocator();
         const cfg = try config_file.read(d.io, arena, d.config_path, err) orelse return error.BadConfig;
-        const stored = try cfg.load(arena);
+        var kept: config_file.Config = .{};
+        for (cfg.lines.items) |l| if (l.entry) |e| {
+            if (d.ephemera.find(e) != null) {
+                try err.print("znfsd: {s}:{d}: left out until serve restarts: {f} is ephemeral, given to serve on its command line\n", .{ d.config_path, l.number, e });
+                continue;
+            }
+            try kept.lines.append(arena, l);
+        };
         const table = try arena.create(exports.Table);
         table.* = .{};
-        var it = stored.groups.iterator();
-        while (it.next()) |g| try table.groups.put(arena, g.key_ptr.*, g.value_ptr.items);
-        for (d.ephemeral_groups) |g| try table.groups.put(arena, g.name, g.clients);
-        if (d.maps_enabled) {
-            var maps = stored.maps.iterator();
-            while (maps.next()) |m| try table.maps.put(arena, m.key_ptr.*, .{ .entries = m.value_ptr.items });
-            var ephemeral_maps = d.ephemeral_maps.iterator();
-            while (ephemeral_maps.next()) |m| try table.maps.put(arena, m.key_ptr.*, .{ .entries = m.value_ptr.items });
-        }
-
         var rules: std.ArrayList(exports.Rule) = .empty;
-        try rules.appendSlice(arena, d.ephemeral_rules);
-        for (stored.rules.items) |r| {
-            const shadowed = for (d.ephemeral_rules) |e| {
-                if (std.mem.eql(u8, e.path, r.path) and sameClient(e.client, r.client)) break true;
-            } else false;
-            if (!shadowed) try rules.append(arena, r);
+        for ([_]config_file.Loaded{ try d.ephemera.load(arena), try kept.load(arena) }) |loaded| {
+            try rules.appendSlice(arena, loaded.rules.items);
+            var it = loaded.groups.iterator();
+            while (it.next()) |g| try table.groups.put(arena, g.key_ptr.*, g.value_ptr.items);
+            if (!d.maps_enabled) continue;
+            var maps = loaded.maps.iterator();
+            while (maps.next()) |m| try table.maps.put(arena, m.key_ptr.*, .{ .entries = m.value_ptr.items });
         }
         table.rules = rules.items;
         return table;
@@ -458,7 +460,7 @@ const Daemon = struct {
                     .arena = arena,
                     .out = out,
                     .err = err,
-                    .ephemera = .{ .maps = d.ephemeral_maps.keys(), .rules = d.ephemeral_rules },
+                    .ephemera = d.ephemera,
                 };
                 const status = try commands.run(ctx, c.noun, c.verb.?, c.args);
                 if (status != 0 or c.verb.? == .list) return status;
@@ -787,16 +789,6 @@ fn notifyRestart(io: Io, gpa: std.mem.Allocator, caller: *libnfsd.callback.Calle
     saved.flush();
 }
 
-fn sameClient(a: exports.Client, b: exports.Client) bool {
-    var abuf: [300]u8 = undefined;
-    var bbuf: [300]u8 = undefined;
-    var aw: Io.Writer = .fixed(&abuf);
-    var bw: Io.Writer = .fixed(&bbuf);
-    a.format(&aw) catch return false;
-    b.format(&bw) catch return false;
-    return std.mem.eql(u8, aw.buffered(), bw.buffered());
-}
-
 const Outcome = union(enum) {
     running,
     canceled,
@@ -856,6 +848,41 @@ test "a second serve leaves the running daemon's state alone" {
     defer again.deinit();
     try testing.expectEqual(3, try again.advance(&why));
     try testing.expectEqual(1, (try again.monitors(arena)).len);
+}
+
+test "an ephemeral entry with a stored one's key stops serve before it changes anything" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir});
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = try std.fmt.allocPrint(arena,
+        \\group lab 10.1.0.0/16
+        \\map art 501 1000
+        \\export {s} 10.0.0.0/8 ro
+        \\
+    , .{dir}) });
+    var why: durable.Diagnostic = .{};
+    var state: State = try .open(io, testing.allocator, try std.fmt.allocPrint(arena, "{s}/state", .{dir}), &why);
+    defer state.deinit();
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "serve", "--no-portmap", try std.fmt.allocPrint(arena, "{s}:rw:10.0.0.1/8", .{dir}) }, try std.fmt.allocPrint(arena, "znfsd: ephemeral export {s} 10.0.0.0/8: {s}:3 has it stored", .{ dir, config_path }) },
+        .{ &.{ "serve", "--no-portmap", "--group", "lab:10.2.0.0/16" }, try std.fmt.allocPrint(arena, "znfsd: ephemeral group lab: {s}:1 has it stored", .{config_path}) },
+        .{ &.{ "serve", "--no-portmap", "--map", "art:502=1001" }, try std.fmt.allocPrint(arena, "znfsd: ephemeral map art: {s}:2 has it stored", .{config_path}) },
+    };
+    for (cases) |c| {
+        var err: Io.Writer.Allocating = .init(arena);
+        const invocation = try cli.parse(arena, c[0]);
+        try testing.expectEqual(1, try serve(io, testing.allocator, arena, invocation, &state, config_path, null, &err.writer));
+        try testing.expectStringStartsWith(err.written(), c[1]);
+        try testing.expectStringEndsWith(err.written(), "; an ephemeral entry can't take a stored one's place, so leave out one of them\n");
+    }
+    // The state number didn't advance.
+    try testing.expectEqual(1, try state.advance(&why));
 }
 
 test "--run-as takes a directory holding the config file and its socket, and nothing else" {
@@ -976,7 +1003,6 @@ const Harness = struct {
     locks: libnfsd.locks.Locks,
     nsm: libnfsd.nsm.Nsm,
     nlm: libnfsd.nlm.Nlm,
-    maps: std.StringArrayHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty,
     d: Daemon,
     out: Io.Writer.Allocating,
     err: Io.Writer.Allocating,
@@ -999,15 +1025,12 @@ const Harness = struct {
         h.nsm = .init(testing.allocator, 1);
         h.nsm.store = h.state.store();
         h.nlm = .init(testing.allocator, &h.nfs, &h.locks, &h.nsm);
-        h.maps = .empty;
         h.d = .{
             .io = io,
             .gpa = testing.allocator,
             .config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{h.dir}),
             .tables = .init(testing.allocator),
-            .ephemeral_rules = &.{},
-            .ephemeral_groups = &.{},
-            .ephemeral_maps = &h.maps,
+            .ephemera = .{},
             .maps_enabled = true,
             .mount = &h.mount,
             .nfs = &h.nfs,
@@ -1122,6 +1145,47 @@ test "a hand edit applies within about a second as requests arrive" {
     }
     try testing.expect(now(io) - start >= std.time.ns_per_s);
     try testing.expectEqual(d.table, h.mount.table);
+}
+
+test "a stored entry given an ephemeral one's key later is left out until serve restarts" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    const d = &h.d;
+    var members: std.ArrayList(config_file.Member) = .empty;
+    try members.append(arena, .{ .client = try .parse("10.1.0.0/16"), .key = "10.1.0.0/16" });
+    try d.ephemera.append(arena, .{ .group = .{ .name = "lab", .members = members } });
+    try d.ephemera.append(arena, .{ .@"export" = .{ .path = h.dir, .client = .{ .client = .{ .group = "lab" }, .key = "@lab" }, .options = .{ .read_only = true } } });
+
+    // By hand, as commands through the daemon refuse to.
+    try h.writeConfig("group lab 10.2.0.0/16\nexport {s} @lab rw\nexport {s} * ro\n", .{ h.dir, h.dir });
+    try testing.expectEqual(0, try d.reread(&h.err.writer));
+    try testing.expectEqual(2, d.table.rules.len);
+    try testing.expect(d.table.rules[0].options.read_only);
+    try testing.expectEqual(.any, std.meta.activeTag(d.table.rules[1].client));
+    const lab = d.table.groups.get("lab").?;
+    try testing.expectEqual(1, lab.len);
+    try testing.expectEqual(16, lab[0].cidr.prefix);
+    try testing.expectEqual(1, lab[0].cidr.address.ip4.bytes[1]);
+    const warnings = try std.fmt.allocPrint(arena,
+        \\znfsd: {s}:1: left out until serve restarts: group lab is ephemeral, given to serve on its command line
+        \\znfsd: {s}:2: left out until serve restarts: export {s} @lab is ephemeral, given to serve on its command line
+        \\
+    , .{ d.config_path, d.config_path, h.dir });
+    try testing.expectEqualStrings(warnings, h.err.written());
+
+    // Lists through the daemon leave them out too, and mark ephemeral
+    // entries.
+    try testing.expectEqual(0, h.command(&.{ "export", "list" }));
+    try testing.expectEqual(0, h.command(&.{ "group", "list" }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+        \\{s}  *     ro,squash=root
+        \\{s}  @lab  ro,squash=root  ephemeral
+        \\lab  10.1.0.0/16  ephemeral
+        \\
+    , .{ h.dir, h.dir }), h.out.written());
+    try testing.expectEqual(1, h.command(&.{ "group", "add", "lab", "10.3.0.0/16" }));
 }
 
 test "mount list and del act on this run's records, and del forgets the host's monitor" {

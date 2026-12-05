@@ -151,7 +151,7 @@ Replies translate back: files owned by `art` appear to the client as owned by UI
 
 ## Ephemeral exports
 
-Arguments to `serve` add exports, groups, and maps for that run only, overriding stored ones with the same key:
+Arguments to `serve` add exports, groups, and maps for that run only:
 
 ```sh
 znfsd serve --group lab:10.1.0.0/16,fd00::/8 \
@@ -160,6 +160,8 @@ znfsd serve --group lab:10.1.0.0/16,fd00::/8 \
 ```
 
 An export argument is `PATH[:OPTIONS[:CLIENTS]]`. Clients come last so IPv6 addresses need no escaping; only a `:` inside the path needs `\:`.
+
+Ephemeral entries are read-only and never take a stored entry's place: an export for a path and client the config file already has a rule for (`10.0.0.1` and `10.0.0.1/32` count as one client), or a group or map the file already names, stops `serve` with an error naming both. While it runs, `znfsd export list`, `group list`, and `map list` show its ephemeral entries marked `ephemeral`, and commands refuse to change or delete them; restart `serve` without them instead. A stored entry that takes an ephemeral one's place later, by a hand edit or a command run without the daemon, is left out of the rules in force and of the lists, with a warning in the daemon's log, until `serve` restarts, when the clash stops it.
 
 ## Running unprivileged
 

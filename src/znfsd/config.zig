@@ -67,6 +67,21 @@ pub const Entry = union(Keyword) {
             .map => |m| m.name,
         };
     }
+
+    /// Whether `a` and `b` are about the same thing: a rule for one path
+    /// and client, or a group or map of one name.
+    pub fn sameKey(a: Entry, b: Entry) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        if (!std.mem.eql(u8, a.subject(), b.subject())) return false;
+        return a != .@"export" or std.mem.eql(u8, a.@"export".client.key, b.@"export".client.key);
+    }
+
+    /// Names what it's about, for messages: `export PATH CLIENT`, `group
+    /// GROUP`, or `map MAP`.
+    pub fn format(e: Entry, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{t} {s}", .{ e, e.subject() });
+        if (e == .@"export") try w.print(" {s}", .{e.@"export".client.key});
+    }
 };
 
 pub const Line = struct {
@@ -101,6 +116,17 @@ pub const Config = struct {
             if (std.mem.eql(u8, e.@"export".path, path) and std.mem.eql(u8, e.@"export".client.key, key)) return i;
         };
         return null;
+    }
+
+    /// The first line about what `e` is about (`Entry.sameKey`).
+    pub fn find(c: *const Config, e: Entry) ?Line {
+        for (c.lines.items) |l| if (l.entry) |f| if (e.sameKey(f)) return l;
+        return null;
+    }
+
+    pub fn hasGroup(c: *const Config, name: []const u8) bool {
+        for (c.lines.items) |l| if (l.entry) |e| if (e == .group and std.mem.eql(u8, e.group.name, name)) return true;
+        return false;
     }
 
     pub fn hasMap(c: *const Config, name: []const u8) bool {
@@ -321,6 +347,11 @@ pub const Config = struct {
         return w.written();
     }
 
+    /// Adds an entry not read from a file, as `serve`'s ephemeral ones.
+    pub fn append(c: *Config, arena: std.mem.Allocator, entry: Entry) !void {
+        try c.lines.append(arena, .{ .number = 0, .text = null, .entry = entry });
+    }
+
     /// The rules, groups, and maps, ready for an export table.
     pub fn load(c: *const Config, arena: std.mem.Allocator) !Loaded {
         var loaded: Loaded = .{};
@@ -342,8 +373,7 @@ pub const Config = struct {
     }
 };
 
-/// Rules, groups, and maps from the config file, before ephemeral ones are
-/// laid over them.
+/// Rules, groups, and maps, as an export table takes them.
 pub const Loaded = struct {
     rules: std.ArrayList(exports.Rule) = .empty,
     groups: std.StringHashMapUnmanaged(std.ArrayList(exports.Client)) = .empty,
