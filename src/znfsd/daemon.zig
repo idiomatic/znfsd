@@ -290,8 +290,10 @@ const Daemon = struct {
     /// The config file's identity when last read, under `mutex`.
     seen: config_file.Identity = .missing,
     /// When the config file was last checked for changes, in nanoseconds
-    /// of the awake clock.
+    /// of `clock`.
     checked: std.atomic.Value(i64),
+    /// The awake clock, in nanoseconds; tests set their own.
+    clock: *const fn (io: Io) i64 = now,
     /// Every table built, kept until exit: requests may still be reading
     /// a replaced one.
     tables: std.heap.ArenaAllocator,
@@ -408,7 +410,7 @@ const Daemon = struct {
     /// most once a second: called as a request or command needs the rules,
     /// so an idle daemon checks nothing.
     fn refresh(d: *Daemon) void {
-        d.refreshAt(now(d.io));
+        d.refreshAt(d.clock(d.io));
     }
 
     fn refreshAt(d: *Daemon, at: i64) void {
@@ -1237,27 +1239,35 @@ test "rereads keep their tables, not the file's text and parse" {
     try testing.expectEqual(1000, d.table.maps.get("art").?.entries[0].remote.?.uid.?);
 }
 
-test "a hand edit applies within about a second as requests arrive" {
+test "a hand edit applies as requests arrive, once a second has passed" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
     const io = testing.io;
     const d = &h.d;
-    d.checked.store(now(io), .monotonic);
+    // A clock the test sets, so load can't move the second's bound.
+    const Clock = struct {
+        var at: i64 = 0;
+        fn now(_: Io) i64 {
+            return at;
+        }
+    };
+    Clock.at = 10 * std.time.ns_per_s;
+    d.clock = Clock.now;
+    d.checked.store(Clock.at, .monotonic);
     var watched: Watched = .{ .d = d, .inner = h.mount.program() };
     const program = watched.program();
     try h.writeConfig("export {s} * ro\n", .{h.dir});
-    const start = now(io);
-    // MOUNT's NULL procedure, every 50 ms.
+    // MOUNT's NULL procedure.
     const call: libnfsd.rpc.Call = .{ .xid = 1, .prog = libnfsd.mount.prog, .vers = 3, .proc = 0, .cred = .none, .verf = .none, .args = &.{} };
-    while (d.table.rules.len == 0) {
-        try testing.expect(now(io) - start < 2 * std.time.ns_per_s);
-        try io.sleep(.fromMilliseconds(50), .awake);
+    for ([_]i64{ 0, std.time.ns_per_s / 2, std.time.ns_per_s - 1, std.time.ns_per_s }) |after| {
+        Clock.at = 10 * std.time.ns_per_s + after;
         var buf: [64]u8 = undefined;
         var results: Io.Writer = .fixed(&buf);
         _ = program.handle(program.ptr, .{ .io = io, .from = .{ .ip4 = .loopback(0) }, .protocol = .udp }, call, &results);
+        // Not until a second has passed since the last check.
+        try testing.expectEqual(@intFromBool(after >= std.time.ns_per_s), d.table.rules.len);
     }
-    try testing.expect(now(io) - start >= std.time.ns_per_s);
     try testing.expectEqual(d.table, h.mount.table);
 }
 
