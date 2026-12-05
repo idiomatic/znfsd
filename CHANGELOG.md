@@ -70,6 +70,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * RENAME and LINK answer ACCES, not STALE, when the caller can't reach the target directory: their second handle is found as the server, as the first is, and only then used as the caller
 * A UMNT from a host no export rule covers no longer looks up each component of its path as the server; its records match by the path's text, trailing slashes trimmed
 * MNT keeps the path of the handle it answers, so a mounted subdirectory's handle resolves on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root), rather than going stale at the client's first call; and MNT records a mount only once its handle is made, so a failure leaves no record
+* The pinned macOS Zig tarballs' minisign signatures are checked too, as the Linux ones were, so every pinned SHA-256 in `.github/zig.sh` is of a signed tarball
 * CI pins its Fedora and Alpine container images by digest (Fedora 45, Alpine 3.25), as it pins actions and Zig, rather than pulling `latest` by tag
 * The daemon test of hand edits applying as requests arrive no longer fails under load: it timed the second's bound from after writing the file, though the daemon counts it from before; it now sets the daemon's clock itself
 * The interoperability tests stop the `znfsd portmap` they start in the server's network namespace, rather than leaving it running; `zig build test` checks every expected failure in znfst's known.zig names a case

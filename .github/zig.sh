@@ -7,11 +7,13 @@
 # The sums are those ziglang.org publishes in
 # https://ziglang.org/download/index.json, for the tarballs at
 # https://ziglang.org/download/VERSION/zig-ARCH-OS-VERSION.tar.xz; when
-# they were pinned (2026-12-04), the Linux tarballs' minisign signatures
-# (VERSION/zig-ARCH-OS-VERSION.tar.xz.minisig) were checked against the key
+# they were pinned (2026-12-04), every tarball's minisign signature
+# (VERSION/zig-ARCH-OS-VERSION.tar.xz.minisig) was checked against the key
 # https://ziglang.org/download/ gives,
-# RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U, and their
-# SHA-256 against the index. A new ZIG_VERSION needs new sums here.
+# RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U (the Linux ones'
+# then; the macOS ones', file and trusted comment, the same day, with
+# OpenSSL's Ed25519 over the BLAKE2b-512 prehash), and its SHA-256 against
+# the index. A new ZIG_VERSION needs new sums here.
 case "$ZIG_VERSION-$(uname -m)-$(uname -s)" in
   0.17.1-x86_64-Linux) zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
   0.17.1-aarch64-Linux) zig_sha256=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;

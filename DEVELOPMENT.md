@@ -293,7 +293,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
 * **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
 * **Tests and tools:** no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
-* **Docs:** zig.sh minisign-checked only Linux's tarballs, though macOS archives are built with macOS's Zig.
 
 ## Documentation findings
 
