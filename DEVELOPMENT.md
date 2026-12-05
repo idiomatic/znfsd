@@ -272,7 +272,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### High
 
-* **macOS refuses every GRANTED_MSG** (inferred from Apple's NFS source): the server's cookie is 8 bytes, the size of macOS's own message ID (`la_xid`), so its `rpc.lockd` takes it as one, finds no request, and answers GRANTED_RES denied, releasing the grant; the blocked process retries after 30 s ([nlm.zig:43](src/libnfsd/nlm.zig:43), [nlm.zig:669](src/libnfsd/nlm.zig:669)). Use another length, such as 16 random bytes, and test with a macOS client.
+* **macOS refuses every GRANTED_MSG** (inferred; contradicted by Apple's source on a second reading, unverified with a client): the finding held that an 8-byte cookie, the size of macOS's message ID (`la_xid`), makes `rpc.lockd` pass no lock to the kernel, which then finds no request and refuses the grant ([nlm.zig:62](src/libnfsd/nlm.zig:62)). But `lock_answer` ([kern.c](https://github.com/apple-oss-distributions/NFS/blob/main/rpc.lockd/kern.c), `nlm4_granted` case) copies the lock into a granted answer and sets `LOCKD_ANS_LOCK_INFO` whenever the cookie didn't, so the kext's `nfslockdans` ([nfs_lock.c](https://github.com/apple-oss-distributions/NFS/blob/main/kext/nfs_lock.c)) finds the request by its lock once the cookie misses, as for any other length. Left unchanged; to settle it, time a macOS client's blocked `fcntl` lock's grant against znfsd (under a second if the source reading holds, about 30 s if the finding does).
 
 ### Medium
 
