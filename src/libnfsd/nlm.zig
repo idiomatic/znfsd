@@ -132,10 +132,14 @@ const LockArgs = struct {
     }
 };
 
+/// Whether a lock's host is monitored: LOCK's are, NM_LOCK's never.
+const Monitoring = enum { monitored, unmonitored };
+
 /// A blocked request, waiting for a conflicting lock to go.
 const Waiter = struct {
     file: locks_.File,
     exclusive: bool,
+    monitoring: Monitoring,
     /// The request's nlm4_lock, owned.
     lock: LockArgs,
     address: net.IpAddress,
@@ -483,7 +487,8 @@ pub const Nlm = struct {
                     return n.wake(ctx.io);
                 }
                 if (!block) return e.enumeration(Stat.denied);
-                n.wait(ctx.io, located.file, exclusive, lock, ctx.from) catch |err| switch (err) {
+                const monitoring: Monitoring = if (proc == .lock) .monitored else .unmonitored;
+                n.wait(ctx.io, located.file, exclusive, monitoring, lock, ctx.from) catch |err| switch (err) {
                     error.TooManyWaiters => return e.enumeration(Stat.denied_nolocks),
                     else => |other| return other,
                 };
@@ -518,7 +523,7 @@ pub const Nlm = struct {
 
     /// Queues a blocked request, unless the client is just repeating one.
     /// Fails with `TooManyWaiters` past the limits.
-    fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, lock: LockArgs, address: net.IpAddress) !void {
+    fn wait(n: *Nlm, io: Io, file: locks_.File, exclusive: bool, monitoring: Monitoring, lock: LockArgs, address: net.IpAddress) !void {
         var from_buf: [64]u8 = undefined;
         const from = nsm_.addressText(address, &from_buf);
         const peer = quota.peerOf(address);
@@ -540,6 +545,7 @@ pub const Nlm = struct {
         var owned: Waiter = .{
             .file = file,
             .exclusive = exclusive,
+            .monitoring = monitoring,
             .lock = lock,
             .address = address,
         };
@@ -650,7 +656,11 @@ pub const Nlm = struct {
                     var buf: [64]u8 = undefined;
                     granted.ensureUnusedCapacity(n.gpa, 1) catch break;
                     // At a limit, it waits on for room.
-                    const taken = n.nsm.fits(io, w.lock.caller_name, w.address) and
+                    const fits = switch (w.monitoring) {
+                        .monitored => n.nsm.fits(io, w.lock.caller_name, w.address),
+                        .unmonitored => true,
+                    };
+                    const taken = fits and
                         (n.locks.acquire(io, w.file, w.owner(&buf), w.exclusive, w.lock.range()) catch |err| switch (err) {
                             error.TooManyLocks => false,
                             else => break,
@@ -660,7 +670,10 @@ pub const Nlm = struct {
                     } else i += 1;
                 }
             }
-            for (granted.items) |w| n.nsm.monitor(io, w.lock.caller_name, w.address) catch {};
+            for (granted.items) |w| switch (w.monitoring) {
+                .monitored => n.nsm.monitor(io, w.lock.caller_name, w.address) catch {},
+                .unmonitored => {},
+            };
         }
         for (granted.items) |w| n.grant(io, w);
     }
@@ -1031,6 +1044,20 @@ test "locks need the access Linux's server opens the file with" {
     f.rules[0].options.read_only = true;
     try testing.expectEqual(Stat.failed, try f.run(ctx, .lock, exclusive.lockArgs(&a, h)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, shared.lockArgs(&a, h)));
+}
+
+test "a blocked NM_LOCK's lock, once granted, isn't monitored" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.blocked, try f.run(ctx, .nm_lock, (Request{ .who = "perihelion", .svid = 2, .block = true }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
+    try testing.expect(try f.locks.hostHolds(io, "perihelion"));
+    try testing.expectEqual(0, f.status.hosts.count());
 }
 
 test "FREE_ALL frees NM_LOCK's unmonitored locks" {
