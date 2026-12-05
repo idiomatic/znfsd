@@ -267,10 +267,6 @@ Found by the [Interoperability](#routine) routine; fixed ones leave this list. O
 
 * **`export list` with a bad config file:** after a hand edit added an unknown line, the daemon refused it (then by `reload`, since removed) (`znfsd.conf:7: bogus: not export, group, or map`, "the rules in force stay", exit 1) and the daemon kept serving, but `export list` printed the same error and listed nothing, rather than the rules in force; [AGENTS.md](AGENTS.md) doesn't say which a list shows
 
-## Open findings
-
-* **Large config files parse slowly:** `config.check`'s duplicate checks compare every line with every other, so 15,000 lines take about 13 s in a Debug build; key them in hash maps.
-
 ## To do
 
 * Host-name matching: forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients

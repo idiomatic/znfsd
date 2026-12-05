@@ -622,44 +622,114 @@ fn member(why: *Why, text: []const u8) error{ Bad, OutOfMemory }!Member {
 }
 
 /// Checks what single lines can't show: rules and map entries given twice,
-/// and rules naming maps the file lacks.
+/// and rules naming maps the file lacks. Each line is checked against the
+/// first line holding each of its keys, kept in hash maps, so a file's
+/// lines aren't compared pairwise.
 fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Problem)) !void {
-    for (c.lines.items, 0..) |l, i| {
+    // The first line of each rule's path and client, map's anon, and map
+    // entry's name and REMOTE, and the maps' names; sized first, as the
+    // arena keeps what a growing map leaves behind.
+    var rules: std.HashMapUnmanaged(RuleKey, usize, RuleKey.Context, std.hash_map.default_max_load_percentage) = .empty;
+    var anons: std.StringHashMapUnmanaged(usize) = .empty;
+    var remotes: std.HashMapUnmanaged(RemoteKey, usize, RemoteKey.Context, std.hash_map.default_max_load_percentage) = .empty;
+    var maps: std.StringHashMapUnmanaged(void) = .empty;
+    var counts: struct { rules: u32 = 0, maps: u32 = 0, remotes: u32 = 0 } = .{};
+    for (c.lines.items) |l| if (l.entry) |e| switch (e) {
+        .@"export" => counts.rules += 1,
+        .map => |m| {
+            counts.maps += 1;
+            counts.remotes += @intCast(m.remotes.items.len);
+        },
+        .group => {},
+    };
+    try rules.ensureTotalCapacity(arena, counts.rules);
+    try anons.ensureTotalCapacity(arena, counts.maps);
+    try remotes.ensureTotalCapacity(arena, counts.remotes);
+    try maps.ensureTotalCapacity(arena, counts.maps);
+    for (c.lines.items) |l| if (l.entry) |e| if (e == .map) maps.putAssumeCapacity(e.map.name, {});
+
+    for (c.lines.items) |l| {
         const e = l.entry orelse continue;
-        for (c.lines.items[0..i]) |earlier| {
-            const f = earlier.entry orelse continue;
-            switch (e) {
-                .@"export" => |r| if (f == .@"export" and std.mem.eql(u8, f.@"export".path, r.path) and std.mem.eql(u8, f.@"export".client.key, r.client.key)) {
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is on line {d}", .{ r.path, r.client.key, earlier.number }) });
-                    break;
-                },
-                .map => |m| if (f == .map and std.mem.eql(u8, f.map.name, m.name)) {
-                    if (m.remotes.items.len == 0 and f.map.remotes.items.len == 0) {
-                        try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is on line {d}", .{ m.name, earlier.number }) });
-                        break;
-                    }
-                    const twice: ?exports.Ids = twice: for (m.remotes.items) |r| {
-                        for (f.map.remotes.items) |fr| if (std.meta.eql(r, fr)) break :twice r;
-                    } else null;
-                    if (twice) |r| {
-                        var buf: [32]u8 = undefined;
-                        var w: Io.Writer = .fixed(&buf);
-                        r.format(&w) catch {};
-                        try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is on line {d}", .{ m.name, w.buffered(), earlier.number }) });
-                        break;
-                    }
-                },
-                .group => {},
-            }
+        switch (e) {
+            .@"export" => |r| {
+                const first = rules.getOrPutAssumeCapacity(.{ .path = r.path, .client = r.client.key });
+                if (first.found_existing) {
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is on line {d}", .{ r.path, r.client.key, first.value_ptr.* }) });
+                } else first.value_ptr.* = l.number;
+            },
+            .map => |m| if (m.remotes.items.len == 0) {
+                const first = anons.getOrPutAssumeCapacity(m.name);
+                if (first.found_existing) {
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is on line {d}", .{ m.name, first.value_ptr.* }) });
+                } else first.value_ptr.* = l.number;
+            } else {
+                // The first earlier line sharing a REMOTE, and the first of
+                // this line's REMOTEs it holds: that line's number is the
+                // least of theirs, as each REMOTE's is its first line's.
+                var twice: ?struct { remote: exports.Ids, line: usize } = null;
+                for (m.remotes.items) |r| if (remotes.get(.{ .name = m.name, .ids = r })) |n| {
+                    if (twice == null or n < twice.?.line) twice = .{ .remote = r, .line = n };
+                };
+                if (twice) |t| {
+                    var buf: [32]u8 = undefined;
+                    var w: Io.Writer = .fixed(&buf);
+                    t.remote.format(&w) catch {};
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is on line {d}", .{ m.name, w.buffered(), t.line }) });
+                }
+                // Recorded after checking, so only earlier lines count.
+                for (m.remotes.items) |r| {
+                    const first = remotes.getOrPutAssumeCapacity(.{ .name = m.name, .ids = r });
+                    if (!first.found_existing) first.value_ptr.* = l.number;
+                }
+            },
+            .group => {},
         }
         // A stored rule may name only a stored map: one naming a running
         // daemon's `--map` would keep the next start without it from
         // serving, and treating it as unmapped would pass IDs through.
-        if (e == .@"export") if (e.@"export".options.map) |m| if (!c.hasMap(m)) {
+        if (e == .@"export") if (e.@"export".options.map) |m| if (!maps.contains(m)) {
             try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map={s}: no map {s} in this file", .{ m, m }) });
         };
     }
 }
+
+/// A rule's path and client key, for `check`.
+const RuleKey = struct {
+    path: []const u8,
+    client: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, k: RuleKey) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            h.update(k.path);
+            h.update(k.client);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: RuleKey, b: RuleKey) bool {
+            return std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.client, b.client);
+        }
+    };
+};
+
+/// A map's name and one of its REMOTEs, for `check`.
+const RemoteKey = struct {
+    name: []const u8,
+    ids: exports.Ids,
+
+    const Context = struct {
+        pub fn hash(_: Context, k: RemoteKey) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            h.update(k.name);
+            std.hash.autoHash(&h, k.ids);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: RemoteKey, b: RemoteKey) bool {
+            return std.mem.eql(u8, a.name, b.name) and std.meta.eql(a.ids, b.ids);
+        }
+    };
+};
 
 // Words.
 
@@ -942,6 +1012,55 @@ test "bad lines are each reported with their line" {
         try testing.expectEqual(w[0], p.line);
         try testing.expectEqualStrings(w[1], p.message);
     }
+}
+
+test "a map line given remotes of two earlier lines names the first line, and its remote" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const text =
+        \\map ops 1 2000
+        \\map ops 2 3000
+        \\map ops 3 3000 2000
+        \\map ops 4 4000 4000
+        \\export /srv 10.0.0.0/8 map=ops
+        \\export /srv 10.0.0.0/8 map=hal
+    ;
+    const problems = switch (try parse(arena_state.allocator(), text)) {
+        .ok => return error.TestUnexpectedResult,
+        .bad => |p| p,
+    };
+    const want = [_]struct { usize, []const u8 }{
+        .{ 3, "map ops maps 2000 a second time; the first is on line 1" },
+        .{ 6, "a second rule for /srv 10.0.0.0/8; the first is on line 5" },
+        .{ 6, "map=hal: no map hal in this file" },
+    };
+    try testing.expectEqual(want.len, problems.len);
+    for (want, problems) |w, p| {
+        try testing.expectEqual(w[0], p.line);
+        try testing.expectEqualStrings(w[1], p.message);
+    }
+}
+
+test "a 20,000-line file parses in well under 3 s, its lines not compared pairwise" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    // Maps and groups of 100 names, each over many lines, and exports
+    // naming them, so every kind's duplicate checks have company.
+    for (0..100) |m| try w.print("map m{d} 65534:65534\n", .{m});
+    for (0..2000) |i| try w.print("map m{d} {d}:{d} {d}:{d}\n", .{ i % 100, i, i, 100000 + i, 100000 + i });
+    for (0..2000) |i| try w.print("group g{d} 10.{d}.{d}.0/24\n", .{ i % 100, i / 256, i % 256 });
+    for (0..15900) |i| try w.print("export /nonexistent/share{d} 172.16.{d}.{d}/32 ro map=m{d}\n", .{ i / 4, i % 4, i % 256, i % 100 });
+    const start = Io.Clock.awake.now(testing.io);
+    const c = try parseOk(arena, text.written());
+    const elapsed = start.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expectEqual(20000, c.lines.items.len);
+    // Generous, for slow CI machines: about 90 ms in a Debug build on an
+    // Apple silicon Mac, where comparing every line with every other took
+    // 35 s.
+    try testing.expect(elapsed.toMilliseconds() < 3000);
 }
 
 test "edits keep comments and untouched lines, rewriting only what they change" {
