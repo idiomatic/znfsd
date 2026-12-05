@@ -312,9 +312,12 @@ const Daemon = struct {
     /// Builds the table: the config file's rules, groups, and maps, and the
     /// ephemeral ones. A stored entry given an ephemeral one's key since
     /// `serve` started is left out, with a warning to `err`, until it
-    /// restarts. Reports a bad config file to `err`.
+    /// restarts. Reports a bad config file to `err`. The file is read and
+    /// parsed in an arena of its own, freed after; only the table is kept.
     fn build(d: *Daemon, err: *Io.Writer) !*const exports.Table {
-        const arena = d.tables.allocator();
+        var scratch: std.heap.ArenaAllocator = .init(d.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
         const cfg = try config_file.read(d.io, arena, d.config_path, err) orelse return error.BadConfig;
         var kept: config_file.Config = .{};
         for (cfg.lines.items) |l| if (l.entry) |e| {
@@ -352,7 +355,7 @@ const Daemon = struct {
             };
         };
         if (bad) return error.BadConfig;
-        return table;
+        return copyTable(d.tables.allocator(), table);
     }
 
     /// `activity`'s snapshot: activity, exports, mounts, and locks.
@@ -580,6 +583,38 @@ const Daemon = struct {
         }
     }
 };
+
+/// A copy of `t` in `arena`, sharing nothing with it.
+fn copyTable(arena: std.mem.Allocator, t: *const exports.Table) !*const exports.Table {
+    const copy = try arena.create(exports.Table);
+    copy.* = .{};
+    const rules = try arena.alloc(exports.Rule, t.rules.len);
+    for (rules, t.rules) |*to, from| {
+        to.* = .{ .path = try arena.dupe(u8, from.path), .client = try copyClient(arena, from.client), .options = from.options };
+        if (from.options.map) |m| to.options.map = try arena.dupe(u8, m);
+    }
+    copy.rules = rules;
+    try copy.groups.ensureTotalCapacity(arena, t.groups.count());
+    var groups = t.groups.iterator();
+    while (groups.next()) |g| {
+        const members = try arena.alloc(exports.Client, g.value_ptr.len);
+        for (members, g.value_ptr.*) |*to, from| to.* = try copyClient(arena, from);
+        copy.groups.putAssumeCapacity(try arena.dupe(u8, g.key_ptr.*), members);
+    }
+    try copy.maps.ensureTotalCapacity(arena, t.maps.count());
+    var maps = t.maps.iterator();
+    while (maps.next()) |m| copy.maps.putAssumeCapacity(try arena.dupe(u8, m.key_ptr.*), .{ .entries = try arena.dupe(exports.MapEntry, m.value_ptr.entries) });
+    return copy;
+}
+
+fn copyClient(arena: std.mem.Allocator, c: exports.Client) !exports.Client {
+    return switch (c) {
+        .host => |h| .{ .host = try arena.dupe(u8, h) },
+        .domain => |n| .{ .domain = try arena.dupe(u8, n) },
+        .group => |g| .{ .group = try arena.dupe(u8, g) },
+        .cidr, .any => c,
+    };
+}
 
 /// A program whose calls first have the daemon check the config file for
 /// changes, as they may need the rules.
@@ -1177,6 +1212,26 @@ test "hand edits apply when the rules are next needed, checked at most once a se
         try std.fmt.allocPrint(arena, "# by hand\nexport {s} * ro\nexport {s} 10.0.0.0/8 ro squash=root\n", .{ h.dir, h.dir }),
         try h.tmp.dir.readFileAlloc(testing.io, "znfsd.conf", arena, .unlimited),
     );
+}
+
+test "rereads keep their tables, not the file's text and parse" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const d = &h.d;
+    // A megabyte of comment, and a rule.
+    const comment = try h.arena_state.allocator().alloc(u8, 1 << 20);
+    @memset(comment, 'x');
+    comment[0] = '#';
+    try h.writeConfig("{s}\nexport {s} @lab ro map=art\nmap art 501 1000\ngroup lab 10.1.0.0/16\n", .{ comment, h.dir });
+    for (0..4) |_| try testing.expectEqual(0, try d.reread(&h.err.writer));
+    try testing.expect(d.tables.queryCapacity() < 1 << 20);
+    const rule = d.table.rules[0];
+    try testing.expectEqualStrings(h.dir, rule.path);
+    try testing.expectEqualStrings("lab", rule.client.group);
+    try testing.expectEqualStrings("art", rule.options.map.?);
+    try testing.expectEqual(1, d.table.groups.get("lab").?.len);
+    try testing.expectEqual(1000, d.table.maps.get("art").?.entries[0].remote.?.uid.?);
 }
 
 test "a hand edit applies within about a second as requests arrive" {
