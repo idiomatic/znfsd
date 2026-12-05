@@ -3342,6 +3342,37 @@ test "RENAME's and LINK's second handle is found as the server, then refused as 
     _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
 }
 
+test "a handle made up for a case-variant nested export's file finds it only under its rule" {
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest; // found by inode alone
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "share/secret");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/secret/plans", .data = "skynet" });
+    const root_z = try testing.allocator.dupeSentinel(u8, f.root, 0);
+    defer testing.allocator.free(root_z);
+    if (sys.caseSensitive(root_z)) return error.SkipZigTest;
+    const secret = try std.fmt.allocPrint(testing.allocator, "{s}/SECRET", .{f.root});
+    defer testing.allocator.free(secret);
+    const options = f.rules[0].options;
+    var rules = [_]exports.Rule{
+        .{ .path = f.root, .client = try .parse("10.1.0.0/16"), .options = options },
+        .{ .path = secret, .client = try .parse("10.9.9.9"), .options = options },
+    };
+    f.table = .{ .rules = &rules };
+    // The parent export's ID and the volume's, from a handle it gave, with
+    // the inode of a file in the nested export, whose generation is 0.
+    var h = try fh.Handle.decode(&(try f.lookup(try f.rootHandle(), "hal")).ok);
+    const plans = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/secret/plans", .{f.root}, 0);
+    defer testing.allocator.free(plans);
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(plans, &attr));
+    h.inode = attr.ino;
+    h.generation = 0;
+    try testing.expectEqual(Status.stale, try f.getattr(h.encode()));
+}
+
 /// Whether this server finds files by handle through the kernel: always on
 /// macOS (`fsgetpath`), on Linux with `CAP_DAC_READ_SEARCH`.
 fn kernelResolves() bool {

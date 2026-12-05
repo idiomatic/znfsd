@@ -250,7 +250,15 @@ pub const Files = struct {
             if (try f.isHandles(io, h, path, attr)) return path;
         }
         if (try f.exportRoot(io, h, table, out, attr)) |path| return path;
-        if (try f.byKernel(io, h, table, out)) |path| {
+        if (try f.byKernel(io, h, table, out)) |found| {
+            // The kernel spells names as the disk does; export roots are
+            // matched as their rules spell them, so a case-insensitive
+            // volume's nested export keeps its own rules.
+            var spelled_buf: [sys.max_path]u8 = undefined;
+            const spelled = table.respell(found, &spelled_buf);
+            std.mem.copyForwards(u8, out[0..spelled.len], spelled);
+            out[spelled.len] = 0;
+            const path = out[0..spelled.len :0];
             const in = table.exportOf(path);
             if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr)) {
                 try f.cacheQuietly(io, h, path);
