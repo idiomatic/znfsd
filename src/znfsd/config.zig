@@ -469,7 +469,7 @@ pub const Edit = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         errdefer file.close();
-        file.lock(io, &diag) catch |e| switch (e) {
+        file.lock(io, durable.lock_wait, &diag) catch |e| switch (e) {
             error.Failed => {
                 try err.print("znfsd: {s}\n", .{diag.message()});
                 file.close();

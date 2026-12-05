@@ -52,12 +52,29 @@ pub fn describe(e: sys.E) []const u8 {
 /// The longest file name the temporary file's suffix leaves room for.
 const tmp_suffix_len = ".tmp-".len + 16;
 
+/// The lock file's suffix: edits lock `NAME.lock` beside the file.
+pub const lock_suffix = ".lock";
+
+/// How long an edit waits for another's lock before giving up, so nothing
+/// waits on it for good, a command shielded from cancelation included.
+pub const lock_wait: Io.Duration = .fromSeconds(5);
+
+/// Whether `name` is the file `base`'s, its lock file's, or one of its
+/// temporary files'.
+pub fn owns(base: []const u8, name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, base)) return false;
+    const rest = name[base.len..];
+    return rest.len == 0 or std.mem.eql(u8, rest, lock_suffix) or std.mem.startsWith(u8, rest, ".tmp-");
+}
+
 /// A file's directory, held open, and the file's name in it.
 pub const File = struct {
     dir: sys.Fd,
     /// The file's path as given, for messages.
     path: []const u8,
     name: [:0]const u8,
+    /// The lock file, while locked.
+    lock_fd: sys.Fd = -1,
 
     /// Opens the directory holding `path`, creating it (and its parents)
     /// with `create`.
@@ -83,20 +100,59 @@ pub const File = struct {
     }
 
     pub fn close(f: *File) void {
+        if (f.lock_fd >= 0) sys.closeFd(f.lock_fd);
+        f.lock_fd = -1;
         sys.closeFd(f.dir);
         f.dir = -1;
     }
 
     pub const Create = enum { create, existing };
 
-    /// Locks the directory for an edit, waiting for any other's to end, so
-    /// edits don't lose one another's changes; closing releases it.
-    pub fn lock(f: *const File, io: Io, diag: *Diagnostic) Error!void {
-        const handle: Io.File = .{ .handle = f.dir, .flags = .{ .nonblocking = false } };
-        handle.lock(io, .exclusive) catch |err| {
-            diag.set("{s}: can't be locked for editing: {t}", .{ f.path, err });
+    /// Locks the file for an edit, so edits don't lose one another's
+    /// changes, waiting up to `wait` for another's to end; closing releases
+    /// it. The lock is `NAME.lock` beside the file, mode 0600, never a
+    /// link, and its owner's: a lock others could open, such as the
+    /// directory, would let any local user hold every edit up.
+    pub fn lock(f: *File, io: Io, wait: Io.Duration, diag: *Diagnostic) Error!void {
+        var buf: [256]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.name, lock_suffix }, 0) catch unreachable;
+        const flags: std.c.O = .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+        var created = flags;
+        created.CREAT = true;
+        created.EXCL = true;
+        var fd = std.c.openat(f.dir, name, created, @as(std.c.mode_t, 0o600));
+        const new = fd >= 0;
+        if (!new and std.posix.errno(fd) == .EXIST) fd = std.c.openat(f.dir, name, flags, @as(std.c.mode_t, 0));
+        if (fd < 0) {
+            diag.set("{s}{s}: can't be opened to lock {s} for editing: {s}", .{ f.path, lock_suffix, f.path, describe(std.posix.errno(fd)) });
             return error.Failed;
-        };
+        }
+        errdefer sys.closeFd(fd);
+        var attr: sys.Attr = undefined;
+        if (sys.fstat(fd, &attr) != .SUCCESS or !ownFile(attr) or (attr.uid != std.c.geteuid() and !sys.isRoot())) {
+            diag.set("{s}{s}: not a file of its own, nor this user's; remove it", .{ f.path, lock_suffix });
+            return error.Failed;
+        }
+        // Made by root for a directory of another's (--run-as's user), it's
+        // theirs, as the daemon edits as them.
+        var dir_attr: sys.Attr = undefined;
+        if (new and sys.isRoot() and sys.fstat(f.dir, &dir_attr) == .SUCCESS and dir_attr.uid != 0)
+            _ = sys.chownFd(fd, dir_attr.uid, dir_attr.gid);
+        const handle: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        const deadline = Io.Clock.awake.now(io).addDuration(wait);
+        while (true) {
+            const locked = handle.tryLock(io, .exclusive) catch |err| {
+                diag.set("{s}: can't be locked for editing: {t}", .{ f.path, err });
+                return error.Failed;
+            };
+            if (locked) break;
+            if (Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) {
+                diag.set("{s}: another edit has held it for {d} s; try again", .{ f.path, wait.toSeconds() });
+                return error.Failed;
+            }
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        f.lock_fd = fd;
     }
 
     /// The file's contents, at most `max` bytes, or null if there's none.
@@ -192,9 +248,16 @@ pub const File = struct {
 
     pub const Sync = enum { durable, eventual };
 
-    /// Gives the file, if there is one, to `uid` and `gid`, refusing links.
+    /// Gives the file and its lock file, where there are, to `uid` and
+    /// `gid`, refusing links.
     pub fn give(f: *const File, uid: u32, gid: u32, diag: *Diagnostic) Error!void {
-        const fd = std.c.openat(f.dir, f.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+        try f.giveNamed(f.name, uid, gid, diag);
+        var buf: [256]u8 = undefined;
+        try f.giveNamed(std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.name, lock_suffix }, 0) catch unreachable, uid, gid, diag);
+    }
+
+    fn giveNamed(f: *const File, name: [:0]const u8, uid: u32, gid: u32, diag: *Diagnostic) Error!void {
+        const fd = std.c.openat(f.dir, name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, @as(std.c.mode_t, 0));
         if (fd < 0) switch (std.posix.errno(fd)) {
             .NOENT => return,
             .LOOP => return f.notOwn(diag),
@@ -211,14 +274,6 @@ pub const File = struct {
             diag.set("{s}: can't be given to the user: {s}", .{ f.path, describe(e) });
             return error.Failed;
         }
-    }
-
-    /// Whether `name` in the directory is this file or one of its
-    /// temporary files.
-    pub fn owns(f: *const File, name: []const u8) bool {
-        if (!std.mem.startsWith(u8, name, f.name)) return false;
-        const rest = name[f.name.len..];
-        return rest.len == 0 or std.mem.startsWith(u8, rest, ".tmp-");
     }
 };
 
@@ -288,6 +343,55 @@ test "a failed sync leaves the old file and no temporary one" {
     var names: usize = 0;
     while (try it.next(testing.io)) |_| names += 1;
     try testing.expectEqual(1, names);
+}
+
+test "edits lock a 0600 file of their own, not the directory, and wait for it only so long" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostic = .{};
+    const path = try scratch(&tmp, arena, "znfsd.conf");
+
+    // A lock on the directory, which anyone who can read it may take,
+    // holds nothing up.
+    var other: File = try .open(io, arena, path, .existing, &diag);
+    defer other.close();
+    const dir: Io.File = .{ .handle = other.dir, .flags = .{ .nonblocking = false } };
+    try dir.lock(io, .exclusive);
+    var f: File = try .open(io, arena, path, .existing, &diag);
+    try f.lock(io, .fromSeconds(1), &diag);
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(.SUCCESS, sys.statAt(f.dir, "znfsd.conf.lock", &attr));
+    try testing.expectEqual(0o600, attr.mode & 0o7777);
+
+    // Another edit waits, then gives up.
+    var second: File = try .open(io, arena, path, .existing, &diag);
+    defer second.close();
+    try testing.expectError(error.Failed, second.lock(io, .fromMilliseconds(100), &diag));
+    try testing.expectStringEndsWith(diag.message(), "znfsd.conf: another edit has held it for 0 s; try again");
+    // Once the first ends, it goes ahead.
+    f.close();
+    try second.lock(io, .fromSeconds(1), &diag);
+    second.close();
+
+    // A link in the lock file's place is refused.
+    try tmp.dir.deleteFile(io, "znfsd.conf.lock");
+    try tmp.dir.symLink(io, "skynet", "znfsd.conf.lock", .{});
+    var third: File = try .open(io, arena, path, .existing, &diag);
+    defer third.close();
+    try testing.expectError(error.Failed, third.lock(io, .fromSeconds(1), &diag));
+}
+
+test "a file owns its lock and temporary files, and nothing else" {
+    try testing.expect(owns("znfsd.conf", "znfsd.conf"));
+    try testing.expect(owns("znfsd.conf", "znfsd.conf.lock"));
+    try testing.expect(owns("znfsd.conf", "znfsd.conf.tmp-0123456789abcdef"));
+    try testing.expect(!owns("znfsd.conf", "znfsd.conf.sock"));
+    try testing.expect(!owns("znfsd.conf", "znfsd.conf.lockx"));
+    try testing.expect(!owns("znfsd.conf", "znfsd"));
 }
 
 test "links are refused, for reading, replacing, and giving" {

@@ -731,7 +731,7 @@ const Drop = struct {
     }
 
     /// Whether the directory at `dir` holds only znfsd's files: the state
-    /// and config files, with their temporary files, and the control
+    /// and config files, with their lock and temporary files, and the control
     /// socket, by default beside the config file.
     fn onlyOurs(d: *const Drop, dir: libnfsd.sys.Fd) bool {
         const sys = libnfsd.sys;
@@ -745,10 +745,7 @@ const Drop = struct {
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (d.socket_path) |socket| if (std.mem.eql(u8, name, std.fs.path.basename(socket))) continue;
             const ours = for ([_][]const u8{ d.state_path, d.config_path }) |path| {
-                const base = std.fs.path.basename(path);
-                if (!std.mem.startsWith(u8, name, base)) continue;
-                const rest = name[base.len..];
-                if (rest.len == 0 or std.mem.startsWith(u8, rest, ".tmp-")) break true;
+                if (durable.owns(std.fs.path.basename(path), name)) break true;
             } else false;
             if (!ours) return false;
         }
@@ -995,7 +992,7 @@ test "--run-as takes a directory holding the config file and its socket, and not
         .config_path = config_path,
         .socket_path = try control.besideConfig(arena, config_path),
     };
-    for ([_][]const u8{ "znfsd.conf", "znfsd.conf.sock", "znfsd.conf.tmp-0123456789abcdef" }) |name| {
+    for ([_][]const u8{ "znfsd.conf", "znfsd.conf.sock", "znfsd.conf.tmp-0123456789abcdef", "znfsd.conf.lock" }) |name| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
     }
     const z = try arena.dupeSentinel(u8, dir, 0);
