@@ -36,6 +36,7 @@ libnfsd/xdr:
 libnfsd/sys:
 libnfsd/quota:
 libnfsd/rpc: xdr
+libnfsd/wire: rpc, xdr
 libnfsd/exports: sys
 libnfsd/fh: sys
 libnfsd/locks: quota
@@ -50,7 +51,7 @@ libnfsd/nfs: exports, fh, files, locks, mount, rpc, server, sys, xdr
 libnfsd/nsm: callback, quota, rpc, server, sys, xdr
 libnfsd/nlm: callback, exports, fh, files, locks, nfs, nsm, quota, rpc, server, sys, xdr
 libnfsd/fuzz: exports, fh, files, locks, mount, nfs, nlm, nsm, portmap, rpc, server, sys, xdr
-libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, volumes, xdr
+libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, volumes, wire, xdr
 znfsd/cli:
 znfsd/durable: libnfsd
 znfsd/activity: libnfsd

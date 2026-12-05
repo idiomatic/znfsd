@@ -12,10 +12,14 @@ const check_targets = [_][]const u8{
     "x86_64-linux-gnu",
 };
 
-/// libnfsd's module and znfsd's executable for one target.
+/// libnfsd's module, znfsd's executable, and znfst, the protocol test
+/// client, with its self-tests, for one target.
 const Artifacts = struct {
     libnfsd: *std.Build.Module,
     znfsd: *std.Build.Step.Compile,
+    znfst: *std.Build.Step.Compile,
+    /// znfst's self-tests: their root module.
+    torture_tests: *std.Build.Module,
 };
 
 fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Artifacts {
@@ -39,7 +43,32 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     });
     // For config.zig's test that the example parses.
     znfsd.root_module.addAnonymousImport("example_config", .{ .root_source_file = b.path("examples/znfsd.conf") });
-    return .{ .libnfsd = libnfsd, .znfsd = znfsd };
+    // znfst (test/torture) sees libnfsd only through its wire module, XDR
+    // and RPC; Zig keeps its files from importing outside test/torture.
+    const wire = b.createModule(.{ .root_source_file = b.path("src/libnfsd/wire.zig") });
+    const znfst = b.addExecutable(.{
+        .name = "znfst",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/torture/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "wire", .module = wire }},
+        }),
+    });
+    // Its self-tests serve libnfsd in-process, so there `wire` is libnfsd
+    // itself, whose `xdr` and `rpc` are the same files.
+    const torture_tests = b.createModule(.{
+        .root_source_file = b.path("test/torture/selftest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "wire", .module = libnfsd },
+            .{ .name = "libnfsd", .module = libnfsd },
+        },
+    });
+    return .{ .libnfsd = libnfsd, .znfsd = znfsd, .znfst = znfst, .torture_tests = torture_tests };
 }
 
 pub fn build(b: *std.Build) void {
@@ -56,9 +85,11 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run znfsd").dependOn(&run.step);
 
+    b.step("torture", "Build znfst, the protocol test client").dependOn(&b.addInstallArtifact(main.znfst, .{}).step);
+
     const test_step = b.step("test", "Run unit tests");
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this (repeatable)") orelse &.{};
-    for ([_]*std.Build.Module{ main.libnfsd, main.znfsd.root_module }) |module| {
+    for ([_]*std.Build.Module{ main.libnfsd, main.znfsd.root_module, main.torture_tests }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
@@ -84,12 +115,13 @@ pub fn build(b: *std.Build) void {
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.
-    const check_step = b.step("check", "Type-check libnfsd, znfsd, and their tests for every host target");
+    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, and their tests for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
         const each = artifacts(b, b.resolveTargetQuery(query), optimize);
         check_step.dependOn(&each.znfsd.step);
-        for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module }) |module| {
+        check_step.dependOn(&each.znfst.step);
+        for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {
             check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
         }
     }

@@ -1,0 +1,61 @@
+# znfst: protocol tests
+
+`znfst` speaks NFS v3, MOUNT v3, NLM v4, and NSM v1 over TCP (and UDP for a few cases) and checks a server's replies case by case, each citing the [AGENTS.md](../../AGENTS.md) line or RFC section it checks. It sits between libnfsd's unit tests, which call handlers in-process, and the kernel clients of [DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)'s later tiers, which can't send what a client wouldn't: forged handles, names past 255 bytes, tiny READDIR counts, a byte-reversed cookie verifier, oversized or half-sent records. It needs no root, VM, or kernel client, and runs on macOS. Its design follows zsmbd's `zsmbt`.
+
+```sh
+zig build torture
+zig build
+zig-out/bin/znfst --server zig-out/bin/znfsd
+zig-out/bin/znfst --server zig-out/bin/znfsd --locking
+zig-out/bin/znfst --target 192.168.213.10 --profile linux \
+  --nfs-port 2049 --mount-port 20048 --rw /srv/rw --ro /srv/ro
+```
+
+* `--server PATH` starts that znfsd as the user running `znfst`, bound to `127.0.0.1` and `::1` on four consecutive ports from one picked at random in 20000–49999 (tried again on a collision), with `--no-portmap`, its config, state, control socket, log, and exports in `var/torture/ID/` (removed afterward unless `--keep`), and judges it as profile `znfsd`, printing its log's tail after a failure. It's ready once NULL answers on its NFS and MOUNT ports and `znfsd activity` answers through its socket, so no other server can stand in for it.
+* `--locking` drops `--no-portmap`, so znfsd registers with the portmapper at `127.0.0.1:111` and serves NLM and NSM, whose cases otherwise skip. On a Mac, that's the system's `rpcbind`, which [.coordination](../../.coordination/README.md)'s `nfs-ports` lock covers; on Alpine, start `znfsd portmap &` first.
+* `--target ADDR` tests a running server at an IPv4 address and requires `--profile`, its NFS and MOUNT ports, and `--rw`, so a result says what it was judged against. Cases needing what isn't given skip: NLM and NSM ports, `--v6` (a second client address), and the other exports below.
+* Profiles: `znfsd` and `linux` (the kernel's nfsd and `rpc.mountd`). Cases of znfsd's own choices, where RFC 1813 leaves room (exact FSINFO values, ACCES for missing paths outside exports, BAD_COOKIE, export roots kept in place, who sees EXPORT and DUMP), skip under `linux`; where servers legitimately differ in a status, a case takes either.
+* As root (`--server` run by root, or `--target` without `--unprivileged`), the server acts as its callers, so cases of owners and squashing run; they call as 4242:4242 under `--server`, or `--uid` and `--gid`, and as root to see squashing, which `--nobody` names the UID of.
+* `-f PATTERN` selects cases (`*` and `?`; a bare suite name matches its cases; matching none is a usage error), `--list` lists them with what each checks, `--timeout` bounds each reply (default 5 s), `--slow` also runs `record.half-sent`, which waits out the server's 30 s record timeout, and `-v` shows passing cases' calls.
+
+Output is `PASS`, `FAIL`, or `SKIP` (with why) per case, then a summary; a failure shows the reason, what it checks, and each connection's last calls and replies. The exit status is 1 on any failure, 2 on a usage error.
+
+Exports `--server` makes, and `--target` takes:
+
+| Option | Export | Admits |
+| --- | --- | --- |
+| `--rw` | read-write, root squashed | both addresses |
+| `--nested` | read-write, `rw/outer/nested`: inside `--rw`, two levels down | both |
+| `--ro` | read-only, holding a regular file | both |
+| `--all` | read-write, `squash=all` | both |
+| `--v4only` | read-write | `127.0.0.1` only |
+| `--hidden` | read-write | neither (`192.0.2.1`) |
+
+## Suites
+
+| Suite | Covers |
+| --- | --- |
+| `rpc` | NULL for each program, PROG_MISMATCH, PROG_UNAVAIL, PROC_UNAVAIL, RPC_MISMATCH, AUTH_NONE refused, bad AUTH_SYS (17 groups, a 300-byte machine name), GARBAGE_ARGS |
+| `record` | Multi-fragment and zero-length fragments, an empty record, 20 pipelined calls answered by XID, a 1 MiB WRITE, records past the limit announced or in fragments, a half-sent record (`--slow`) |
+| `udp` | NULL, then MNT and GETATTR, over UDP |
+| `mount` | MNT of an export, a subdirectory, missing paths inside and outside, `..`, links out, in, and dangling, a file, an export admitting neither or only one address; EXPORT and DUMP showing only the caller's; UMNT with a trailing slash; MNT in version 1 |
+| `handle` | Garbage, short, long, and old-format handles, a forged inode, another export's ID, a handle from an address the export doesn't admit, stale after REMOVE, after REMOVE and CREATE reusing the inode, and of a removed directory; handles surviving renames of the file and its directory |
+| `nfs` | Each procedure's normal path and documented errors: SETATTR with a guard, LOOKUP of `.` and `..` (at the export root too), NAMETOOLONG past 255, invalid names, ACCESS, links and targets past PATH_MAX, READ past the end, WRITE's stability, verifiers and wcc, COMMIT, CREATE's three modes (EXCLUSIVE's retransmission, UNCHECKED's size, another user's UNCHECKED), MKDIR, MKNOD, REMOVE, RENAME's collisions, LINK, FSSTAT, FSINFO's values, PATHCONF, the owner override |
+| `dir` | 300 entries through READDIR and READDIRPLUS in small replies, TOOSMALL, `dircount` as a hint, BAD_COOKIE, the verifier changing with the directory, a byte-reversed verifier, cookie 0, NOTDIR |
+| `exports` | XDEV across exports by RENAME and LINK, a nested export's root handle and its `..`, ACCES for RENAME and RMDIR of a root or its holder and RENAME or LINK onto one, read-only refusals and ACCESS, acting as the caller (as root), root squashing and `squash=all` (as root) |
+| `nlm` | LOCK, TEST, UNLOCK; shared locks; ranges, length 0, and splitting; blocking and the grant seen by repeating the request; CANCEL; owners by address; FREE_ALL; NM_LOCK; access by mode and on a read-only export; a removed file's locks; STALE_FH |
+| `nsm` | SM_STAT, SM_MON refused, SM_NOTIFY from its own address only |
+
+Not covered: callbacks (GRANTED_MSG, `_MSG` results, restart notices), which reach a client only through its own portmapper; the grace period after a restart; limits past a few connections (record budgets, lock and mount quotas); host names in rules; and anything over a second server address.
+
+## Layout
+
+* [main.zig](main.zig): arguments, the `--server` fixture, the runner.
+* [harness.zig](harness.zig): `Env` (the target), `Case`, `T` (opens connections, records failures, skips), and helpers for each program's procedures; scratch directories, made over NFS and removed afterward over a fresh connection, and locks released with FREE_ALL, even after a failure.
+* [client.zig](client.zig): RPC calls and replies, AUTH_SYS, record marking over TCP (reads time out with `poll`), UDP, and the programs' numbers, arguments, and results, copied from the RFCs, so a wrong constant on either side fails rather than agreeing with itself.
+* [suites/](suites): one file per area, each listing its `cases`.
+* [selftest.zig](selftest.zig): `zig build test`'s run of the client's encoders and of every case against libnfsd served in-process (all four programs on one port, the record timeout a second), but those failing for open [findings](../../DEVELOPMENT.md#protocol-test-findings).
+
+`znfst` sees libnfsd only through [wire.zig](../../src/libnfsd/wire.zig), its XDR and RPC: [build.zig](../../build.zig) gives it no other module, Zig refuses imports outside a module's directory, and [ARCHITECTURE.md](../../ARCHITECTURE.md#module-dependencies)'s list, which `zig build test` checks, keeps `wire.zig` to those two files. Only the self-tests see the rest, to serve it.
+
+A case is a function `fn (*T) !void` in a suite, listed with its name and the AGENTS.md line or RFC section it checks. Use `t.scratch()` for a directory of the case's own, `t.root(path)` for an export's handle, `t.nfs()`, `t.mount()`, and `h.nlm(t, family)` for connections, `t.lockCaller()` for NLM names, `t.expectStatus` and its kin, `t.only(.znfsd)` for a znfsd choice, and `t.needRoot()` for owners. Cases open their own connections and share no state; a new one must fail on the code it guards.

@@ -6,6 +6,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Added
 
+* `zig build torture` builds `znfst` ([test/torture](test/torture/README.md)), a protocol test client with 113 cases in 10 suites (RPC, record marking, UDP, MOUNT, handles, NFS procedures, directories, exports, NLM, NSM) against a znfsd it starts or a running server (`--profile linux` sets expectations for Linux's kernel nfsd); `zig build test` runs them against libnfsd in-process. It found that unknown NFS procedures answer NOTSUPP rather than PROC_UNAVAIL, and that locks outlive a removed file and lock a new one given its inode ([DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings))
 * `zig build check` type-checks libnfsd, znfsd, and their tests for macOS and Linux (musl and glibc) on x86_64 and aarch64 from any one host, emitting nothing
 * [DEVELOPMENT.md](DEVELOPMENT.md)'s deferred web admin takes zsmbd's console as its template: a separate process, a random token in a Jupyter-style link traded for a session cookie, a required custom header on changes, and everything through the control socket
 * [examples/znfsd.conf](examples/znfsd.conf): an annotated config file with exports, a group, and a map with its anon, explaining each option and default; `zig build test` parses it
