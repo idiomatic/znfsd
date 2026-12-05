@@ -366,7 +366,9 @@ if ip netns add "$NETNS" 2>"$W/netns.log" &&
     ip addr add "$CLI/24" dev zi0 && ip link set zi0 up &&
     IN ip addr add "$SRV/24" dev zi1 && IN ip link set zi1 up &&
     IN ip link set lo up 2>>"$W/netns.log"; then
-    IN "$BIN" --bind 0.0.0.0 portmap >"$W/portmap.log" 2>&1 &
+    # Not through IN, whose subshell $! would name: ip netns exec execs
+    # znfsd, so cleanup's kill reaches it.
+    ip netns exec "$NS" "$BIN" --bind 0.0.0.0 portmap >"$W/portmap.log" 2>&1 &
     PMP=$!
     sleep 1
     if ! kill -0 "$PMP" 2>/dev/null; then

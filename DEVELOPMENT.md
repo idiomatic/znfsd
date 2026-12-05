@@ -292,7 +292,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
 * **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
 * **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
-* **Tests and tools:** the interop script leaks `znfsd portmap` (`$!` is a subshell, [run.sh:369](test/interop/run.sh:369)); known.zig's names aren't checked to be cases; no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig) (`Sync.eventual`, `File.owns`).
+* **Tests and tools:** no test covers SM_NOTIFY's one-name rule; dead code in [durable.zig](src/znfsd/durable.zig): `Sync.eventual`, which no caller passes (dropping `Sync` changes `replace`'s calls, one in [state.zig](src/znfsd/state.zig)).
 * **Docs:** CI pulls `fedora:latest` and `alpine:latest` by tag; zig.sh minisign-checked only Linux's tarballs, though macOS archives are built with macOS's Zig.
 
 ## Documentation findings

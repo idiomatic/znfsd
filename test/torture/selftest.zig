@@ -129,3 +129,16 @@ test "every suite against libnfsd in-process" {
         return error.TestUnexpectedResult;
     }
 }
+
+test "every expected failure names a case" {
+    for (known.failures) |f| {
+        const found = found: {
+            inline for (runner.suites) |s| for (s.cases) |c| {
+                if (std.mem.eql(u8, c.name, f.name)) break :found true;
+            };
+            break :found false;
+        };
+        if (!found) std.debug.print("known.zig names {s}, which no suite has\n", .{f.name});
+        try testing.expect(found);
+    }
+}
