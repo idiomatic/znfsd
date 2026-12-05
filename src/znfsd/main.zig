@@ -13,7 +13,7 @@ const control = @import("control.zig");
 const daemon = @import("daemon.zig");
 const portmapper = @import("portmapper.zig");
 
-const usage = @embedFile("usage.txt");
+const usage = cli.usage;
 const version = @import("build_options").version;
 
 pub fn main(init: std.process.Init) !u8 {
@@ -41,13 +41,27 @@ pub fn main(init: std.process.Init) !u8 {
     // freeing thread's list, which the allocating thread rarely searches,
     // so memory grew without bound.
     const gpa = if (builtin.mode == .debug) init.gpa else std.heap.c_allocator;
-    const status: u8 = run(io, gpa, arena, init.environ_map, args[1..], stdout, stderr) catch |err| status: {
-        try stderr.print("znfsd: {t}\n", .{err});
-        break :status 2;
-    };
+    const status = try runReporting(io, gpa, arena, init.environ_map, args[1..], stdout, stderr);
     try stdout.flush();
     try stderr.flush();
     return status;
+}
+
+/// `run`, reporting a failure it returns as one: exit 1, as usage errors
+/// alone exit 2.
+fn runReporting(
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) Io.Writer.Error!u8 {
+    return run(io, gpa, arena, environ, args, stdout, stderr) catch |err| {
+        try stderr.print("znfsd: {t}\n", .{err});
+        return 1;
+    };
 }
 
 fn run(
@@ -59,10 +73,11 @@ fn run(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
-    const invocation = cli.parse(arena, args) catch |err| switch (err) {
+    var noun: ?cli.Noun = null;
+    const invocation = cli.parseNoting(arena, args, &noun) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            try stderr.print("znfsd: {t}\n{s}", .{ err, usage });
+            try cli.writeUsageError(stderr, err, noun);
             return 2;
         },
     };
@@ -190,6 +205,24 @@ test "without the daemon, lock and mount lists are empty and their del fails" {
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "mount", "del", "art" }, &out.writer, &err.writer));
     try std.testing.expectStringEndsWith(err.written(), "znfsd: mount: needs the running daemon; no daemon answers at /nonexistent/skynet.sock\n");
+}
+
+test "failures exit 1, and usage errors 2 with the command's synopsis" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    const io = std.testing.io;
+    try std.testing.expectEqual(2, try runReporting(io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/hal.conf", "stop", "now" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: this command takes no arguments\nusage: znfsd stop\n", err.written());
+
+    // Out of memory parsing: a failure, not a usage error.
+    err.clearRetainingCapacity();
+    var failing: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
+    try std.testing.expectEqual(1, try runReporting(io, std.testing.allocator, failing.allocator(), &environ, &.{ "--bind", "::1", "stop" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: OutOfMemory\n", err.written());
 }
 
 test "the control socket defaults to the config file's path plus .sock" {

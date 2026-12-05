@@ -2,6 +2,9 @@
 
 const std = @import("std");
 
+/// The usage text, for `help` and usage errors.
+pub const usage = @embedFile("usage.txt");
+
 pub const Globals = struct {
     socket: ?[]const u8 = null,
     run_as: ?[]const u8 = null,
@@ -39,12 +42,21 @@ pub const Error = error{
     UnknownCommand,
     UnknownVerb,
     MissingVerb,
+    /// Words after a command that takes none.
+    UnexpectedArgument,
     OutOfMemory,
 };
 
 /// Parses `args`, excluding the program name. Slices point into `args`;
 /// `binds` is allocated with `arena`.
 pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocation {
+    var noun: ?Noun = null;
+    return parseNoting(arena, args, &noun);
+}
+
+/// `parse`, setting `noun` to the command once it's known, so a usage
+/// error can show that command's synopsis.
+pub fn parseNoting(arena: std.mem.Allocator, args: []const []const u8, noun_out: *?Noun) Error!Invocation {
     var globals: Globals = .{};
     var binds: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
@@ -76,7 +88,12 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocatio
     const words = args[i..];
     const noun = std.meta.stringToEnum(Noun, args[i]) orelse return error.UnknownCommand;
     if (noun == .version) return error.UnknownCommand;
+    noun_out.* = noun;
     i += 1;
+    switch (noun) {
+        .stop, .activity, .help => if (i < args.len) return error.UnexpectedArgument,
+        .serve, .portmap, .version, .@"export", .group, .map, .mount, .lock => {},
+    }
     switch (noun) {
         .serve, .portmap, .stop, .activity, .help => return .{
             .globals = globals,
@@ -168,6 +185,48 @@ pub fn parsePortmap(args: []const []const u8) ServeError!Portmap {
 
 fn parsePort(text: []const u8) error{BadPort}!u16 {
     return std.fmt.parseInt(u16, text, 10) catch error.BadPort;
+}
+
+/// Writes a usage error from `parse`: what's wrong, then the synopsis of
+/// the command it was in, or with none known, of the global options, or
+/// for an unknown command, the whole usage.
+pub fn writeUsageError(w: *std.Io.Writer, err: Error, noun: ?Noun) std.Io.Writer.Error!void {
+    try w.print("znfsd: {s}\n", .{switch (err) {
+        error.MissingValue => "an option needs a value",
+        error.UnknownOption => "unknown option",
+        error.UnknownCommand => "unknown command",
+        error.UnknownVerb => "unknown verb for this command",
+        error.MissingVerb => "this command needs a verb",
+        error.UnexpectedArgument => "this command takes no arguments",
+        error.OutOfMemory => "out of memory",
+    }});
+    if (err == error.UnknownCommand) return w.writeAll(usage);
+    try writeSynopsis(w, noun);
+}
+
+/// Writes `noun`'s lines of the usage text, as commands (`usage: znfsd
+/// stop`), or with none, the global options'.
+pub fn writeSynopsis(w: *std.Io.Writer, noun: ?Noun) std.Io.Writer.Error!void {
+    var first = true;
+    var lines = std.mem.splitScalar(u8, usage, '\n');
+    while (lines.next()) |line| {
+        // As given: `znfsd COMMAND ...`, or the global options' lines.
+        var buf: [128]u8 = undefined;
+        const shown = if (noun) |n| shown: {
+            if (!std.mem.startsWith(u8, line, "    ")) continue;
+            const command = line[4..];
+            if (!std.mem.startsWith(u8, command, @tagName(n))) continue;
+            const rest = command[@tagName(n).len..];
+            if (rest.len > 0 and rest[0] != ' ') continue;
+            break :shown std.fmt.bufPrint(&buf, "znfsd {s}", .{command}) catch line;
+        } else shown: {
+            const continues = !first and std.mem.startsWith(u8, line, "      [");
+            if (!std.mem.startsWith(u8, line, "znfsd [") and !continues) continue;
+            break :shown line;
+        };
+        try w.print("{s}{s}\n", .{ if (first) "usage: " else "       ", std.mem.trimEnd(u8, shown, " ") });
+        first = false;
+    }
 }
 
 fn parseVerb(word: []const u8) ?Verb {
@@ -290,4 +349,40 @@ test "bad options and commands" {
     try testing.expectError(error.UnknownOption, parseTest(&.{ "--skynet", "x", "stop" }));
     try testing.expectError(error.MissingValue, parseTest(&.{"--state"}));
     try testing.expectError(error.UnknownCommand, parseTest(&.{"launch"}));
+}
+
+test "commands taking no arguments refuse them, and usage errors show the command's synopsis" {
+    var noun: ?Noun = null;
+    try testing.expectError(error.UnexpectedArgument, parseNoting(testing.allocator, &.{ "stop", "now" }, &noun));
+    try testing.expectEqual(.stop, noun.?);
+    try testing.expectError(error.UnexpectedArgument, parseTest(&.{ "activity", "skynet" }));
+
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeUsageError(&w, error.UnexpectedArgument, .stop);
+    try testing.expectEqualStrings("znfsd: this command takes no arguments\nusage: znfsd stop\n", w.buffered());
+
+    noun = null;
+    try testing.expectError(error.MissingVerb, parseNoting(testing.allocator, &.{ "--config", "/etc/znfsd/test.conf", "map" }, &noun));
+    w = .fixed(&buf);
+    try writeUsageError(&w, error.MissingVerb, noun);
+    try testing.expectEqualStrings(
+        \\znfsd: this command needs a verb
+        \\usage: znfsd map    list [MAP]
+        \\       znfsd map    add  MAP LOCAL [REMOTE ...]         # no REMOTE: anon
+        \\       znfsd map    del  MAP [REMOTE ...]
+        \\
+    , w.buffered());
+
+    // Before any command, the global options'.
+    noun = null;
+    try testing.expectError(error.UnknownOption, parseNoting(testing.allocator, &.{ "--skynet", "x", "stop" }, &noun));
+    w = .fixed(&buf);
+    try writeUsageError(&w, error.UnknownOption, noun);
+    try testing.expectEqualStrings(
+        \\znfsd: unknown option
+        \\usage: znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
+        \\             [--config PATH] [--state PATH]
+        \\
+    , w.buffered());
 }

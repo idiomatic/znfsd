@@ -457,9 +457,13 @@ const Daemon = struct {
     }
 
     fn command(d: *Daemon, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) !control.Answer {
-        const invocation = cli.parse(arena, words) catch |e| {
-            try err.print("znfsd: {t}\n", .{e});
-            return .{ .status = 2 };
+        var noun: ?cli.Noun = null;
+        const invocation = cli.parseNoting(arena, words, &noun) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {
+                try cli.writeUsageError(err, e, noun);
+                return .{ .status = 2 };
+            },
         };
         const c = invocation.command;
         switch (c.noun) {
@@ -467,7 +471,6 @@ const Daemon = struct {
             // `runControl` then wakes `serve`.
             .stop => return .{ .status = 0, .then = .stop },
             .activity => {
-                if (c.args.len > 0) return .{ .status = try usage(err, "activity") };
                 d.rereadIfChanged();
                 try writeSnapshot(d, arena, out);
                 try out.writeByte('\n');
@@ -794,7 +797,7 @@ extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 /// `serve`'s synopsis: the usage text's global options and `serve`,
 /// without its `--version` line.
 fn serveSynopsis() []const u8 {
-    const text = @embedFile("usage.txt");
+    const text = cli.usage;
     const start = std.mem.indexOf(u8, text, "znfsd [").?;
     return text[start..std.mem.indexOf(u8, text, "    portmap").?];
 }

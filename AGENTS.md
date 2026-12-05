@@ -102,6 +102,7 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **Limit:** over UDP, a source address can be forged, so what's keyed by address (lock owners, releases, quotas) holds only as far as the network stops spoofing, as for any NFS v3 server
 
 ### Daemon and commands
+* **Exit status:** 0 on success, 1 on failure, 2 on a usage error (`stop`, `activity`, and `help` take no arguments), which prints that command's synopsis, before any command the global options', for an unknown command the whole usage
 * **Commands:** `add` is idempotent and merges options into an existing rule, `set` replaces a rule's options; `export`, `group`, and `map` go through the control socket when the daemon runs, applying at once, else edit the config file
 * **`lock` and `mount` commands:** need the daemon (without it, `list` is empty and `del` fails); `mount del HOST` and `lock del HOST` also drop HOST, by name or address, from the monitor list, and `mount del HOST PATH` only once it has no mount records and holds no locks; lists escape control characters (C0, DEL, C1), bytes that aren't UTF-8, and `\`, as `\xNN` and `\\`, since clients chose the names and paths they show
 * **`serve` ephemera:** exports `PATH[:OPTIONS[:CLIENTS]]` (`\:` escapes `:` in PATH; lists comma-separated; CLIENTS defaults to `*`), `--group`, and `--map`, unstored and read-only; `--group` and `--map` repeat, one entry each, merging by name

@@ -388,7 +388,7 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 - **Refusals:** strangers and paths outside admitting exports get ACCES; full mount records SERVERFAULT; locks past a limit `denied_nolocks`; NLM access refusals `NLM4_FAILED`.
 - **Connections:** framing errors, records past their limit, and timeouts close one connection; accepting backs off while descriptors or memory run out.
 - **Files:** a bad config file is refused whole, every problem as `PATH:LINE: message`, the rules in force kept; a state file znfsd didn't write refuses the start.
-- **CLI:** exit 0 on success, 1 on failure, 2 on a usage error with that command's synopsis.
+- **CLI:** exit 0 on success, 1 on failure (including errors no command reports itself, such as running out of memory), 2 on a usage error with that command's synopsis, its lines of the usage text (`cli.writeUsageError`).
 
 ---
 
