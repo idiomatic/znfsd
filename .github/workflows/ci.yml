@@ -1,0 +1,229 @@
+# Builds and tests znfsd on its hosts: Fedora and Alpine Linux (x86_64
+# and aarch64) and macOS, with type checks for every host target, znfst
+# against a znfsd of its own, and a coverage-guided fuzz run. The Linux
+# jobs also run the interoperability tests (test/interop), which mount
+# NFS with the kernel's client: each runs in a privileged container on a
+# runner that has loaded the nfs modules. See SECURITY.md.
+# A vX.Y.Z tag also checks that it's build.zig.zon's version with a
+# CHANGELOG.md section, builds release archives on each platform's own
+# runner (.github/dist.sh), and publishes them as a GitHub Release.
+name: CI
+
+# Pushes and pull requests changing only documentation skip the builds;
+# ARCHITECTURE.md isn't only that, as `zig build test` reads it. Tags
+# always build: GitHub doesn't apply path filters to tag pushes.
+on:
+  push:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "ARCHITECTURE.md"
+  pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE"
+      - "ARCHITECTURE.md"
+  schedule:
+    - cron: "23 5 * * 1" # weekly, for a longer fuzz run
+
+# Others' code runs pinned: actions by commit (the comment names the tag)
+# and Zig by SHA-256 (.github/zig.sh). The token is read-only but in the
+# release job.
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  fedora:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Load the NFS client's kernel modules on the host
+        run: sudo modprobe -a nfs nfsv3 || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a nfs nfsv3; }
+      # A privileged container shares the runner's kernel, so the interop
+      # tests can mount NFS and make a network namespace; a job-level
+      # container can't load the modules first.
+      - name: Build, test, and run the interoperability tests on Fedora
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:latest sh -euc '
+            dnf install -y --setopt=install_weak_deps=False curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux iproute procps-ng kmod
+            . .github/zig.sh
+            zig build test --summary all
+            zig build check
+            zig build
+            zig build torture
+            zig-out/bin/znfsd --version
+            INTEROP_REQUIRE_KERNEL=1 sh test/interop/run.sh'
+
+  alpine:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Load the NFS client's kernel modules on the host
+        run: sudo modprobe -a nfs nfsv3 || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a nfs nfsv3; }
+      # JavaScript actions can't run in Alpine containers, so run it directly.
+      - name: Build, test, and run the interoperability tests on Alpine
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:latest sh -euc '
+            apk add --no-cache curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux coreutils iproute2 procps kmod
+            . .github/zig.sh
+            zig build test --summary all
+            zig build check
+            zig build
+            zig build torture
+            zig-out/bin/znfsd --version
+            INTEROP_REQUIRE_KERNEL=1 sh test/interop/run.sh'
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: . .github/zig.sh
+      - run: zig build test --summary all
+      - run: zig build
+      - run: zig build torture
+      - run: zig-out/bin/znfsd --version
+      # Unprivileged, without a portmapper: NLM and NSM cases skip.
+      - run: zig-out/bin/znfst --server zig-out/bin/znfsd
+
+  fuzz:
+    runs-on: ubuntu-latest
+    # As root, so acting as callers comes into play.
+    container: fedora:latest
+    steps:
+      - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Coverage-guided fuzzing
+        # Each target fuzzes in turn (DEVELOPMENT.md, Fuzzing); a failure
+        # is a panic, a leak, or an error log, failing the run. Pushes get
+        # a short budget; the weekly run a long one, stopped after 5
+        # hours, inside the job limit of 6, which then has no report.
+        run: |
+          . .github/zig.sh
+          # The fuzzer needs .zig-cache/tmp, which the plain run makes.
+          zig build test
+          s=0
+          timeout -k 1m 5h zig build test -Doptimize=ReleaseSafe --fuzz=${{ github.event_name == 'schedule' && '20M' || '100K' }} > fuzz.log 2>&1 || s=$?
+          tail -n 40 fuzz.log
+          if grep -E "exited with code|panic|leaked|input saved" fuzz.log; then exit 1; fi
+          [ "$s" = 0 ] || { [ "$s" = 124 ] && [ "${{ github.event_name }}" = schedule ]; }
+      # The fuzzer keeps its corpus and the input in progress (in*) in
+      # .zig-cache/f, from which a crash's values can be recovered.
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: |
+            fuzz.log
+            .zig-cache/f
+          if-no-files-found: ignore
+
+  # A vX.Y.Z tag must be build.zig.zon's version and have a CHANGELOG.md
+  # section, whose text becomes the release's notes.
+  release-check:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag against build.zig.zon and CHANGELOG.md
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag $GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
+          grep -q "^ *\.version = \"$v\"," build.zig.zon || { echo "tag $GITHUB_REF_NAME is not the version in build.zig.zon"; exit 1; }
+          awk -v v="$v" '/^## / { f = ($2 == v || $2 == "[" v "]"); next } f' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no $v section"; exit 1; }
+          cat notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: notes.md
+          if-no-files-found: error
+
+  # Release archives, each built and smoke-tested (.github/dist.sh) on a
+  # runner of its own platform once every check above has passed.
+  dist-linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-check, fedora, alpine, macos, fuzz]
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # musl, static, runs on any Linux; glibc on 2.34 or later (RHEL 9,
+      # Ubuntu 22.04, Debian 12), with glibc's malloc.
+      - name: Build the archives
+        run: |
+          . .github/zig.sh
+          sh .github/dist.sh "$(uname -m)-linux-musl" -Dtarget="$(uname -m)-linux-musl"
+          sh .github/dist.sh "$(uname -m)-linux-gnu" -Dtarget="$(uname -m)-linux-gnu.2.34"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.runner }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  dist-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-check, fedora, alpine, macos, fuzz]
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-latest, arch: aarch64 }
+          - { runner: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Runs on macOS 13 or later.
+      - name: Build the archive
+        run: |
+          . .github/zig.sh
+          sh .github/dist.sh ${{ matrix.arch }}-macos -Dtarget=${{ matrix.arch }}-macos.13.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [dist-linux, dist-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Build provenance for the archives (actions/attest-build-provenance).
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "znfsd ${GITHUB_REF_NAME#v}" --notes-file notes.md

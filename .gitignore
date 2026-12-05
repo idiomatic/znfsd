@@ -17,3 +17,6 @@ _*.md
 
 # Local scratch: znfst --server run directories
 var/
+
+# Release archives (.github/dist.sh)
+dist/

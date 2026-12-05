@@ -18,6 +18,20 @@ The NFS servers that ship with Linux and macOS spread one service across a kerne
 
 It's built on `libnfsd`, so other programs can embed the same server and plug in their own state storage; see [its guide](src/libnfsd/README.md).
 
+## Installing
+
+There's no release yet; each [release](https://github.com/idiomatic/znfsd/releases) will have an archive per platform: `znfsd-VERSION-PLATFORM.tar.gz`, for `x86_64-linux-musl` and `aarch64-linux-musl` (static, any Linux), `x86_64-linux-gnu` and `aarch64-linux-gnu` (glibc 2.34 or later, whose malloc is faster under load), and `x86_64-macos` and `aarch64-macos` (macOS 13 or later). Each holds `bin/znfsd`, this README, the license, the changelog, and [examples/znfsd.conf](examples/znfsd.conf). Check one against the release's `SHA256SUMS`, or its build provenance with the GitHub CLI, then install it:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify znfsd-0.1.0-aarch64-linux-musl.tar.gz --repo idiomatic/znfsd
+tar -xzf znfsd-0.1.0-aarch64-linux-musl.tar.gz
+sudo install znfsd-0.1.0-aarch64-linux-musl/bin/znfsd /usr/local/bin/
+znfsd --version
+```
+
+To build from source, with [Zig](https://ziglang.org/download/) 0.17: `zig build -Doptimize=ReleaseSafe`, which leaves `zig-out/bin/znfsd`. `znfsd --version` prints the version, and `znfsd --help` (or `help`) the usage.
+
 ## Quick start
 
 Share a directory with everyone on the network, read-only, for as long as the command runs:
