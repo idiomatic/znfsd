@@ -286,6 +286,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 
 ### Low
 
+* **Directory changes need read permission on the directory:** CREATE, REMOVE, RENAME, and the others open their directory for reading through `where` ([nfs.zig](src/libnfsd/nfs.zig)), so they fail in a write-and-search-only (0300) directory, where Linux's server succeeds. Open with `openDirSafe`, as `openParent` now does.
 * **A failed write of a newly monitored host isn't retried:** the host stays in memory, unwritten, and later monitors return early ([state.zig:197](src/znfsd/state.zig:197)); NLM grants the lock anyway ([nlm.zig:360](src/libnfsd/nlm.zig:360)). Undo the add, or refuse the lock.
 * **Each reread keeps its file's text and parse until exit** (inferred; [daemon.zig:314](src/znfsd/daemon.zig:314)). Parse in a temporary arena.
 * **Logs a stranger can grow:** NLM's callback warnings ([nlm.zig](src/libnfsd/nlm.zig)). Rate-limit them, as [server.zig](src/libnfsd/server.zig)'s `throttled` does connections' and datagrams'.
