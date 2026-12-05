@@ -199,10 +199,9 @@ pub const File = struct {
     }
 
     /// Replaces the file with `bytes`, keeping its mode and, as root, its
-    /// owner; a new file gets `mode`. With `.durable`, the rename is synced
-    /// too, so the new file survives a crash; `.eventual` leaves that to
-    /// the file system, for changes whose loss is harmless.
-    pub fn replace(f: *const File, io: Io, bytes: []const u8, mode: u32, sync: Sync, diag: *Diagnostic) Error!void {
+    /// owner; a new file gets `mode`. The rename is synced too, so the new
+    /// file survives a crash.
+    pub fn replace(f: *const File, io: Io, bytes: []const u8, mode: u32, diag: *Diagnostic) Error!void {
         var keep: struct { mode: u32, uid: ?u32 = null, gid: ?u32 = null } = .{ .mode = mode };
         var attr: sys.Attr = undefined;
         switch (sys.statAt(f.dir, f.name, &attr)) {
@@ -248,15 +247,12 @@ pub const File = struct {
             return error.Failed;
         }
         renamed = true;
-        if (sync == .eventual) return;
         e = sys.sync(f.dir);
         if (e != .SUCCESS) {
             diag.set("{s}: its directory can't be synced: {s}", .{ f.path, describe(e) });
             return error.Failed;
         }
     }
-
-    pub const Sync = enum { durable, eventual };
 
     /// Gives the file and its lock file, where there are, to `uid` and
     /// `gid`, refusing links.
@@ -313,7 +309,7 @@ test "replace syncs the new file, renames it into place, then syncs its director
 
     sys.sync_log = .{};
     defer sys.sync_log = .{};
-    try f.replace(testing.io, "state 1\n", 0o600, .durable, &diag);
+    try f.replace(testing.io, "state 1\n", 0o600, &diag);
     var file_attr: sys.Attr = undefined;
     try testing.expectEqual(.SUCCESS, sys.statAt(f.dir, f.name, &file_attr));
     var dir_attr: sys.Attr = undefined;
@@ -323,12 +319,11 @@ test "replace syncs the new file, renames it into place, then syncs its director
     try testing.expectEqual(0o600, file_attr.mode & 0o7777);
     try testing.expectEqualStrings("state 1\n", (try f.read(arena, 1024, &diag)).?);
 
-    // A mode the administrator chose is kept; eventual replaces skip the
-    // directory's sync.
+    // A mode the administrator chose is kept.
     try testing.expectEqual(.SUCCESS, sys.chmodIn(f.dir, f.name, 0o640));
     sys.sync_log = .{};
-    try f.replace(testing.io, "state 3\n", 0o600, .eventual, &diag);
-    try testing.expectEqual(1, sys.sync_log.synced().len);
+    try f.replace(testing.io, "state 3\n", 0o600, &diag);
+    try testing.expectEqual(2, sys.sync_log.synced().len);
     try testing.expectEqual(.SUCCESS, sys.statAt(f.dir, f.name, &file_attr));
     try testing.expectEqual(0o640, file_attr.mode & 0o7777);
 }
@@ -342,11 +337,11 @@ test "a failed sync leaves the old file and no temporary one" {
     var diag: Diagnostic = .{};
     var f: File = try .open(testing.io, arena, try scratch(&tmp, arena, "znfsd.conf"), .create, &diag);
     defer f.close();
-    try f.replace(testing.io, "old\n", 0o644, .durable, &diag);
+    try f.replace(testing.io, "old\n", 0o644, &diag);
     sys.sync_log = .{};
     defer sys.sync_log = .{};
     sys.sync_log.fail_next = true;
-    try testing.expectError(error.Failed, f.replace(testing.io, "new\n", 0o644, .durable, &diag));
+    try testing.expectError(error.Failed, f.replace(testing.io, "new\n", 0o644, &diag));
     try testing.expectStringEndsWith(diag.message(), "can't be written: I/O error");
     try testing.expectEqualStrings("old\n", (try f.read(arena, 1024, &diag)).?);
     var it = tmp.dir.iterate();
@@ -413,20 +408,20 @@ test "links are refused, for reading, replacing, and giving" {
     var diag: Diagnostic = .{};
     var other: File = try .open(testing.io, arena, try scratch(&tmp, arena, "other"), .create, &diag);
     defer other.close();
-    try other.replace(testing.io, "skynet\n", 0o644, .durable, &diag);
+    try other.replace(testing.io, "skynet\n", 0o644, &diag);
 
     try testing.expectEqual(.SUCCESS, sys.symlinkIn("other", other.dir, "symbolic"));
     var symbolic: File = try .open(testing.io, arena, try scratch(&tmp, arena, "symbolic"), .existing, &diag);
     defer symbolic.close();
     try testing.expectError(error.Failed, symbolic.read(arena, 1024, &diag));
-    try testing.expectError(error.Failed, symbolic.replace(testing.io, "hal\n", 0o644, .durable, &diag));
+    try testing.expectError(error.Failed, symbolic.replace(testing.io, "hal\n", 0o644, &diag));
     try testing.expectError(error.Failed, symbolic.give(0, 0, &diag));
 
     try testing.expectEqual(.SUCCESS, sys.linkIn(other.dir, "other", other.dir, "hard"));
     var hard: File = try .open(testing.io, arena, try scratch(&tmp, arena, "hard"), .existing, &diag);
     defer hard.close();
     try testing.expectError(error.Failed, hard.read(arena, 1024, &diag));
-    try testing.expectError(error.Failed, hard.replace(testing.io, "hal\n", 0o644, .durable, &diag));
+    try testing.expectError(error.Failed, hard.replace(testing.io, "hal\n", 0o644, &diag));
     try testing.expectStringEndsWith(diag.message(), "not a file of its own (a link, or not a regular file)");
     try testing.expectEqual(.SUCCESS, sys.unlinkIn(other.dir, "hard"));
     try testing.expectEqualStrings("skynet\n", (try other.read(arena, 1024, &diag)).?);

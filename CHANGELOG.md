@@ -57,6 +57,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * The control socket lives beside the config file, at its path plus `.sock` (`/etc/znfsd/znfsd.conf.sock` as root), as zsmbd's does, so each config file has its own daemon; `serve` makes its directory if missing; `--socket none` runs without one; a too-long default path is refused, as a given one is. A command trusts a socket in its owner's own directory, as `--run-as` gives the config file's directory to its user
 * `serve` never runs a portmapper of its own: it registers with the host's, and exits if there's none, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`, so it never holds port 111 and runs alike as root or not. libnfsd's `service.run` never serves a portmapper
 * `serve`'s ephemeral exports, `--group`, and `--map` never take a stored entry's key: one sharing a stored entry's key (an export's path and client, a group's or map's name) stops `serve` with exit 1, naming both. Commands through the daemon list ephemeral entries marked `ephemeral` and refuse to change or delete them; a stored entry given an ephemeral one's key later, by hand or without the daemon, is left out with a warning until `serve` restarts
+* Internal: the config and state files' replacement drops its unused mode that skipped the directory's sync, so every replacement syncs it
 
 ### Fixed
 

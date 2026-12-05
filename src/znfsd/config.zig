@@ -513,7 +513,7 @@ pub const Edit = struct {
             try err.print("znfsd: {s} changed while this command was editing it; nothing written, so the change there stays; run the command again\n", .{e.file.path});
             return false;
         }
-        e.file.replace(io, text, mode, .durable, &diag) catch |x| switch (x) {
+        e.file.replace(io, text, mode, &diag) catch |x| switch (x) {
             error.Failed => {
                 try err.print("znfsd: {s}\n", .{diag.message()});
                 return false;

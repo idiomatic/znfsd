@@ -222,7 +222,7 @@ pub const State = struct {
             s.dirty = false;
             break :upto s.added;
         };
-        s.file.replace(s.io, text.written(), mode, .durable, diag) catch |e| {
+        s.file.replace(s.io, text.written(), mode, diag) catch |e| {
             s.mutex.lockUncancelable(s.io);
             defer s.mutex.unlock(s.io);
             s.dirty = true;
