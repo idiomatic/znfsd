@@ -16,12 +16,12 @@ const scoped_log = log;
 /// A message others' connections and datagrams can cause, before any export
 /// rule is checked: logged at most once a second, saying how many were
 /// left out since, so a flood can't grow the log. Each message has its own
-/// throttle, shared process-wide.
-fn throttled(comptime level: std.log.Level, comptime format: []const u8) type {
+/// throttle, shared process-wide. NLM's callback warnings use it too.
+pub fn throttled(comptime level: std.log.Level, comptime format: []const u8) type {
     return struct {
         var throttle: Throttle = .{};
 
-        fn log(io: Io, args: anytype) void {
+        pub fn log(io: Io, args: anytype) void {
             const left_out = throttle.admit(now(io)) orelse return;
             if (left_out == 0) return write(format, args);
             write(format ++ " (and {d} more like it left out)", args ++ .{left_out});

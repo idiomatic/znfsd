@@ -39,6 +39,25 @@ pub const notice_seconds = 60;
 /// Callbacks sent at once; more are dropped, as lost datagrams would be.
 pub const max_callbacks = 64;
 
+/// Callbacks sent at once per client address (IPv6 by /64) and in all, so
+/// one admitted client whose portmapper stays silent, holding each of its
+/// callbacks about 4 s, can't hold them all: eight addresses at their
+/// limit leave the reserve, room for 8 more with up to 2 each.
+pub const callback_limits: quota.Limits = .{
+    .per_address = 8,
+    .total = max_callbacks,
+    .reserve = 16,
+    .reserve_each = 2,
+};
+
+/// How long `_RES` callbacks to a host whose portmapper didn't answer are
+/// dropped at once, rather than each waiting for it in vain. Grants are
+/// sent regardless, as their client loses the lock if none arrives.
+pub const silent_life: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake };
+
+/// The most hosts remembered as silent; the soonest to expire makes way.
+pub const silent_capacity = 256;
+
 /// The length of the cookies GRANTED_MSG sends.
 pub const grant_cookie_len = 8;
 
@@ -205,8 +224,8 @@ pub const Nlm = struct {
     /// Callbacks in flight, so replies, and UDP's one loop, needn't wait
     /// for clients' portmappers.
     callbacks: Io.Group = .init,
-    /// How many, at most `max_callbacks`.
-    in_flight: std.atomic.Value(usize) = .init(0),
+    /// Where they go, within `callback_limits`.
+    flights: Flights = .{},
     caller: callback.Caller = .{},
 
     pub fn init(gpa: std.mem.Allocator, nfs: *Nfs, locks: *Locks, nsm: *nsm_.Nsm) Nlm {
@@ -788,34 +807,38 @@ pub const Nlm = struct {
     }
 
     /// Sends a callback in the background, with a copy of `args`, unless
-    /// `max_callbacks` are already in flight.
+    /// it's past `callback_limits`, or a `_RES` to a host found silent.
     fn sendLater(n: *Nlm, io: Io, host: net.IpAddress, proc: Proc, args: []const u8) void {
-        if (n.in_flight.fetchAdd(1, .monotonic) >= max_callbacks) {
-            _ = n.in_flight.fetchSub(1, .monotonic);
-            log.warn("nlm: {t} to {f}: too many callbacks in flight", .{ proc, host });
-            return;
+        switch (n.flights.take(io, host, proc)) {
+            .taken => {},
+            .silent => return,
+            .full => return server.throttled(.warn, "nlm: {t} to {f}: too many callbacks in flight").log(io, .{ proc, host }),
         }
         const owned = n.gpa.dupe(u8, args) catch {
-            _ = n.in_flight.fetchSub(1, .monotonic);
-            log.warn("nlm: {t} to {f}: out of memory", .{ proc, host });
-            return;
+            n.flights.give(io, host);
+            return server.throttled(.warn, "nlm: {t} to {f}: out of memory").log(io, .{ proc, host });
         };
         // The task owns the copy from here.
         std.debug.assert(sys.actingAsServer());
         n.callbacks.concurrent(io, send, .{ n, io, host, proc, owned }) catch |err| {
             n.gpa.free(owned);
-            _ = n.in_flight.fetchSub(1, .monotonic);
-            log.warn("nlm: {t} to {f}: {t}", .{ proc, host, err });
+            n.flights.give(io, host);
+            server.throttled(.warn, "nlm: {t} to {f}: {t}").log(io, .{ proc, host, err });
         };
     }
 
     fn send(n: *Nlm, io: Io, host: net.IpAddress, proc: Proc, args: []u8) void {
         defer {
             n.gpa.free(args);
-            _ = n.in_flight.fetchSub(1, .monotonic);
+            n.flights.give(io, host);
         }
-        n.caller.send(io, host, prog, vers, @backingInt(proc), args) catch |err| {
-            if (err != error.Canceled) log.warn("nlm: {t} to {f}: {t}", .{ proc, host, err });
+        n.caller.send(io, host, prog, vers, @backingInt(proc), args) catch |err| switch (err) {
+            error.Canceled => {},
+            error.NoPortmapper => {
+                n.flights.silence(io, host);
+                server.throttled(.warn, "nlm: {t} to {f}: {t}; dropping replies to it for {d} s").log(io, .{ proc, host, err, @divExact(silent_life.raw.nanoseconds, std.time.ns_per_s) });
+            },
+            else => server.throttled(.warn, "nlm: {t} to {f}: {t}").log(io, .{ proc, host, err }),
         };
     }
 
@@ -828,6 +851,86 @@ pub const Nlm = struct {
         n.gpa.free(w.lock.caller_name);
         n.gpa.free(w.lock.fh);
         n.gpa.free(w.lock.oh);
+    }
+};
+
+/// Callbacks in flight, by peer, within `callback_limits`, and hosts whose
+/// portmappers stayed silent, for `silent_life`.
+const Flights = struct {
+    mutex: Io.Mutex = .init,
+    /// Each callback's peer, `len` of them.
+    peers: [max_callbacks]?quota.Peer = undefined,
+    len: usize = 0,
+    silent: [silent_capacity]Silent = undefined,
+    silent_len: usize = 0,
+
+    const Silent = struct {
+        /// The host's address, its port 0.
+        host: net.IpAddress,
+        until: Io.Clock.Timestamp,
+    };
+
+    const Taken = enum { taken, full, silent };
+
+    /// Takes a slot for `proc` to `host`, unless the limits or its
+    /// silence say not to.
+    fn take(f: *Flights, io: Io, host: net.IpAddress, proc: Proc) Taken {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        if (proc != .granted_msg and f.isSilent(io, host)) return .silent;
+        const peer = quota.peerOf(host);
+        var held: usize = 0;
+        for (f.peers[0..f.len]) |p| {
+            if (peer != null and std.meta.eql(p, peer)) held += 1;
+        }
+        if (!callback_limits.admits(f.len, if (peer != null) held else null)) return .full;
+        f.peers[f.len] = peer;
+        f.len += 1;
+        return .taken;
+    }
+
+    /// Frees a slot `take` gave for `host`.
+    fn give(f: *Flights, io: Io, host: net.IpAddress) void {
+        const peer = quota.peerOf(host);
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        for (f.peers[0..f.len], 0..) |p, i| if (std.meta.eql(p, peer)) {
+            f.peers[i] = f.peers[f.len - 1];
+            f.len -= 1;
+            return;
+        };
+        unreachable;
+    }
+
+    fn isSilent(f: *Flights, io: Io, host: net.IpAddress) bool {
+        var key = host;
+        key.setPort(0);
+        for (f.silent[0..f.silent_len]) |*s| {
+            if (s.host.eql(&key)) return s.until.durationFromNow(io).raw.nanoseconds > 0;
+        }
+        return false;
+    }
+
+    /// Remembers that `host`'s portmapper didn't answer.
+    fn silence(f: *Flights, io: Io, host: net.IpAddress) void {
+        var key = host;
+        key.setPort(0);
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        const until: Io.Clock.Timestamp = .fromNow(io, silent_life);
+        const slot = for (f.silent[0..f.silent_len]) |*s| {
+            if (s.host.eql(&key)) break s;
+        } else if (f.silent_len < silent_capacity) slot: {
+            f.silent_len += 1;
+            break :slot &f.silent[f.silent_len - 1];
+        } else slot: {
+            var soonest = &f.silent[0];
+            for (f.silent[1..]) |*s| if (s.until.compare(.lt, soonest.until)) {
+                soonest = s;
+            };
+            break :slot soonest;
+        };
+        slot.* = .{ .host = key, .until = until };
     }
 };
 
@@ -1210,6 +1313,49 @@ test "_MSG results go back in the background" {
     var d: xdr.Decoder = .init(args);
     try testing.expectEqualStrings("art1", try d.opaque_(max_netobj));
     try testing.expectEqual(Stat.granted, try d.enumeration(Stat));
+}
+
+test "one client's callbacks can't hold every slot" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const client: Client = try .init(&f.nlm);
+    defer client.deinit();
+    var a: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    // skynet's portmapper is silent; its TEST_MSGs ask for many results.
+    const skynet: server.Context = .{ .io = io, .from = try .parse("192.0.2.66", 800), .protocol = .udp };
+    for (0..max_callbacks) |_| {
+        _ = try f.dispatch(skynet, .test_msg, (Request{ .who = "skynet", .svid = 1 }).testArgs(&a, &f.handle), &out);
+    }
+    try testing.expect(f.nlm.flights.len <= callback_limits.per_address);
+    // art still hears its result.
+    const ctx: server.Context = .{ .io = io, .from = .{ .ip4 = .loopback(800) }, .protocol = .udp };
+    _ = try f.dispatch(ctx, .lock_msg, (Request{ .who = "art", .svid = 1, .cookie = "art1" }).lockArgs(&a, &f.handle), &out);
+    var buf: [512]u8 = undefined;
+    const proc, _ = try client.next(&buf);
+    try testing.expectEqual(Proc.lock_res, proc);
+}
+
+test "results to a silent host are dropped at once, grants still sent" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const client: Client = try .init(&f.nlm);
+    defer client.deinit();
+    const ctx: server.Context = .{ .io = io, .from = .{ .ip4 = .loopback(800) }, .protocol = .udp };
+    f.nlm.flights.silence(io, ctx.from);
+    var a: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    _ = try f.dispatch(ctx, .lock_msg, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle), &out);
+    try testing.expectEqual(0, f.nlm.flights.len);
+    try testing.expectError(error.Timeout, client.nextWithin(&buf, .fromMilliseconds(300)));
+    _ = try f.dispatch(ctx, .lock_msg, (Request{ .who = "hal", .svid = 2, .block = true }).lockArgs(&a, &f.handle), &out);
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
+    _ = try grantCookie(client, &buf);
 }
 
 test "a holder's downgrade grants what waits" {
