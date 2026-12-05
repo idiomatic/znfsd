@@ -34,6 +34,7 @@ Each covers only what changed since the commit it last looked at.
 | [src/libnfsd/](src/libnfsd) | Embeddable server: RPC, XDR, NFS v3, MOUNT, NLM, NSM, portmapper, limits, and state-storage hooks; file-system calls in [sys.zig](src/libnfsd/sys.zig), fuzzing in [fuzz.zig](src/libnfsd/fuzz.zig); [guide](src/libnfsd/README.md) |
 | [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), ephemeral exports ([ephemeral.zig](src/znfsd/ephemeral.zig)), the config file ([config.zig](src/znfsd/config.zig)), atomic file replacement ([durable.zig](src/znfsd/durable.zig)), the state file ([state.zig](src/znfsd/state.zig)), commands ([commands.zig](src/znfsd/commands.zig)), the control socket ([control.zig](src/znfsd/control.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), `znfsd portmap` ([portmapper.zig](src/znfsd/portmapper.zig)), and activity for `znfsd activity` ([activity.zig](src/znfsd/activity.zig)) |
 | [test/torture/](test/torture/README.md) | `znfst`, the protocol test client, and its suites; see its [README.md](test/torture/README.md) |
+| [test/interop/](test/interop/README.md) | `run.sh`, the interoperability tests: Linux's NFS client, the CLI, and `znfst` against a running znfsd; see its [README.md](test/interop/README.md) |
 | [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, run by `zig build test` |
 | [examples/znfsd.conf](examples/znfsd.conf) | An annotated config file, which a test in [config.zig](src/znfsd/config.zig) parses so it can't rot |
 | [tools/perf/](tools/perf/README.md) | Performance baseline scripts, for VMs; see its [README.md](tools/perf/README.md) |
@@ -50,6 +51,7 @@ zig build test -Dtest-filter=NAME   # only tests whose names contain NAME
 zig build check           # type-check every host target
 zig build torture         # build zig-out/bin/znfst, the protocol tests
 zig-out/bin/znfst --server zig-out/bin/znfsd   # run them against znfsd
+sudo sh test/interop/run.sh   # Linux: kernel client, CLI, and znfst
 zig build run -- help     # run znfsd with arguments
 zig fmt build.zig src     # format
 ```

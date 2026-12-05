@@ -1,0 +1,38 @@
+# Interoperability tests
+
+[run.sh](run.sh), in POSIX `sh`, starts a real `znfsd serve` and drives it with Linux's own NFS client, the CLI through the control socket, and [znfst](../torture/README.md). It runs as root on Fedora or Alpine; CI runs it on both, x86_64 and aarch64, after the unit tests:
+
+```sh
+zig build && zig build torture
+sh test/interop/run.sh            # or: ... PATH/TO/znfsd [PATH/TO/znfst]
+```
+
+It needs `ip` (iproute2), `nfs-utils`, `rsync`, `git`, `diff`, `flock` (util-linux), `pidof` and `pkill`, and optionally `rpcbind` and `python3` (the `fcntl` lock test). The server keeps its config file, state file, control socket, and exports in a temporary directory.
+
+The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.1`, joined to this side's `10.99.0.2` by a veth pair), with `znfsd portmap` as its portmapper, so its NLM and NSM don't collide with the kernel client's `lockd` and `rpc.statd` at this side's portmapper: the one running, else the host's `rpcbind`, else another `znfsd portmap`. Without namespaces, the server runs on loopback, sharing this side's portmapper, and the lock group is skipped.
+
+| Group | Client | Covers |
+|---|---|---|
+| znfst, own server | `znfst --server` (`--locking` with a portmapper) | every case against a znfsd it starts as root, owners, squashing, and inode reuse included |
+| znfst, running server | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports from the config file: read-write, nested, read-only, `squash=all`, one admitting only this side, and one admitting no one |
+| kernel client, `nolock` | `mount -t nfs -o vers=3,tcp,nolock` | `cp -a`, `rsync`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file, `rm -rf` of clones, each checked on the server's side too; an unexported path refused |
+| control socket | CLI | `export add` through the daemon, in the config file and in force at once; a hand edit put in force by `reload`; a bad file refused by `reload` with its line number, the rules in force kept; with the kernel client, mounts of both new exports |
+| kernel client, `lock` | `mount -t nfs -o vers=3,tcp,lock` with `rpc.statd` | `flock` and `fcntl` locks through NLM, a second owner refused; a held lock in `znfsd lock list`, gone once released |
+
+Kernel tests need root, the host's `nfs` module, and a privileged container (`--privileged`, or `--cap-add ALL` for Apple's `container`). Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1` (as in CI, whose runners load `nfs` and `nfsv3` on the host first).
+
+Apple's `container` kernel has no NFS client (6.18, `CONFIG_NFS_FS` unset, no modules), so there the kernel groups skip and only znfst's and the control socket's run; the kernel groups run only in CI's VMs, or in a Linux VM (terrarium). On a Mac, build static Linux binaries on the host:
+
+```sh
+zig build -Dtarget=aarch64-linux-musl --prefix var/linux install torture
+container run --rm --memory 1g --cap-add ALL \
+  -v "$PWD/var/linux/bin:/b" -v "$PWD/test/interop:/i" alpine:latest sh -c \
+  'apk add iproute2 util-linux git rsync diffutils python3 coreutils procps &&
+   sh /i/run.sh /b/znfsd /b/znfst'
+```
+
+Nothing compiles inside it, so 1 GB of memory is enough.
+
+Output is a `PASS` or `FAIL` line per test with the tail of its output (znfst's runs show their failures, expected ones included, and summaries), then a summary, and the server log after a failure; the exit status is 1 on any failure.
+
+macOS and Windows clients are tested by hand, not here ([DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)).
