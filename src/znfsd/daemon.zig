@@ -68,18 +68,24 @@ pub fn serve(
     }
 
     // Ephemeral groups, maps, and exports, checked once.
+    // Each line numbered by its argument's place in `arguments`.
     var ephemera: config_file.Config = .{};
+    var arguments: std.ArrayList([]const u8) = .empty;
     for (options.maps) |text| {
         try ephemera.append(arena, .{ .map = ephemeral.parseMap(arena, text) catch |err| {
             try stderr.print("znfsd: --map {s}: {t}\n", .{ text, err });
             return 2;
         } });
+        try arguments.append(arena, try std.fmt.allocPrint(arena, "--map {s}", .{text}));
+        ephemera.lines.items[ephemera.lines.items.len - 1].number = arguments.items.len;
     }
     for (options.groups) |text| {
         try ephemera.append(arena, .{ .group = ephemeral.parseGroup(arena, text) catch |err| {
             try stderr.print("znfsd: --group {s}: {t}\n", .{ text, err });
             return 2;
         } });
+        try arguments.append(arena, try std.fmt.allocPrint(arena, "--group {s}", .{text}));
+        ephemera.lines.items[ephemera.lines.items.len - 1].number = arguments.items.len;
     }
     for (options.exports) |text| {
         const parsed = ephemeral.parseExport(arena, text) catch |err| {
@@ -93,10 +99,17 @@ pub fn serve(
             try stderr.print("znfsd: {s}: {t}\n", .{ parsed.path, e });
             return 2;
         }
+        try arguments.append(arena, text);
         for (parsed.clients) |client| {
             try ephemera.append(arena, .{ .@"export" = .{ .path = path, .client = client, .options = parsed.options } });
+            ephemera.lines.items[ephemera.lines.items.len - 1].number = arguments.items.len;
         }
     }
+    // Given twice, one would hide the other, as the config file's lines
+    // can't.
+    const problems = try config_file.checkArguments(arena, &ephemera, arguments.items);
+    for (problems) |p| try stderr.print("znfsd: {s}: {s}\n", .{ arguments.items[p.line - 1], p.message });
+    if (problems.len > 0) return 2;
     // None may take a stored entry's key, so none hides one, and commands
     // can tell which they may change.
     {
@@ -895,6 +908,36 @@ test "an ephemeral entry with a stored one's key stops serve before it changes a
         try testing.expectStringEndsWith(err.written(), "; an ephemeral entry can't take a stored one's place, so leave out one of them\n");
     }
     // The state number didn't advance.
+    try testing.expectEqual(1, try state.advance(&why));
+}
+
+test "ephemeral entries given twice stop serve, naming both" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir});
+    var why: durable.Diagnostic = .{};
+    var state: State = try .open(io, testing.allocator, try std.fmt.allocPrint(arena, "{s}/state", .{dir}), &why);
+    defer state.deinit();
+    const rw = try std.fmt.allocPrint(arena, "{s}:rw", .{dir});
+    const ro = try std.fmt.allocPrint(arena, "{s}:ro:10.0.0.1,*", .{dir});
+    // Ports of the system's choosing, should one ever start.
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "serve", "--no-portmap", "--nfs-port", "0", "--mount-port", "0", rw, ro }, try std.fmt.allocPrint(arena, "znfsd: {s}: a second rule for {s} *; the first is in {s}\n", .{ ro, dir, rw }) },
+        .{ &.{ "serve", "--no-portmap", "--nfs-port", "0", "--mount-port", "0", "--map", "art:501=1000", "--map", "art:502=1000" }, "znfsd: --map art:502=1000: map art maps 1000 a second time; the first is in --map art:501=1000\n" },
+        .{ &.{ "serve", "--no-portmap", "--nfs-port", "0", "--mount-port", "0", "--map", "art:65534=", "--map", "art:65533=" }, "znfsd: --map art:65533=: a second anon for map art; the first is in --map art:65534=\n" },
+    };
+    for (cases) |c| {
+        var err: Io.Writer.Allocating = .init(arena);
+        const invocation = try cli.parse(arena, c[0]);
+        try testing.expectEqual(2, try serve(io, testing.allocator, arena, invocation, &state, config_path, null, &err.writer));
+        try testing.expectEqualStrings(c[1], err.written());
+    }
     try testing.expectEqual(1, try state.advance(&why));
 }
 

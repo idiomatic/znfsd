@@ -85,7 +85,8 @@ pub const Entry = union(Keyword) {
 };
 
 pub const Line = struct {
-    /// Where it was read, from 1; 0 for a line added since.
+    /// Where it was read, from 1; 0 for a line added since; for `serve`'s
+    /// ephemeral entries, its argument's place, from 1.
     number: usize,
     /// As read, while unchanged.
     text: ?[]const u8,
@@ -551,17 +552,44 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) !Parsed {
         };
         try c.lines.append(arena, .{ .number = number, .text = raw, .entry = parsed.entry, .comment = parsed.comment });
     }
-    try check(arena, &c, &problems);
-    if (problems.items.len > 0) {
-        std.mem.sort(Problem, problems.items, {}, struct {
-            fn lessThan(_: void, a: Problem, b: Problem) bool {
-                return a.line < b.line;
-            }
-        }.lessThan);
-        return .{ .bad = problems.items };
-    }
+    try check(arena, &c, &problems, .file);
+    if (problems.items.len > 0) return .{ .bad = sorted(problems.items) };
     return .{ .ok = c };
 }
+
+/// Checks entries given as arguments, each line's number its argument's
+/// place in `arguments`, from 1, as `parse` checks a file's lines, but for
+/// maps named, which a file may hold.
+pub fn checkArguments(arena: std.mem.Allocator, c: *const Config, arguments: []const []const u8) ![]const Problem {
+    var problems: std.ArrayList(Problem) = .empty;
+    try check(arena, c, &problems, .{ .arguments = arguments });
+    return sorted(problems.items);
+}
+
+fn sorted(problems: []Problem) []Problem {
+    std.mem.sort(Problem, problems, {}, struct {
+        fn lessThan(_: void, a: Problem, b: Problem) bool {
+            return a.line < b.line;
+        }
+    }.lessThan);
+    return problems;
+}
+
+/// Where checked entries came from, for naming an earlier one.
+const Origin = union(enum) {
+    /// A file's lines.
+    file,
+    /// Arguments, as given.
+    arguments: []const []const u8,
+
+    /// "on line N", or "in ARGUMENT".
+    fn first(o: Origin, arena: std.mem.Allocator, number: usize) ![]const u8 {
+        return switch (o) {
+            .file => std.fmt.allocPrint(arena, "on line {d}", .{number}),
+            .arguments => |a| std.fmt.allocPrint(arena, "in {s}", .{a[number - 1]}),
+        };
+    }
+};
 
 /// What's wrong with a line, once `error.Bad` says something is.
 const Why = struct {
@@ -634,7 +662,7 @@ fn member(why: *Why, text: []const u8) error{ Bad, OutOfMemory }!Member {
 /// and rules naming maps the file lacks. Each line is checked against the
 /// first line holding each of its keys, kept in hash maps, so a file's
 /// lines aren't compared pairwise.
-fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Problem)) !void {
+fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Problem), origin: Origin) !void {
     // The first line of each rule's path and client, map's anon, and map
     // entry's name and REMOTE, and the maps' names; sized first, as the
     // arena keeps what a growing map leaves behind.
@@ -663,13 +691,13 @@ fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Pr
             .@"export" => |r| {
                 const first = rules.getOrPutAssumeCapacity(.{ .path = r.path, .client = r.client.key });
                 if (first.found_existing) {
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is on line {d}", .{ r.path, r.client.key, first.value_ptr.* }) });
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is {s}", .{ r.path, r.client.key, try origin.first(arena, first.value_ptr.*) }) });
                 } else first.value_ptr.* = l.number;
             },
             .map => |m| if (m.remotes.items.len == 0) {
                 const first = anons.getOrPutAssumeCapacity(m.name);
                 if (first.found_existing) {
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is on line {d}", .{ m.name, first.value_ptr.* }) });
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is {s}", .{ m.name, try origin.first(arena, first.value_ptr.*) }) });
                 } else first.value_ptr.* = l.number;
             } else {
                 // The first earlier line sharing a REMOTE, and the first of
@@ -683,7 +711,7 @@ fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Pr
                     var buf: [32]u8 = undefined;
                     var w: Io.Writer = .fixed(&buf);
                     t.remote.format(&w) catch {};
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is on line {d}", .{ m.name, w.buffered(), t.line }) });
+                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is {s}", .{ m.name, w.buffered(), try origin.first(arena, t.line) }) });
                 }
                 // Recorded after checking, so only earlier lines count.
                 for (m.remotes.items) |r| {
@@ -696,7 +724,7 @@ fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Pr
         // A stored rule may name only a stored map: one naming a running
         // daemon's `--map` would keep the next start without it from
         // serving, and treating it as unmapped would pass IDs through.
-        if (e == .@"export") if (e.@"export".options.map) |m| if (!maps.contains(m)) {
+        if (origin == .file and e == .@"export") if (e.@"export".options.map) |m| if (!maps.contains(m)) {
             try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map={s}: no map {s} in this file", .{ m, m }) });
         };
     }
