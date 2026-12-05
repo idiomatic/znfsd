@@ -139,7 +139,7 @@ pub const Mount = struct {
     /// MNT's error status, for observers; the other procedures have none.
     fn failure(call: rpc.Call, results: []const u8) ?[]const u8 {
         if (call.proc != @backingInt(Proc.mnt) or results.len < 4) return null;
-        return @import("nfs.zig").statusName(Status, std.mem.readInt(u32, results[0..4], .big));
+        return server.statusName(Status, std.mem.readInt(u32, results[0..4], .big));
     }
 
     pub fn program(m: *Mount) server.Program {

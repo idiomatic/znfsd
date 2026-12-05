@@ -58,13 +58,6 @@ pub const Proc = enum(u32) {
     _,
 };
 
-/// The name of a failing status of `S`, else null.
-pub fn statusName(comptime S: type, code: u32) ?[]const u8 {
-    if (code == 0) return null;
-    const s = std.enums.fromInt(S, code) orelse return "unknown status";
-    return @tagName(s);
-}
-
 pub const Status = enum(u32) {
     ok = 0,
     perm = 1,
@@ -194,7 +187,7 @@ pub const Nfs = struct {
     /// The error status a reply's results begin with, for observers.
     fn failure(call: rpc.Call, results: []const u8) ?[]const u8 {
         if (call.proc == @backingInt(Proc.null) or results.len < 4) return null;
-        return statusName(Status, std.mem.readInt(u32, results[0..4], .big));
+        return server.statusName(Status, std.mem.readInt(u32, results[0..4], .big));
     }
 
     pub fn program(n: *Nfs) server.Program {
@@ -3346,4 +3339,73 @@ test "handles to files on a file system mounted in an export outlive the server"
     defer r.files.deinit();
     try testing.expectEqual(Status.ok, try r.getattr(&f, hal));
     try testing.expectEqual(Status.ok, try r.getattr(&f, dir));
+}
+
+test "a connection the embedder accepted carries MOUNT and NFS" {
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "share");
+    var buf: [sys.max_path]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
+    defer testing.allocator.free(root);
+    const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{ .squash = .none } }};
+    const table: exports.Table = .{ .rules = &rules };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var mounter: mount.Mount = .init(testing.allocator, &table, &files);
+    defer mounter.deinit();
+    var nfs: Nfs = .init(testing.allocator, &table, &files, "znfsd-t\x00".*);
+
+    const programs = [_]server.Program{ mounter.program(), nfs.program() };
+    var fds: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var pair: [2]net.Stream = undefined;
+    for (&pair, fds) |*s, fd| s.* = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .unspecified(0) } } };
+    defer pair[1].close(io);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, server.serveConnection, .{ io, testing.allocator, &programs, pair[0], .{} });
+
+    var cred_buf: [64]u8 = undefined;
+    var cw: Io.Writer = .fixed(&cred_buf);
+    const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "perihelion", .uid = std.c.getuid(), .gid = std.c.getgid() };
+    try auth.encode(.init(&cw));
+    var write_buf: [1024]u8 = undefined;
+    var writer = pair[1].writer(io, &write_buf);
+    var read_buf: [1024]u8 = undefined;
+    var reader = pair[1].reader(io, &read_buf);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+
+    // MNT, then GETATTR on the handle it returns, over the one connection.
+    var aw: Io.Writer = .fixed(&args_buf);
+    try xdr.Encoder.init(&aw).string(root);
+    try sendTestCall(&writer.interface, 1, mount.prog, 1, cw.buffered(), aw.buffered());
+    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+    var d: xdr.Decoder = .init(reply.items[24..]);
+    try testing.expectEqual(0, try d.u32_());
+    const handle = try d.opaque_(64);
+
+    aw = .fixed(&args_buf);
+    try xdr.Encoder.init(&aw).opaque_(handle);
+    try sendTestCall(&writer.interface, 2, prog, 1, cw.buffered(), aw.buffered());
+    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+    try testing.expectEqual(2, std.mem.readInt(u32, reply.items[0..4], .big));
+    try testing.expectEqual(0, std.mem.readInt(u32, reply.items[20..24], .big));
+    d = .init(reply.items[24..]);
+    try testing.expectEqual(0, try d.u32_()); // NFS3_OK
+    try testing.expectEqual(2, try d.u32_()); // NF3DIR
+}
+
+fn sendTestCall(w: *Io.Writer, xid: u32, program: u32, proc: u32, cred: []const u8, args: []const u8) !void {
+    var buf: [2048]u8 = undefined;
+    var cw: Io.Writer = .fixed(&buf);
+    const call: rpc.Call = .{ .xid = xid, .prog = program, .vers = 3, .proc = proc, .cred = .{ .flavor = .sys, .body = cred }, .verf = .none, .args = args };
+    try call.encode(.init(&cw));
+    try rpc.record.write(w, cw.buffered());
+    try w.flush();
 }

@@ -26,6 +26,44 @@ All of it is built, except what's marked planned: matching clients by host name 
 * **libnfsd** implements the protocols and server logic. It has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, and state-storage hooks.
 * **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, and serves the control socket. Its `portmap` command, for hosts without `rpcbind`, is another, separate process: libnfsd's `portmap.Server` served by `service.Portmapper`, with none of the daemon's files or socket.
 
+## Module dependencies
+
+Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving, then the programs (MOUNT, NFS, NSM, NLM), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
+
+<!-- layering: one line per file, `COMPONENT/FILE: IMPORTS`, each import above it -->
+```text
+libnfsd/xdr:
+libnfsd/sys:
+libnfsd/quota:
+libnfsd/rpc: xdr
+libnfsd/exports: sys
+libnfsd/fh: sys
+libnfsd/locks: quota
+libnfsd/volumes: exports, sys
+libnfsd/files: exports, fh, sys, volumes
+libnfsd/server: quota, rpc, sys, xdr
+libnfsd/portmap: rpc, server, xdr
+libnfsd/service: portmap, rpc, server, xdr
+libnfsd/callback: portmap, rpc, server
+libnfsd/mount: exports, fh, files, quota, rpc, server, sys, xdr
+libnfsd/nfs: exports, fh, files, locks, mount, rpc, server, sys, xdr
+libnfsd/nsm: callback, quota, rpc, server, sys, xdr
+libnfsd/nlm: callback, exports, fh, files, locks, nfs, nsm, quota, rpc, server, sys, xdr
+libnfsd/fuzz: exports, fh, files, locks, mount, nfs, nlm, nsm, portmap, rpc, server, sys, xdr
+libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, volumes, xdr
+znfsd/cli:
+znfsd/durable: libnfsd
+znfsd/activity: libnfsd
+znfsd/control: libnfsd
+znfsd/config: libnfsd, durable
+znfsd/state: libnfsd, durable
+znfsd/ephemeral: libnfsd, config
+znfsd/commands: libnfsd, cli, config
+znfsd/daemon: libnfsd, activity, cli, commands, config, control, durable, ephemeral, state
+znfsd/portmapper: libnfsd, cli, daemon
+znfsd/main: libnfsd, activity, cli, commands, config, control, daemon, durable, ephemeral, portmapper, state
+```
+
 ## RPC programs
 
 | Program | Number | Version | Port |

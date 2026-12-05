@@ -214,7 +214,7 @@ pub const Nlm = struct {
         _ = d.opaque_(max_netobj) catch return null;
         const code = d.u32_() catch return null;
         if (code == @backingInt(Stat.blocked)) return null;
-        return @import("nfs.zig").statusName(Stat, code);
+        return server.statusName(Stat, code);
     }
 
     /// Starts the grace period after a restart, for clients to reclaim. It

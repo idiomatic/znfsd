@@ -61,6 +61,24 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
+    // ARCHITECTURE.md's module dependencies, checked against the sources.
+    const paths = b.addOptions();
+    paths.addOptionPathUntracked("root", b.path("."));
+    const layering = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/layering.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "paths", .module = paths.createModule() }},
+        }),
+        .filters = filters,
+    });
+    const run_layering = b.addRunArtifact(layering);
+    // It reads the sources and ARCHITECTURE.md, which the compiler doesn't
+    // see as its inputs.
+    run_layering.has_side_effects = true;
+    test_step.dependOn(&run_layering.step);
+
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.

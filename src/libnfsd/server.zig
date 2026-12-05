@@ -11,6 +11,14 @@ const sys = @import("sys.zig");
 
 const log = std.log.scoped(.libnfsd);
 
+/// The name of a failing status of `S`, else null: a program's
+/// `failure`, for observers.
+pub fn statusName(comptime S: type, code: u32) ?[]const u8 {
+    if (code == 0) return null;
+    const s = std.enums.fromInt(S, code) orelse return "unknown status";
+    return @tagName(s);
+}
+
 /// Largest UDP datagram.
 pub const max_datagram = 65535;
 
@@ -1396,74 +1404,4 @@ test "listeners sharing a pool share its connection cap" {
     }
     try testing.expectEqual(28, replies[0]);
     try testing.expectEqual(null, replies[1]);
-}
-
-test "a connection the embedder accepted carries MOUNT and NFS" {
-    const io = testing.io;
-    const exports = @import("exports.zig");
-    const files_mod = @import("files.zig");
-    const mount_mod = @import("mount.zig");
-    const nfs_mod = @import("nfs.zig");
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "share");
-    var buf: [sys.max_path]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &buf);
-    const root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
-    defer testing.allocator.free(root);
-    const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{ .squash = .none } }};
-    const table: exports.Table = .{ .rules = &rules };
-    var files: files_mod.Files = .init(testing.allocator);
-    defer files.deinit();
-    var mount: mount_mod.Mount = .init(testing.allocator, &table, &files);
-    defer mount.deinit();
-    var nfs: nfs_mod.Nfs = .init(testing.allocator, &table, &files, "znfsd-t\x00".*);
-
-    const programs = [_]Program{ mount.program(), nfs.program() };
-    const pair = try testPair();
-    defer pair[1].close(io);
-    var group: Io.Group = .init;
-    defer group.cancel(io);
-    try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], .{} });
-
-    var cred_buf: [64]u8 = undefined;
-    var cw: Io.Writer = .fixed(&cred_buf);
-    const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "perihelion", .uid = std.c.getuid(), .gid = std.c.getgid() };
-    try auth.encode(.init(&cw));
-    var write_buf: [1024]u8 = undefined;
-    var writer = pair[1].writer(io, &write_buf);
-    var read_buf: [1024]u8 = undefined;
-    var reader = pair[1].reader(io, &read_buf);
-    var reply: std.ArrayList(u8) = .empty;
-    defer reply.deinit(testing.allocator);
-    var args_buf: [sys.max_path + 8]u8 = undefined;
-
-    // MNT, then GETATTR on the handle it returns, over the one connection.
-    var aw: Io.Writer = .fixed(&args_buf);
-    try xdr.Encoder.init(&aw).string(root);
-    try sendCall(&writer.interface, 1, mount_mod.prog, 1, cw.buffered(), aw.buffered());
-    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
-    var d: xdr.Decoder = .init(reply.items[24..]);
-    try testing.expectEqual(0, try d.u32_());
-    const handle = try d.opaque_(64);
-
-    aw = .fixed(&args_buf);
-    try xdr.Encoder.init(&aw).opaque_(handle);
-    try sendCall(&writer.interface, 2, nfs_mod.prog, 1, cw.buffered(), aw.buffered());
-    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
-    try testing.expectEqual(2, std.mem.readInt(u32, reply.items[0..4], .big));
-    try testing.expectEqual(0, std.mem.readInt(u32, reply.items[20..24], .big));
-    d = .init(reply.items[24..]);
-    try testing.expectEqual(0, try d.u32_()); // NFS3_OK
-    try testing.expectEqual(2, try d.u32_()); // NF3DIR
-}
-
-fn sendCall(w: *Io.Writer, xid: u32, prog: u32, proc: u32, cred: []const u8, args: []const u8) !void {
-    var buf: [2048]u8 = undefined;
-    var cw: Io.Writer = .fixed(&buf);
-    const call: rpc.Call = .{ .xid = xid, .prog = prog, .vers = 3, .proc = proc, .cred = .{ .flavor = .sys, .body = cred }, .verf = .none, .args = args };
-    try call.encode(.init(&cw));
-    try rpc.record.write(w, cw.buffered());
-    try w.flush();
 }

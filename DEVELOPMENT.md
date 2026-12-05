@@ -33,6 +33,7 @@ Each covers only what changed since the commit it last looked at.
 | --- | --- |
 | [src/libnfsd/](src/libnfsd) | Embeddable server: RPC, XDR, NFS v3, MOUNT, NLM, NSM, portmapper, limits, and state-storage hooks; file-system calls in [sys.zig](src/libnfsd/sys.zig), fuzzing in [fuzz.zig](src/libnfsd/fuzz.zig); [guide](src/libnfsd/README.md) |
 | [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), ephemeral exports ([ephemeral.zig](src/znfsd/ephemeral.zig)), the config file ([config.zig](src/znfsd/config.zig)), atomic file replacement ([durable.zig](src/znfsd/durable.zig)), the state file ([state.zig](src/znfsd/state.zig)), commands ([commands.zig](src/znfsd/commands.zig)), the control socket ([control.zig](src/znfsd/control.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), `znfsd portmap` ([portmapper.zig](src/znfsd/portmapper.zig)), and activity for `znfsd activity` ([activity.zig](src/znfsd/activity.zig)) |
+| [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, run by `zig build test` |
 | [tools/perf/](tools/perf/README.md) | Performance baseline scripts, for VMs; see its [README.md](tools/perf/README.md) |
 | [tools/crash/](tools/crash/README.md) | Crash-consistency scripts, for VMs; see its [README.md](tools/crash/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical |

@@ -170,6 +170,7 @@ NFS v3 server daemon with few options and sensible defaults.
 ## Code
 
 * **Language:** Zig 0.17+
+* **Layering:** modules depend one way, znfsd on libnfsd and never the reverse, each file importing only those listed above it in [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s list, tests' imports included; [layering.zig](src/layering.zig) fails `zig build test` on any other edge
 * **I/O:** through `std.Io`; libnfsd takes an `Io` from its embedder
 * **Identity belongs to the OS thread:** libnfsd needs an `Io` that runs a task acting as a caller on one thread with no other task interleaved there; it waits on nothing while acting except as the server (pausing, then resuming, around the wait), and starts no task while acting (asserted)
 * **libc:** linked; file-system and identity calls `std.Io` lacks go through `std.c` and `std.posix`, or Linux system calls directly where libc's would act process-wide or don't exist
