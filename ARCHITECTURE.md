@@ -1,32 +1,104 @@
-# Architecture
+# znfsd architecture
 
-How znfsd is put together. [AGENTS.md](AGENTS.md) is the specification; [DEVELOPMENT.md](DEVELOPMENT.md) covers the workflow.
+znfsd is an NFS v3 server for Linux and macOS hosts, written in Zig, serving macOS, Linux, and Windows clients. One library, libnfsd, holds the protocols (NFS, MOUNT, NLM, NSM, and a portmapper); znfsd is its CLI daemon, over a config file and a state file.
 
-All of it is built, except what's marked planned: matching clients by host name ([DEVELOPMENT.md](DEVELOPMENT.md)).
+This document covers how it works: processes and tasks, each module's job, the data between them, and the reasons behind them. The rules are in [AGENTS.md](AGENTS.md), which cites this document by section (§); plans and findings are in [DEVELOPMENT.md](DEVELOPMENT.md). "RFC 1813 §x" refers to [NFS v3's specification](docs/specifications/rfc1813.txt).
 
-## Components
+---
+
+## 1. Goals and constraints
+
+| Goal | Consequence for the design |
+| --- | --- |
+| Few options, sensible defaults | Every export is sync, crossmnt, no subtree check, and AUTH_SYS; ports are fixed; a rule has two options (`rw`/`ro`, `squash`) and an optional map. |
+| Embeddable | libnfsd has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, state-storage hooks, and, if it likes, connections it accepted itself. |
+| Untrusted networks | Every parser is bounded and fuzzed ([SECURITY.md](SECURITY.md)); everything a host can grow is capped per address and in all (§4, §8); strangers learn nothing (§5). |
+| Confinement | Files are reached through descriptors that follow no symbolic link in any component, and handles resolve only within their export (§5, §7). |
+| Recovery | Handles survive renames, restarts, and device renumbering (§7); locks recover through NSM's notices and a grace period (§8); stored state is replaced atomically (§10). |
+| Linux and macOS hosts | File-system and identity calls go through one thin layer, [sys.zig](src/libnfsd/sys.zig), with per-OS branches (§14). |
+
+### Non-goals
+
+Left out to keep the server small; each is a decision in [AGENTS.md](AGENTS.md).
+
+- **NFS v4.** Deferred, supported by design.
+- **Kerberos (RPCSEC_GSS).** AUTH_SYS only; export rules decide which hosts' claims to trust.
+- **Host-wide locking.** NLM locks coordinate NFS clients with each other, not with processes on the server, since one server process can't hold host locks for many owners.
+- **A portmapper inside `serve`.** `znfsd portmap` is a process apart (§4).
+- **Stored mount records and file-handle paths.** Both live in memory; no client depends on DUMP's list, and handles are found again without stored paths (§7).
+- **A web server in the daemon.** A web admin, deferred, would be a separate process ([DEVELOPMENT.md](DEVELOPMENT.md#web-admin)).
+
+---
+
+## 2. Process overview
+
+![Process overview: znfsd serve with its listeners, programs, and files; the CLI through the control socket; and the portmapper](docs/images/process-overview.svg)
+
+`serve` ([daemon.zig](src/znfsd/daemon.zig)) reads the config and state files, claims the control socket (§11), increments the NSM state number, and starts libnfsd's service ([service.zig](src/libnfsd/service.zig)): a TCP and a UDP listener per program at each `--bind` address, registered with the host's portmapper. Once every service is bound and registered (`Config.after_bind`), it drops to `--run-as`'s user if given (§9) and sends restart notices (§8). It serves until `stop`, SIGINT, or SIGTERM; SIGHUP rereads the config file.
+
+Other commands either edit the config file themselves or, when the daemon runs, send their words through the control socket, where the daemon runs the same code and puts the result in force (§11). `znfsd portmap` is a process of its own, for hosts without `rpcbind`: libnfsd's `portmap.Server` served by `service.Portmapper`, with none of the daemon's files or socket.
+
+Clients' calls reach libnfsd's dispatcher ([server.zig](src/libnfsd/server.zig)), which hands each to its program ([nfs.zig](src/libnfsd/nfs.zig), [mount.zig](src/libnfsd/mount.zig), [nlm.zig](src/libnfsd/nlm.zig), [nsm.zig](src/libnfsd/nsm.zig)); file access goes through [files.zig](src/libnfsd/files.zig) and [sys.zig](src/libnfsd/sys.zig). The server also calls clients: their portmappers, NLM's `_RES` and GRANTED_MSG callbacks, and NSM's SM_NOTIFY ([callback.zig](src/libnfsd/callback.zig)).
+
+---
+
+## 3. Source layout
 
 ```
-            clients (macOS, Linux, Windows)
-                        │ ONC RPC over TCP and UDP
-┌───────────────────────▼──────────────────────────┐
-│ libnfsd                                          │
-│   RPC/XDR ─► portmapper   NFS v3   MOUNT v3      │
-│              NLM v4       NSM v1                 │
-│   exports · maps · file handles · locks          │
-│   state-storage hooks                            │
-└──────▲─────────────────────────────▲─────────────┘
-       │ std.Io                      │ hooks
-┌──────┴─────────────────────────────┴─────────────┐
-│ znfsd                                            │
-│   CLI · config and state files · control socket  │
-└──────────────────────────────────────────────────┘
+build.zig            build, test, check, torture steps
+build.zig.zon        the version
+examples/znfsd.conf  an annotated config file
+src/
+  layering.zig       holds imports to the list below
+  libnfsd/
+    README.md        the embedding guide
+    root.zig         libnfsd's public API
+    xdr.zig          XDR encoding (RFC 4506)
+    rpc.zig          ONC RPC, AUTH_SYS, records
+    wire.zig         XDR and RPC alone, for znfst
+    sys.zig          file-system calls through libc
+    quota.zig        per-address and total limits
+    exports.zig      rules, clients, groups, maps
+    fh.zig           the file-handle format
+    volumes.zig      file systems by stable ID
+    files.zig        handles to files and back
+    locks.zig        POSIX byte-range locks
+    server.zig       dispatch over TCP and UDP
+    portmap.zig      portmapper server and client
+    service.zig      listeners and registrations
+    callback.zig     calls to clients' programs
+    mount.zig        MOUNT v1 to v3
+    nfs.zig          NFS v3
+    nsm.zig          NSM (statd)
+    nlm.zig          NLM v4 (lockd)
+    fuzz.zig         fuzz targets
+  znfsd/
+    main.zig         global flags, run a command
+    cli.zig          argument parsing
+    usage.txt        help output
+    durable.zig      whole-file atomic replacement
+    config.zig       the config file
+    state.zig        the state file
+    ephemeral.zig    serve's ephemeral entries
+    commands.zig     export, group, map
+    control.zig      the control socket
+    activity.zig     activity for znfsd activity
+    daemon.zig       serve
+    portmapper.zig   znfsd portmap
+test/
+  torture/           znfst, the protocol test client
+  interop/           Linux's client against znfsd
+tools/
+  perf/, crash/      performance and crash scripts
+docs/
+  specifications/    the specifications followed
+  images/            figures for this document
+.github/
+  workflows/ci.yml   CI and releases
+  dist.sh, zig.sh    archives; a pinned Zig
 ```
 
-* **libnfsd** implements the protocols and server logic. It has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, and state-storage hooks.
-* **znfsd** is one embedder: it parses the command line, reads and edits its config file, implements the hooks with its state file, and serves the control socket. Its `portmap` command, for hosts without `rpcbind`, is another, separate process: libnfsd's `portmap.Server` served by `service.Portmapper`, with none of the daemon's files or socket.
-
-## Module dependencies
+### Module dependencies
 
 Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving, then the programs (MOUNT, NFS, NSM, NLM), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees; `build_options`, the version from [build.zig](build.zig), imports nothing and isn't listed. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
 
@@ -65,7 +137,11 @@ znfsd/portmapper: libnfsd, cli, daemon
 znfsd/main: libnfsd, activity, cli, commands, config, control, daemon, durable, ephemeral, portmapper, state
 ```
 
-## RPC programs
+---
+
+## 4. RPC serving: [server.zig](src/libnfsd/server.zig), [service.zig](src/libnfsd/service.zig)
+
+### Programs and ports
 
 | Program | Number | Version | Port |
 | --- | --- | --- | --- |
@@ -75,69 +151,290 @@ znfsd/main: libnfsd, activity, cli, commands, config, control, daemon, durable, 
 | NLM | 100021 | 4 | 32803 |
 | NSM | 100024 | 1 | 32765 |
 
-Each program listens on TCP and UDP at every `--bind` address. When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. At startup, znfsd probes port 111; on macOS, it first connects to `/var/run/portmap.socket`, which makes launchd start the on-demand `rpcbind`, and retries for up to 15 seconds: launchd waits 10 seconds before relaunching a daemon that recently ran, and until `rpcbind` binds, pings fail at once rather than time out. It exits when idle, but stays while it holds registrations. If a portmapper answers, znfsd registers with it, and unregisters at exit; otherwise it exits, naming `znfsd portmap`. `serve` never runs a portmapper itself, so it never holds port 111, a restart of it doesn't take every other program's registrations down with its portmapper, and one `serve` serves the same way as root or not. `znfsd portmap` probes the same way before binding, and refuses to start where one answers; its table, in memory, takes SET and UNSET only from loopback, at most 1024 mappings, so a DUMP fits its 64 KiB TCP records; its TCP connections count in the same limits as the daemon's. With `--no-portmap`, it skips the portmapper entirely and serves only NFS and MOUNT on their fixed ports. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services.
+Each program listens on TCP and UDP at every `--bind` address. When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services.
 
-Embedders can also adopt connections they accepted themselves (vsock, say): `server.serveConnection` serves each with every program given, dispatched by program number, with no listener or portmapper.
+Embedders can also adopt connections they accepted themselves (vsock, say): `server.serveConnection` serves each with every program given, dispatched by program number, with no listener or portmapper. An adopted connection's address is unspecified, standing for other address families, and counts in no per-address limit.
 
-## Requests
+### The portmapper
 
-1. A record arrives: a datagram, or a record-marked TCP fragment sequence. A TCP connection's reader takes one of 16 slots per record and answers it in a task of its own, so a slow call doesn't hold up the rest; each reply is written whole, under a lock, as its call finishes, so replies may go out of order, matched by XID. With every slot busy, the reader waits. A record's buffer grows as its bytes arrive, at most doubling them, and its reply's is taken once it's read, as large as the program bounds the call's results (NFS's are 1 KiB, plus the data READ, READDIR, and READDIRPLUS ask for, or READLINK's path; programs without a bound get a whole record), so announcing a large record costs nothing and a GETATTR holds 1 KiB, not a megabyte; READ reads file data straight into its reply buffer, after the fields before it, so the data is copied once, from the file; both come from a process-wide budget (256 MiB, 64 MiB per address), waiting for room, and are freed when the call ends; only record buffers of 4 KiB or less are kept for the next. A call waits only while some call not waiting holds room, which it will free, so calls can't all wait on each other. A reply that takes over `write_timeout` (2 minutes) to write, as when the peer stops reading, closes the connection, as do 30 s (`record_timeout`) without the next bytes of a record part read, or of a new connection's first, and 6 minutes (`idle_timeout`) with no call in flight and no bytes arriving, as Linux's server does; clients reconnect. Connections, accepted or adopted, share a cap of 1024, of half the soft descriptor limit, which znfsd raises to the hard limit at start, and of 128 per address (IPv6 per /64); while descriptors or memory run out, accepting backs off, up to a second at a time, rather than spin.
+At startup, znfsd probes port 111 at `127.0.0.1`; on macOS, it first connects to `/var/run/portmap.socket`, which makes launchd start the on-demand `rpcbind`, and retries for up to 15 seconds: launchd waits 10 seconds before relaunching a daemon that recently ran, and until `rpcbind` binds, pings fail at once rather than time out. `rpcbind` exits when idle, but stays while it holds registrations. If a portmapper answers, znfsd registers with it, and unregisters at exit; otherwise it exits, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`. With `--no-portmap`, it skips the portmapper entirely and serves only NFS and MOUNT on their fixed ports.
+
+`serve` never runs a portmapper itself, so it never holds port 111, a restart of it doesn't take every other program's registrations down with its portmapper, and one `serve` serves the same way as root or not. `znfsd portmap` probes the same way before binding (waking macOS's `rpcbind` for 111), and refuses to start where one answers, as two would split registrations. Its table, in memory only, takes SET and UNSET only from loopback, at most 1024 mappings, so a DUMP fits its 64 KiB TCP records; it maps itself, as `rpcbind` does; its TCP connections count in the same limits as the daemon's. With `--run-as USER`, it drops root once its ports are bound. A restarted `znfsd portmap` has forgotten `serve`'s registrations; `rpcbind` keeps them only with `-w`, and a warm start would need a file of its own.
+
+Calls the server makes (portmapper queries and registrations, NLM and NSM callbacks) carry random XIDs, and count replies only from the address called.
+
+### Requests
+
+1. A record arrives: a datagram, or a record-marked TCP fragment sequence. A TCP connection's reader takes one of 16 slots per record and answers it in a task of its own, so a slow call doesn't hold up the rest; each reply is written whole, under a lock, as its call finishes, so replies may go out of order, matched by XID. With every slot busy, the reader waits.
 2. XDR decodes the RPC call header; the program, version, and procedure select a handler.
-3. AUTH_SYS credentials pass through squash and the matching rule's map, yielding host IDs.
-4. The handler resolves file handles, checks access against the export rule, performs the operation, and encodes the reply, mapping host IDs back to client IDs.
+3. AUTH_SYS credentials pass through squash and the matching rule's map, yielding host IDs (§5).
+4. The handler resolves file handles (§7), checks access against the export rule, performs the operation, and encodes the reply, mapping host IDs back to client IDs.
 
-Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file, as Linux's kernel server does for `sync` exports. Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory, and a new file or directory, before the reply, as [RFC 1813](docs/specifications/rfc1813.txt) §1.6 requires; a new link, device, or FIFO, which can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the caller may lack read permission), reaches storage with its directory's sync. SETATTR syncs the file or directory it changed too, as Linux's server does, opening a file as COMMIT does and a directory the caller can't read as the server; a link, device, or FIFO it changed, through its file system (`syncfs` on Linux), as a directory left unchanged carries nothing with its own sync. The write verifier changes at each start, so clients resend whatever a restart may have lost.
+Every attribute in a reply goes through one function that maps owners back to client IDs and folds the file system into the fileid (§7); the encoders accept nothing else, so no reply, failure or not, can carry host owners.
 
-Every attribute in a reply goes through one function that maps owners back to client IDs and folds the file system into the fileid; the encoders accept nothing else, so no reply, failure or not, can carry host owners.
+### Call buffers
+
+A record's buffer grows as its bytes arrive, at most doubling them, so announcing a large record costs nothing. Its reply's is taken once the record is read, as large as the program bounds the call's results (NFS's are 1 KiB, plus the data READ, READDIR, and READDIRPLUS ask for, or READLINK's path; programs without a bound get a whole record), so a GETATTR holds 1 KiB, not a megabyte. READ reads file data straight into its reply buffer, after the fields before it, so the data is copied once, from the file. Both are held only while the call runs, and come from a process-wide budget (256 MiB, 64 MiB per address), waiting for room; only record buffers of 4 KiB or less are kept for the next. A call waits only while some call not waiting holds room, which it will free, so calls can't all wait on each other.
+
+### Connections and timeouts
+
+A reply that takes over `write_timeout` (2 minutes) to write, as when the peer stops reading, closes the connection, as do 30 s (`record_timeout`) without the next bytes of a record part read, or of a new connection's first, and 6 minutes (`idle_timeout`) with no call in flight and no bytes arriving, as Linux's server does; clients reconnect. Connections, accepted or adopted, share a cap of 1024, of half the soft descriptor limit, which znfsd raises to the hard limit at start, and of 128 per address; while descriptors or memory run out, accepting backs off, up to a second at a time, rather than spin.
+
+Per-address limits count IPv6 by /64 and IPv4-mapped addresses as IPv4. Many addresses can still fill the caps: 8 at 128 each, or 8 IPv6 /64s, of which one /48 has 65536, each sending a call and idling 6 minutes; and bytes trickled under 30 s apart hold the budget. Telling admitted hosts from strangers there would need export knowledge the server layer, serving any program, lacks. Over UDP a source address can be forged, so what's keyed by address (lock owners, SM_NOTIFY and FREE_ALL releases, UNLOCK, quotas) holds only as far as the network stops spoofing; that's inherent to AUTH_SYS over UDP.
+
+---
+
+## 5. Exports, access, and maps: [exports.zig](src/libnfsd/exports.zig), [mount.zig](src/libnfsd/mount.zig)
+
+### Export rules
+
+A rule is (path, client, options). Stored rules come from the hooks; ephemeral rules from `serve` arguments overlay them by (path, client), and ephemeral groups and maps overlay stored ones by name. For each request, the most specific matching client wins, among the rules of the longest exported path holding the file. CLIENT keys are stored canonical, as `Client.format` writes them, CIDRs with their host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or group member.
+
+Paths in the cache spell export roots as their rules do: wherever a path is built from a name (MNT, LOOKUP, READDIRPLUS, creation), an entry whose device and inode are an export root's, statted fresh, takes the rule's path, so a case-insensitive file system's other spellings can't put a nested export under its parent's rules. Names filter first (a root's name must equal the entry's ignoring ASCII case, unless either isn't ASCII), so the stats are rare. Since paths decide exports, clients can't move or remove an export root, or a directory holding one, or put a file in a root's place.
+
+Host and `*.domain` clients need the caller's name, to be found by forward-confirmed reverse DNS and cached; until that's built, no caller has a name, so those rules would match no one, and new ones are refused.
+
+### MOUNT
+
+MNT answers ACCES to strangers (hosts no rule covers) before resolving anything, as NFS does for any handle of theirs. For others, the requested path is resolved with `realpath` and must then lie inside an export admitting the caller. Since `realpath` runs as the server and follows links, MNT's other statuses (NOENT, NOTDIR) come only from a link-free stat of a path inside such an export; anything else is ACCES, so MNT can't probe what exists elsewhere. Dirpaths past MNTPATHLEN (1024) are GARBAGE_ARGS, as MOUNT's protocol bounds them.
+
+MOUNT's EXPORT lists only the exports admitting the caller, each with the client of the rule it gets, and DUMP only the caller's own mounts, so `showmount` tells no host of others' rules or mounts. Mount records hold MNT's canonical paths; UMNT canonicalizes too (to find MNT's record), else trims trailing slashes. They live only in memory (znfsd sets no `mount.Store`), as no client depends on DUMP's list, which RFC 1813 §5.2.2 lets go stale, so `mount list` and DUMP show this run's mounts. They're limited as locks are (§8): 256 per address and 16384 in all, the last 2048 kept for addresses with under 16; past them, MNT of a path the host hasn't recorded answers SERVERFAULT, a server-side want, since ACCES would send an administrator to the export rules. Records an embedder restores at startup are exempt, and DUMP sends as many as fit.
+
+### Confinement
 
 Files are reached through descriptors, never bare paths: a handle's cached path is opened refusing symbolic links in every component (`O_NOFOLLOW_ANY` on macOS, `openat2` with `RESOLVE_NO_SYMLINKS` on Linux) and its inode checked, then entries are changed relative to that descriptor (`openat`, `mkdirat`, `renameat`, and so on), so a client swapping a directory for a link can't redirect an operation outside its export. Metadata goes the same way: stats, link reads, and file-system queries (resolving a handle, LOOKUP, READLINK, FSSTAT, PATHCONF) go through the parent directory opened for search only (`O_PATH` on Linux, `O_SEARCH` on macOS) under the same no-links rule, and READDIRPLUS stats entries relative to the directory it reads. A renamed directory's cached descendants move with it.
 
-## Maps
+`realpath`, which Zig discourages ([#19353](https://github.com/ziglang/zig/issues/19353)), is used only where a path must be resolved as its giver named it: export paths once at startup, paths given to commands, UMNT's path, and MNT's requested path, only for callers some rule covers.
+
+### Maps
 
 A map is a list of entries, each a host ID (`[UID][:GID]`) and the client IDs that act as it, or with none, the map's anon. Each rule names at most one. In a request, the caller's UID, GID, and supplementary GIDs each become their mapped host ID, else the anon's, else themselves; squashed callers become the anon, else the host's `nobody`. In replies, owners become the first client ID mapped to them; owners a client sets (SETATTR, and the attributes of CREATE, MKDIR, SYMLINK, and MKNOD) are mapped like callers. Stored maps keep host IDs as numbers, names resolved when an entry is added.
 
-## Export rules
+A stored rule must name a stored map, not only a running daemon's `--map`, which the next start may lack; an ephemeral rule may name either. `map del` refuses to leave a map that stored rules, or the daemon's, name with no entries.
 
-A rule is (path, client, options). Stored rules come from the hooks; ephemeral rules from `serve` arguments overlay them by (path, client), and ephemeral groups and maps overlay stored ones by name. For each request, the most specific matching client wins, among the rules of the longest exported path holding the file. Paths in the cache spell export roots as their rules do: wherever a path is built from a name (MNT, LOOKUP, READDIRPLUS, creation), an entry whose device and inode are an export root's, statted fresh, takes the rule's path, so a case-insensitive file system's other spellings can't put a nested export under its parent's rules. Names filter first (a root's name must equal the entry's ignoring ASCII case, unless either isn't ASCII), so the stats are rare. Since paths decide exports, clients can't move or remove an export root, or a directory holding one, or put a file in a root's place. MOUNT's EXPORT lists only the exports admitting the caller, each with the client of the rule it gets, and DUMP only the caller's own mounts, so `showmount` tells no host of others' rules or mounts. Mount records are limited as locks are (below): 256 per address and 16384 in all, the last 2048 kept for addresses with under 16; past them, MNT of a path the host hasn't recorded answers SERVERFAULT, a server-side want, since ACCES would send an administrator to the export rules. Records an embedder restores at startup are exempt, and DUMP sends as many as fit. Host and `*.domain` clients need the caller's name, to be found by forward-confirmed reverse DNS and cached; until that's built, no caller has a name, so those rules match no one.
+---
 
-## File handles
+## 6. NFS procedures and sync: [nfs.zig](src/libnfsd/nfs.zig)
+
+### Sizes
+
+FSINFO's values are in [AGENTS.md](AGENTS.md). `wtpref` 64 KiB steers macOS past a stall, as macOS lowers any larger `wsize` to it; Linux takes it when `wsize` is unset, and gets `wsize=1048576` if it asks; Windows keeps 1 MiB. macOS clients write slowly with WRITEs past 128 KiB against any server, as their client holds each WRITE's 16 KiB mbuf clusters until the reply and sleeps seconds when its pool runs short; without `wsize`, macOS writes 32 KiB.
+
+### Writes
+
+Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file, as Linux's kernel server does for `sync` exports. WRITE's wcc has no pre-op attributes, as the handle's lookup isn't atomic with the write. The write verifier changes at each start, so clients resend whatever a restart may have lost.
+
+### Directory changes and new files
+
+Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory before the reply, RENAME both when they differ, as RFC 1813 §1.6 requires. CREATE and MKDIR sync the new file or directory first; MKDIR's is made owner-readable until its mode is set, so it opens. CREATE UNCHECKED of an existing file syncs only its truncation; a retransmitted EXCLUSIVE CREATE syncs its directory again. A new link, device, or FIFO, and LINK's file, can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the caller may lack read permission), so it reaches storage with its directory's sync, which journaling file systems carry.
+
+### Attribute changes
+
+SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; truncation alone syncs only the file. A file is opened as for COMMIT (owner override included, §9); a directory as the caller, else as the server, as only the sync needs it open; links, devices, FIFOs, and what neither can open, through their file system: `syncfs` on Linux, their directory's sync on macOS, which has none, as a directory left unchanged carries nothing with its own sync on Linux. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), so they need no open at all.
+
+---
+
+## 7. File handles: [fh.zig](src/libnfsd/fh.zig), [files.zig](src/libnfsd/files.zig), [volumes.zig](src/libnfsd/volumes.zig)
+
+### Format
 
 ```
 version │ kernel handle's type, flags, length │ export ID │ filesystem ID │ inode │ generation │ kernel handle
 ```
 
-Handles name a file without its path, so they survive renames; they're 64 bytes, NFS v3's most, the last 36 for the kernel's own handle. A file system is named by an ID from its UUID where it has one (Linux's `f_fsid` for ext4, Btrfs, ZFS, and F2FS, which derive it from theirs; XFS's by ioctl; macOS's volume UUID), else by its device number, so handles outlive reboots that renumber devices, as Btrfs does with each mount; IDs are worked out once per device and mount, and the first file system seen with one keeps it. Handles are distinct across file systems an export crosses into, but clients see one device per mount, so fileids are too: the inode on the export root's own file system, and elsewhere the inode XORed with bits from a hash of the file system's ID (its top bit set, so they can't meet the root's).
+Handles name a file without its path, so they survive renames; they're 64 bytes, NFS v3's most, zero-padded, the last 36 for the kernel's own handle. The format version is 2; version 1's handles went stale once. Nothing about handles is stored, so nothing about them must reach the disk before a reply.
 
-A handle's generation tells a file from a later one given its inode number. On Linux it's a hash of the birth time from `statx`, which reports no generation but needs no open; ext4 and XFS reuse a removed file's inode number at once, so without it a handle would reach the new file. Linux stamps new inodes from a coarse clock, of jiffy resolution, unless a fine-grained time was handed out since, so a file remade within one tick could keep the generation (not observed). `FS_IOC_GETVERSION` would tell them apart, but needs a file opened for reading, which LOOKUP and READDIRPLUS needn't open, devices and FIFOs can't safely, and callers may lack read permission for. On macOS it's 0: `st_gen` is reported to root only, so a root server acting as a caller would read 0 where it read the generation as itself, and APFS and HFS+ never reuse inode numbers anyway.
+### Filesystem IDs and fileids
 
-A handle resolves, always within its own export, in three steps. First, the last-known path, kept per export (so a file reached through two exports, by hard links, say, keeps each one's rules), recorded in memory by MNT, LOOKUP, READDIRPLUS, creation, and resolution, and moved by renames: used if the file there is still the handle's (filesystem ID, inode, and generation). Paths live in two generations of at most 65536 paths and 16 MiB each: those recorded or used go in the newer, and when it fills, the older is dropped, so clients can't grow the cache. Next, export roots are always recognized. Last, the kernel, as the server: on Linux, `open_by_handle_at` with the kernel's handle, taken by `name_to_handle_at` whenever a handle is made, through a directory of that file system (export roots and the mounts beneath them, found in `/proc/self/mountinfo` when a handle names a file system not yet seen, at most once a second), then the path the kernel gives the descriptor in `/proc/self/fd`; on macOS, `fsgetpath` with the volume's `f_fsid` and the inode. Either way, the path must lie in the handle's export and stat as the handle's file, and it becomes the last-known path. The kernel's handles are connectable where it offers them (Linux 6.13+), encoding the file's directory, since a plain handle to a file the kernel no longer caches opens with no path to check. `open_by_handle_at` needs `CAP_DAC_READ_SEARCH`, so only a root server without `--run-as` finds files this way on Linux, and others' clients look files up again after a restart; `fsgetpath` needs no privilege (as observed on macOS 27.2). Nothing about handles is stored, so nothing about them must reach the disk before a reply.
+A file system is named by an ID from its UUID where it has one, so handles outlive reboots that renumber devices, as Btrfs does with each mount, as Linux's nfsd's `uuid` fsids do: Linux's `f_fsid` for ext2, 3, and 4, Btrfs (each subvolume its own), ZFS, and F2FS, which derive it from their UUIDs; XFS's UUID (`FS_IOC_GETFSUUID`, hashed); macOS's volume UUID (`ATTR_VOL_UUID`, hashed); else the device number. IDs are worked out once per device and mount (Linux's unique mount ID, so a reused device number is told apart), for up to 4096 file systems, then afresh each time. The first file system seen with an ID keeps it; a later one with the same (a cloned disk image) gets its device number, so which of two keeps it follows the order they're seen, which a restart can change.
 
-## Locks and recovery
+Handles are distinct across file systems an export crosses into, but clients see one device per mount, so fileids are too: the inode on the export root's own file system, and elsewhere the inode XORed with bits from a hash of the file system's ID (its top bit set, so they can't meet the root's), the device number's until the ID is known, which finding the file makes it.
 
-NLM locks live only in memory, with POSIX byte-range semantics per owner (client host, by the name it gives and the address it calls from, process ID, and owner handle, so no host can pass for another); they coordinate NFS clients with each other, not with processes on the server, since one server process can't hold host locks for many owners. Linux clients use NLM's synchronous procedures; macOS clients use the `_MSG` ones, whose results go back as `_RES` calls to the client's lock manager, found through its portmapper. A blocked request waits in a queue and is granted with a `GRANTED_MSG` callback, carrying a random 8-byte cookie of the server's own (as Linux's lockd sends its own; clients match grants to requests by the lock), resent at doubling intervals until the client confirms it with `GRANTED_RES` returning that cookie from the address it went to, or asks for the lock again; a grant refused, canceled, or unconfirmed after five sends (about 30 seconds) is released. Calls to clients' portmappers and lock managers carry random XIDs, and count replies only from the address called, so another host can't forge the port a callback goes to. Callbacks go in the background, at most 64 at once, so neither replies nor UDP's single loop wait on a client's portmapper; each client's port is remembered for 30 seconds. Hosts are monitored by name and address together, so one giving another's name gets a monitor of its own rather than the other's, and FREE_ALL and SM_NOTIFY release only what the names they give hold from the address they come from (FREE_ALL whether monitored or not, as NM_LOCK, for clients without statd, never monitors), so one host behind a NAT restarting leaves its neighbors' locks alone. SM_NOTIFY's name matches ignoring case and by first label, as statd may give `art.example.com` where lockd gave `art`; an address with one monitored name releases it whatever the notice says. Locking a file needs the access Linux's server opens it with: an exclusive lock needs write permission on a read-write export, a shared one read permission, and TEST either, owners exempt, judged by the call's AUTH_SYS credentials after squashing and mapping (anon without them); otherwise `NLM4_FAILED`. Locks are kept by file, so taking one looks only at that file's, and counted by host name and address. Locks, blocked requests, and monitored hosts are limited per client address (IPv6 by /64, as connections are) and in all, each by a `quota.Limits`, as mount records are, so no client can exhaust memory or fill the database, and the last of each total is kept for addresses holding little, so the dozen or so addresses it takes to fill the rest can't shut out everyone else; past a limit, requests get `denied_nolocks`. A lock request counts as the locks it leaves once the owner's are split and joined, so a host at its limit can still join or replace its locks, and an UNLOCK that would split one past the limit is refused too, as Linux's lockd answers when it can't allocate the split, so unlocking middles can't grow locks without end; the server undoing a grant it made never is, as that leaves no more locks than before it. With `--no-portmap`, NLM and NSM aren't served.
+### Generation
 
-NLM locks live only in memory. NSM records which clients hold state, and that list persists with an NSM state number. At startup, znfsd increments the number; then, once every service is bound and registered (libnfsd's `Config.after_bind`, however long the portmapper probe took), it notifies each listed client with SM_NOTIFY, 64 at once, so silent hosts delay the rest by one call's timeout per 64 of them rather than each, and grants only lock reclaims until about 90 seconds after the first round of notices ends (the round holding it open for at most 60 seconds), so clients recover their locks before new ones compete. Hosts that don't answer are tried four more times, 2 seconds apart. Every host stays in the store until the grace period ends, told or not, then is dropped unless it's locked again meanwhile, so if znfsd stops before they reclaim, its next start tells them again and opens another grace period. Unlike Linux's lockd, znfsd opens a grace period only when hosts were monitored before the start: only told hosts reclaim, and a host holding locks is always monitored (NM_LOCK's unmonitored clients excepted, which can't learn of a restart anyway), so a grace period with no one to tell would only refuse new locks for 90 seconds.
+A handle's generation tells a file from a later one given its inode number. On Linux it's a hash of the birth time from `statx`, 0 when unreported, which reports no generation but needs no open; ext4 and XFS reuse a removed file's inode number at once, so without it a handle would reach the new file. Linux stamps new inodes from a coarse clock, of jiffy resolution, unless a fine-grained time was handed out since, so a file remade within one tick could keep the generation (not observed). `FS_IOC_GETVERSION` would tell them apart, but needs a file opened for reading, which LOOKUP and READDIRPLUS needn't open, devices and FIFOs can't safely, and callers may lack read permission for. On macOS it's 0: `st_gen` is reported to root only, so a root server acting as a caller would read 0 where it read the generation as itself, and APFS and HFS+ never reuse inode numbers anyway; FAT and exFAT do, and have no generation.
 
-## State
+### Resolution
 
-Exports, groups, and maps live in the config file ([config.zig](src/znfsd/config.zig)), a line each, in the commands' words. It's parsed whole, into lines that keep their text until an edit changes them, so a rewrite keeps comments, blank lines, and untouched lines byte for byte; problems are collected with their line numbers, and any refuses the file. Commands lock its directory (`flock`), read it fresh, edit the lines, and write it through [durable.zig](src/znfsd/durable.zig): a temporary file beside it, synced, renamed over it, and the directory synced (about 10 ms on APFS, measured in-process; ext4 unmeasured). The daemon rebuilds its export table from the file after each command and on `reload` or SIGHUP, keeping the table in force when the file is bad. Export rules are keyed by path and the client's canonical form, as `Client.format` writes it, CIDRs with their host bits cleared; maps keep host IDs as numbers once written.
+A handle resolves, always within its own export, in three steps, else `NFS3ERR_STALE`:
 
-The NSM state number and monitored hosts live in the state file ([state.zig](src/znfsd/state.zig)): `state N`, then a `monitor NAME ADDRESS` line per host, names percent-escaped. znfsd reads it once at startup, keeps it in memory, and replaces it whole, the same way: the state number at each start before anything is served, and each newly monitored host before `nsm.Store.monitor` returns, so before its LOCK's reply, so a server crash can't make a client holding a lock miss the restart's notice. Dropped hosts only mark it changed, reaching the file with the next write, when the grace period ends, or at exit, so unlocking costs no sync; a crash before keeps a host that holds nothing, which only hears the next notice. A state file it didn't write stops the start, rather than risk repeating a state number. Monitored hosts, by name and address, come through `nsm.Store`. Mount records live only in memory (znfsd sets no `mount.Store`), as no client depends on DUMP's list, which RFC 1813 lets go stale (section 5.2.2), so `mount list` and DUMP show this run's mounts. `serve` lays its ephemeral rules over the config file's by path and client, and its groups and maps by name. While the daemon runs, commands reach it through the control socket and it writes the config file; otherwise commands edit it themselves.
+1. **The last-known path,** kept per export (so a file reached through two exports, by hard links, say, keeps each one's rules), recorded in memory by MNT, LOOKUP, READDIRPLUS, creation, and resolution, and moved by NFS renames: used if the file there is still the handle's (filesystem ID, inode, and generation) and it lies in the export. Paths live in two generations of at most 65536 paths and 16 MiB each: those recorded or used go in the newer, and when it fills, the older is dropped, so clients can't grow the cache.
+2. **The export root** the handle names, always recognized.
+3. **The kernel,** as the server. On Linux, `open_by_handle_at` (`O_PATH`) with the kernel's handle, taken by `name_to_handle_at` whenever a handle is made, if it fits 36 bytes, through a directory of that file system opened for reading (export roots and the mounts beneath them, from `/proc/self/mountinfo`; else, for a Btrfs subvolume with no mount of its own, the export root's), then the path the kernel gives the descriptor in `/proc/self/fd`. On macOS, `fsgetpath` with the volume's `f_fsid` and the inode (export roots' volumes and those mounted beneath, from `getfsstat`); macOS has no kernel handle. Mounts are rescanned when a handle's filesystem ID isn't among those known, at most once a second. Either way, the path must lie in the handle's export, not be deleted, and stat as the handle's file, and it becomes the last-known path.
 
-## Control socket
+The kernel's handles are connectable (`AT_HANDLE_CONNECTABLE`, Linux 6.13+: ext4, XFS, Btrfs, not tmpfs) where it offers them, encoding the file's directory, since a plain handle to a file the kernel no longer caches (after a reboot, or under memory pressure) opens with no path to check; a file moved to another directory since goes stale, and tmpfs keeps every file cached. `open_by_handle_at` needs `CAP_DAC_READ_SEARCH`, so only a root server without `--run-as` finds files this way on Linux, and others' clients look files up again after a restart, a rename on the server, or a path aged out of memory; `fsgetpath` needs no privilege (as observed on macOS 27.2).
 
-A Unix socket, mode 0600, at `--socket` or, by default, beside the config file, at its path plus `.sock`, so the socket belongs to the file it applies and lives in a directory that's znfsd's own (`serve` makes it if missing); `--socket none` runs without one. The path must fit `sockaddr_un` with its NUL; std asserts it does rather than refusing, so znfsd checks first, and refuses a path too long, the default included. Peers are checked by their credentials (`getpeereid` on macOS, `SO_PEERCRED` on Linux): the daemon answers only its own user and root, and a command sends only to a socket owned by its user or root, or by anyone if the socket's directory belongs to its user, root, or the socket's owner and others can't write it (a `--run-as` daemon's socket is its user's, in the config file's directory, which is its user's too; whoever owns that directory can rewrite the config file anyway), and only to a peer of those, so a socket planted in a shared directory can't pass for the daemon. Each connection carries one request, a command's words (a count, then each word's length and bytes), and one reply: the exit status, the output, and the error text, each length-prefixed, all integers big-endian u32s. The daemon runs the same command code as the CLI against the config file, then applies the change: export and group changes rebuild the export table, swapped into MOUNT and NFS atomically, and `mount list` and `mount del` act on its live records, `mount del` also forgetting the host's statd monitor; given a path, it forgets the monitor only once the host has no mount records left and holds no locks, so its other mounts' and locks' clients still hear of a restart. Replaced tables are kept until exit, since requests may still be reading them. A socket file nobody answers on is stale and replaced, but anything else at the path is left alone and `serve` fails; `serve` binds first, and only if the path is taken checks and removes what's there through its directory, opened once, so no change to the path's directories between check and removal can aim the removal elsewhere; at exit, it removes the socket through the directory it was bound in, kept open, and only if it's still the file bound, by device and inode; each peer has 5 seconds to send its request and 5 seconds to take the reply, after which its connection is shut down, so a silent one can't hold up the rest; one that answers means another daemon is running, and `serve` checks this before changing anything stored, so a second one leaves the first's state alone.
+---
 
-## I/O
+## 8. Locking and recovery: [locks.zig](src/libnfsd/locks.zig), [nlm.zig](src/libnfsd/nlm.zig), [nsm.zig](src/libnfsd/nsm.zig), [callback.zig](src/libnfsd/callback.zig)
 
-Networking, waiting, and concurrency go through `std.Io`. libnfsd's file-system calls go through libc in [sys.zig](src/libnfsd/sys.zig) (stats, link-free opens, the `*at` calls, directory reading, reads and writes, sync, capacity, `realpath`, identity switching, `name_to_handle_at`, `open_by_handle_at`, and `fsgetpath`), since `std.Io`'s file model lacks owners, modes, link-free resolution, and per-thread identity; they return errno values for mapping to protocol statuses. `realpath`, which Zig discourages ([#19353](https://github.com/ziglang/zig/issues/19353)), is used only where a path must be resolved as its giver named it: export paths once at startup, paths given to commands, UMNT's path (to find MNT's record), and MNT's requested path, only for callers some rule covers (strangers get ACCES before anything is resolved, from MNT and for any NFS handle alike), which must then lie inside an export admitting the caller. Since `realpath` runs as the server and follows links, MNT's other statuses (NOENT, NOTDIR) come only from a link-free stat of a path inside such an export; anything else is ACCES, so MNT can't probe what exists elsewhere. Under `std.Io.Threaded`, these blocking calls run on worker threads like any other.
+### Locks
 
-Everything that waits goes through `std.Io`, so libnfsd runs on whatever implementation its embedder chooses, given it runs a task acting as a caller on one thread (below). znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a server: `std.Io.Evented` stubs TCP listen and accept on Linux (io_uring) and also UDP bind on macOS (Grand Central Dispatch). Switching later touches only znfsd's `main`.
+NLM locks live only in memory, with POSIX byte-range semantics per owner (client host, by the name it gives and the address it calls from, process ID, and owner handle, so no host can pass for another). Linux clients use NLM's synchronous procedures; macOS clients use the `_MSG` ones, whose results go back as `_RES` calls to the client's lock manager, found through its portmapper. Locking a file needs the access Linux's server opens it with: an exclusive lock needs write permission on a read-write export, a shared one read permission, and TEST either, owners exempt, judged by the call's AUTH_SYS credentials after squashing and mapping (anon without them); otherwise `NLM4_FAILED`. Locks are kept by file, so taking one looks only at that file's, and counted by host name and address.
 
-## Activity
+### Callbacks
 
-libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. `znfsd activity` returns a JSON snapshot of them over the control socket, adding exports, mounts, and locks. There's no web server in the daemon; plans for a web admin, as a separate process, are in [DEVELOPMENT.md](DEVELOPMENT.md).
+A blocked request waits in a queue and is granted with a `GRANTED_MSG` callback, carrying a random 8-byte cookie of the server's own (as Linux's lockd sends its own; clients match grants to requests by the lock), resent at doubling intervals until the client confirms it with `GRANTED_RES` returning that cookie from the address it went to, or asks for the lock again; a grant refused, canceled, or unconfirmed after five sends (about 30 seconds) is released. Calls to clients' portmappers and lock managers carry random XIDs, and count replies only from the address called, so another host can't forge the port a callback goes to. Callbacks go in the background, at most 64 at once, so neither replies nor UDP's single loop wait on a client's portmapper; each client's port is remembered for 30 seconds.
 
-## Privileges
+### Monitored hosts and releases
 
-When root, znfsd binds its ports, then with `--run-as USER` drops to that user and accesses files as them: once every port is bound and registered (libnfsd's `Config.after_bind`), it hands the state and config files and their directories and the control socket to USER, then sets USER's groups, GID, and UID, and checks root can't be regained; maps are disabled because acting as other users needs root. Opening files by handle needs `CAP_DAC_READ_SEARCH` on Linux, so a `--run-as` or unprivileged znfsd relies on last-known paths there. Unprivileged, znfsd can't set owners, so a root client's `cp -a` loses ownership. It can open files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, then restores the mode, checking the inode throughout; not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), so they need no open at all. As root without `--run-as`, each NFS request acts as its caller once its file's rule is known, so the OS checks access with the caller's credentials (after squashing and mapping) and new entries are theirs: on Linux through per-thread `setfsuid`, `setfsgid`, and `setgroups` system calls (libc's wrappers would change every thread), which also drops root's file-system overrides, then a per-thread `capset` clearing the rest of root's effective capabilities (quota and reserved-block bypass among them) unless the caller is root, restored first on return, as `setgroups` needs them; if it fails, the request does; on macOS through `pthread_setugid_np`, which takes supplementary groups from the host's membership rather than the client's, and gives new entries their directory's group under BSD rules, so znfsd then sets the caller's group where the host allows it. Each request returns to the server's identity when it ends, and learning a file system's ID and finding a file through the kernel pause the caller's identity; if it can't be resumed, the request fails rather than go on as the server. Identity belongs to the OS thread, not the task, so nothing waits while acting: a request that finds the path cache's lock taken waits as the server, then resumes the caller on whatever thread it's then on, and no task is started while acting (debug builds assert it), as a new thread would inherit the caller's credentials. That's enough for `std.Io.Threaded`, which never interleaves tasks on a thread; an `Io` that switches tasks only at waits would be too.
+Hosts are monitored by name and address together, so one giving another's name gets a monitor of its own rather than the other's, and FREE_ALL and SM_NOTIFY release only what the names they give hold from the address they come from (FREE_ALL whether monitored or not, as NM_LOCK, for clients without statd, never monitors), so one host behind a NAT restarting leaves its neighbors' locks alone. SM_NOTIFY's name matches ignoring case and by first label unless it's an address literal, as statd may give `art.example.com` where lockd gave `art`; an address with one monitored name releases it whatever the notice says.
+
+### Limits
+
+Locks, blocked requests (granted ones awaiting confirmation included), and monitored hosts are limited per client address (IPv6 by /64, as connections are) and in all, each by a `quota.Limits` ([quota.zig](src/libnfsd/quota.zig)), as mount records are, so no client can exhaust memory or fill the state file; the last of each total is kept for addresses holding little, so the dozen or so addresses it takes to fill the rest can't shut out everyone else. The values are in [AGENTS.md](AGENTS.md#limits-on-clients). Past a limit, requests get `denied_nolocks`. A lock request counts as the locks it leaves once the owner's are split and joined, so a host at its limit can still join or replace its locks, and an UNLOCK that would split one past the limit is refused too, as Linux's lockd answers when it can't allocate the split, so unlocking middles can't grow locks without end; the server undoing a grant it made never is, as that leaves no more locks than before it. With `--no-portmap`, NLM and NSM aren't served.
+
+### Restart and grace
+
+NSM records which clients hold state, and that list persists with an NSM state number (§10). At startup, znfsd increments the number; then, once every service is bound and registered (libnfsd's `Config.after_bind`, however long the portmapper probe took), it notifies each listed client with SM_NOTIFY, 64 at once, so silent hosts delay the rest by one call's timeout per 64 of them rather than each, and grants only lock reclaims until about 90 seconds after the first round of notices ends (the round holding it open for at most 60 seconds, so 150 in all), so clients recover their locks before new ones compete. Hosts that don't answer are tried four more times, 2 seconds apart. Every host stays in the store until the grace period ends, told or not, then is dropped unless it's locked again meanwhile, so if znfsd stops before they reclaim, its next start tells them again and opens another grace period. Unlike Linux's lockd, znfsd opens a grace period only when hosts were monitored before the start: only told hosts reclaim, and a host holding locks is always monitored (NM_LOCK's unmonitored clients excepted, which no notice reaches), so a grace period with no one to tell would only refuse new locks for 90 seconds.
+
+---
+
+## 9. Privileges and identity: [sys.zig](src/libnfsd/sys.zig), [daemon.zig](src/znfsd/daemon.zig)
+
+### Acting as callers
+
+As root without `--run-as`, each NFS request acts as its caller once its file's rule is known, so the OS checks access with the caller's credentials (after squashing and mapping) and new entries are theirs:
+
+- **Linux:** per-thread `setfsuid`, `setfsgid`, and `setgroups` system calls (libc's wrappers would change every thread), which also drops root's file-system overrides, then a per-thread `capset` clearing the rest of root's effective capabilities (quota and reserved-block bypass among them) unless the caller is root, restored first on return, as `setgroups` needs them; if it fails, the request does.
+- **macOS:** `pthread_setugid_np`, which takes supplementary groups from the host's membership rather than the client's, and gives new entries their directory's group under BSD rules, so znfsd then sets the caller's group where the host allows it.
+
+Each request returns to the server's identity when it ends, and learning a file system's ID and finding a file through the kernel pause the caller's identity; if it can't be resumed, the request fails rather than go on as the server. Identity belongs to the OS thread, not the task (§12).
+
+### Owner override
+
+znfsd opens files whose mode denies their owner, as Linux's kernel server's owner override does: when refused on a file the effective user owns (the caller being acted as, else the server's user), it briefly grants the owner read and write to open it, then restores the mode, checking the inode throughout. Not on read-only exports, whose files' modes nothing may change, so there owners get only what their modes allow. SETATTR's sync opens a file as COMMIT does, owner override included (§6).
+
+### `--run-as` and unprivileged servers
+
+When root, znfsd binds its ports, then with `--run-as USER` drops to that user and accesses files as them: once every port is bound and registered (libnfsd's `Config.after_bind`), it hands the state and config files and their directories and the control socket to USER, then sets USER's groups, GID, and UID, and checks root can't be regained. A directory is handed over (made if missing, as replacing a file needs its directory writable) only if it holds nothing but those files, their temporary files, and the control socket. Maps are disabled, because acting as other users needs root. Opening files by handle needs `CAP_DAC_READ_SEARCH` on Linux, so a `--run-as` or unprivileged znfsd relies on last-known paths there (§7). Unprivileged, znfsd can't set owners, so a root client's `cp -a` loses ownership.
+
+---
+
+## 10. Config and state files: [config.zig](src/znfsd/config.zig), [state.zig](src/znfsd/state.zig), [durable.zig](src/znfsd/durable.zig)
+
+### Atomic replacement
+
+Each file is replaced whole through [durable.zig](src/znfsd/durable.zig): written to `NAME.tmp-` and 16 random hex digits beside it, created exclusively, synced (macOS: `F_FULLFSYNC`), renamed over it, then its directory synced, so a crash leaves the old file or the new (about 10 ms on APFS, measured in-process; ext4 unmeasured). The file's mode is kept (new: config 0644, state 0600), and as root its owner. Each must be a regular file with no other name, not a symbolic or hard link, since a rename would turn a link into a copy and `--run-as` gives the file away; their directories' paths are followed as given.
+
+### The config file
+
+Exports, groups, and maps live in the config file, a line each, in the commands' words. It's parsed whole, into lines that keep their text until an edit changes them; problems are collected with their line numbers, and any refuses the file. Commands lock its directory (`flock`), read it fresh, hand edits included, edit the lines, and write it only if changed. A changed line is rewritten canonically (CLIENT keys, every option, IDs as numbers), keeping its trailing comment; a new line goes after the last for its path, group, or map, else of its kind, else at the end; a line left with no members or REMOTEs goes; comments, blank lines, and other lines stay byte for byte. Quoted words are written so by commands, so any path reads back. Export rules are keyed by path and the client's canonical form; maps keep host IDs as numbers once written.
+
+The daemon rebuilds its export table from the file after each command and on `reload` or SIGHUP, keeping the table in force when the file is bad, reported to the command or the daemon's stderr. `serve` lays its ephemeral rules over the config file's by path and client, and its groups and maps by name. An earlier build's SQLite database is ignored, not migrated (it was unreleased).
+
+### The state file
+
+The NSM state number and monitored hosts live in the state file, written only by znfsd: `state N`, then a `monitor NAME ADDRESS` line per host, names percent-escaped. znfsd reads it once, at `serve`'s start, keeps it in memory, and replaces it whole, the same way: the state number at each start before anything is served, and each newly monitored host (once per host) before `nsm.Store.monitor` returns, so before its LOCK's reply or its blocked lock's grant, so a server crash can't make a client holding a lock miss the restart's notice. Dropped hosts (unlocked, or dropped at the grace period's end) only mark it changed, reaching the file with the next write, when the grace period ends, or at exit, so unlocking costs no sync; a crash before keeps a host that holds nothing, which only hears the next notice. `forget` (`lock del`, `mount del`) writes at once. Each write rewrites every host's line, so with 16384 hosts of 1024-byte names (the most NSM's limits and NLM's names allow) a new host costs about 50 MB written. A state file it didn't write (no `state` line or a second, an unknown keyword, a bad escape, extra words) stops the start, rather than risk repeating a state number. Monitored hosts, by name and address, come through `nsm.Store`.
+
+---
+
+## 11. Commands, the control socket, and activity: [commands.zig](src/znfsd/commands.zig), [control.zig](src/znfsd/control.zig), [activity.zig](src/znfsd/activity.zig)
+
+### Commands
+
+While the daemon runs, `export`, `group`, and `map` reach it through the control socket and it writes the config file; otherwise commands edit it themselves. The daemon runs the same command code as the CLI against the config file, then applies the change: export and group changes rebuild the export table, swapped into MOUNT and NFS atomically, and `mount list` and `mount del` act on its live records, `mount del` also forgetting the host's statd monitor; given a path, it forgets the monitor only once the host has no mount records left and holds no locks, so its other mounts' and locks' clients still hear of a restart. Replaced tables are kept until exit, since requests may still be reading them.
+
+### The socket
+
+A Unix socket, mode 0600, at `--socket` or, by default, beside the config file, at its path plus `.sock` (`CONFIG.sock`, as zsmbd's), so the socket belongs to the file it applies and lives in a directory that's znfsd's own (`serve` makes it if missing); `--socket none` runs without one. The path must fit `sockaddr_un` less its NUL (103 bytes on macOS, 107 on Linux); std asserts it does rather than refusing, so znfsd checks first, and refuses a path too long, the default included, with exit 2, rather than running without a socket with a warning as zsmbd does, since a daemon without one loses `stop`, `reload`, `activity`, changes applied at once, and the second-`serve` check, which should be chosen, not fallen into.
+
+Each connection carries one request, a command's words (a count, then each word's length and bytes), and one reply: the exit status, the output, and the error text, each length-prefixed, all integers big-endian u32s. Requests are at most 4096 words of at most 16 MiB each; each peer has 5 seconds to send its request and 5 seconds to take the reply, after which its connection is shut down, so a silent one can't hold up the rest.
+
+### Peers
+
+Peers are checked by their credentials (`getpeereid` on macOS, `SO_PEERCRED` on Linux) before a byte is read: the daemon answers only its own user and root. A command uses a socket, and its peer, only as itself, root, or the socket's owner when the socket's directory is the command's user's, root's, or the socket owner's and others can't write it (a `--run-as` daemon's socket is its user's, in the config file's directory, which `--run-as` gave its user too; whoever owns that directory can rewrite the config file commands trust anyway), so a socket planted in a shared directory can't pass for the daemon.
+
+### The claim
+
+`serve` claims the socket before changing anything stored, so a second `serve` leaves the first's state alone. It binds first, and only if the path is taken checks what's there through its directory, opened once, so no change to the path's directories between check and removal can aim the removal elsewhere: a socket file nobody answers on is stale and replaced, one that answers means another daemon is running, and anything else at the path is left alone and `serve` fails. At exit, it removes the socket through the directory it was bound in, kept open, and only if it's still the file bound, by device and inode. Without a socket, nothing stops a second `serve` changing stored state before its ports collide.
+
+### Activity
+
+libnfsd's dispatcher tells an optional observer (`Config.observer`) of every answered call: client, program, procedure, outcome, result size, and time taken. znfsd's observer keeps calls by procedure and by client and a ring of the latest 200, all bounded whatever callers send: procedures past a program's share one "other" row per program, as do programs not served, and only the 1024 clients heard from latest are kept. Errors are RPC failures and programs' own failing statuses (NFS errors, MNT's, NLM refusals), each call's outcome naming it. Snapshots are copied under the observer's lock and sorted after, so calls don't wait on a sort. `znfsd activity` returns a JSON snapshot of them over the control socket, adding exports, mounts, and locks.
+
+---
+
+## 12. Concurrency and I/O
+
+| Shared thing | Protection | Notes |
+| --- | --- | --- |
+| The export table | an atomic pointer | Swapped whole after each change; replaced tables kept until exit, as requests may still read them. |
+| Last-known paths | the path cache's lock | Waited on as the server, never while acting as a caller. |
+| Locks, blocked requests, monitored hosts | NLM's and NSM's locks | Callbacks and notices go in the background, at most 64 at once. |
+| A TCP connection's replies | a per-connection write lock | Replies written whole, in any order. |
+| Call buffers | the process-wide budget | Calls wait only on calls not waiting (§4). |
+| Activity | the observer's lock | Snapshots copied, then sorted outside it. |
+
+Everything that waits (networking, waiting, concurrency) goes through `std.Io`, so libnfsd runs on whatever implementation its embedder chooses, given it runs a task acting as a caller on one thread with no other task interleaved there. libnfsd's file-system calls go through libc in [sys.zig](src/libnfsd/sys.zig) (stats, link-free opens, the `*at` calls, directory reading, reads and writes, sync, capacity, `realpath`, identity switching, `name_to_handle_at`, `open_by_handle_at`, and `fsgetpath`), since `std.Io`'s file model lacks owners, modes, link-free resolution, and per-thread identity; they return errno values for mapping to protocol statuses, and under `std.Io.Threaded` these blocking calls run on worker threads like any other. Linux system calls are made directly where libc's would act process-wide or don't exist.
+
+Identity belongs to the OS thread, not the task, so nothing waits while acting except as the server: a request that finds the path cache's lock taken pauses the caller's identity, waits as the server, then resumes the caller on whatever thread it's then on, and no task is started while acting (debug builds assert it), as a new thread would inherit the caller's credentials. That's enough for `std.Io.Threaded`, which never interleaves tasks on a thread; an `Io` that switches tasks only at waits would be too.
+
+znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a server: `std.Io.Evented` stubs TCP listen and accept on Linux (io_uring) and also UDP bind on macOS (Grand Central Dispatch). Switching later touches only znfsd's `main`. Its allocator is `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; not std's for ReleaseSafe, which never reuses memory, nor `std.heap.smp_allocator`, which grows without bound when blocks are freed on other threads than allocated them, as call buffers are.
+
+---
+
+## 13. Error handling
+
+- **Parsing never trusts lengths:** [xdr.zig](src/libnfsd/xdr.zig)'s `Decoder` checks each length before taking it, failing with `Truncated` or `TooLong`, which a program answers GARBAGE_ARGS; another RPC version is RPC_MISMATCH, bad credentials AUTH_BADCRED, a flavor other than AUTH_SYS AUTH_TOOWEAK, an unserved version PROG_MISMATCH.
+- **Server-side failures:** a reply that can't be encoded, memory that runs out, or a caller's identity that can't be resumed answers SYSTEM_ERR for that call; one that can't be assumed answers SERVERFAULT.
+- **File-system errors:** each call in [sys.zig](src/libnfsd/sys.zig) returns an errno, mapped to an NFS status (`Status.fromErrno`); a failed sync answers IO.
+- **Refusals:** strangers and paths outside admitting exports get ACCES; full mount records SERVERFAULT; locks past a limit `denied_nolocks`; NLM access refusals `NLM4_FAILED`.
+- **Connections:** framing errors, records past their limit, and timeouts close one connection; accepting backs off while descriptors or memory run out.
+- **Files:** a bad config file is refused whole, every problem as `PATH:LINE: message`, the rules in force kept; a state file znfsd didn't write refuses the start.
+- **CLI:** exit 0 on success, 1 on failure, 2 on a usage error with that command's synopsis.
+
+---
+
+## 14. Platform notes
+
+| Concern | Linux | macOS |
+| --- | --- | --- |
+| Link-free opens | `openat2` with `RESOLVE_NO_SYMLINKS` | `O_NOFOLLOW_ANY` |
+| Search-only directories | `O_PATH` | `O_SEARCH` |
+| Acting as callers | per-thread `setfsuid`, `setfsgid`, `setgroups`, `capset` | `pthread_setugid_np` |
+| Mode changes | `fchmodat2` | `fchmodat` |
+| Flushing a file | `fsync` | `F_FULLFSYNC`, falling back to `fsync`, as `fsync` stops at the drive's cache |
+| File-system sync | `syncfs` | none: the directory's sync |
+| Filesystem ID | `f_fsid` from the UUID; XFS's `FS_IOC_GETFSUUID` | `ATTR_VOL_UUID` |
+| Generation | hash of `statx`'s birth time | 0 (`st_gen` is root's only) |
+| Finding files by handle | `open_by_handle_at` (needs `CAP_DAC_READ_SEARCH`) | `fsgetpath` (needs none) |
+| Mount scans | `/proc/self/mountinfo` | `getfsstat` |
+| Socket peers | `SO_PEERCRED` | `getpeereid` |
+| Portmapper | the system's `rpcbind`, or `znfsd portmap` | launchd's on-demand `rpcbind`, woken through `/var/run/portmap.socket` |
+| Socket paths | 107 bytes | 103 bytes |
+
+Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
+
+---
+
+## 15. Build and test
+
+The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) has the commands and test tiers.
+
+- **Version:** from [build.zig.zon](build.zig.zon) alone; [build.zig](build.zig) passes it as `build_options.version`, which `znfsd --version` and `znfst --version` print.
+- **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
+- **Unit tests:** `zig build test` runs libnfsd's and znfsd's tests, loopback tests running libnfsd in-process, the fuzz targets' fixed inputs, [layering.zig](src/layering.zig), and `znfst`'s self-tests: every case against libnfsd in-process.
+- **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig) or [state.zig](src/znfsd/state.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
+- **`znfst`:** `zig build torture` makes it ([test/torture/](test/torture/README.md)), an NFS, MOUNT, NLM, and NSM client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes. `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap` (`--locking` registers at `127.0.0.1:111`, for NLM and NSM); `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd). Judging znfsd, cases of open findings ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run.
+- **Interoperability:** [test/interop/run.sh](test/interop/README.md), POSIX `sh`, as root on Linux: a real `znfsd serve` in a network namespace of its own with `znfsd portmap`, so the kernel client's `lockd` and `rpc.statd` don't collide with its NLM and NSM, driven by the kernel's NFS client (`nolock` and `lock`), the CLI, and `znfst --server` and `--target`. Kernel groups skip without an NFS client, or fail with `INTEROP_REQUIRE_KERNEL=1`.
+- **CI** ([ci.yml](.github/workflows/ci.yml)): Fedora and Alpine (x86_64 and aarch64), each in a privileged container on a runner that loaded `nfs` and `nfsv3`: `zig build test`, `check`, `build`, `torture`, and the interoperability tests with the kernel's required; macOS: test, build, and `znfst --server`; fuzzing as root on Fedora, ReleaseSafe, `--fuzz=100K` per push and `20M` weekly (stopped at 5 hours), keeping the fuzzer's inputs as an artifact on failure. Pushes and pull requests changing only docs (`*.md` but ARCHITECTURE.md, which a test reads; `docs/`; LICENSE) skip it, and tags never do.
+- **Supply chain:** actions pinned by commit, Zig by SHA-256 per platform in [.github/zig.sh](.github/zig.sh), from ziglang.org's index, minisign-checked when pinned; the token is read-only outside the release job.
+- **Releases:** a `vX.Y.Z` tag fails unless it's [build.zig.zon](build.zig.zon)'s version and [CHANGELOG.md](CHANGELOG.md) has its section. Once every check passes, [.github/dist.sh](.github/dist.sh) builds ReleaseSafe archives on each platform's own runner, smoke-testing `--version`: Linux static musl and glibc 2.34+, macOS 13+, each on x86_64 and aarch64, as `znfsd-VERSION-PLATFORM.tar.gz` (`bin/znfsd`, README.md, LICENSE, CHANGELOG.md, `examples/znfsd.conf`); then a GitHub Release with the section as notes, `SHA256SUMS`, and build provenance.
+
+---
+
+## 16. Status
+
+Everything in sections 2 to 14 is built, except matching clients by host name ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)). Deferred work (NFS v4, retro clients, admin users, file-system backends, a web admin, and `--run-as` keeping `CAP_DAC_READ_SEARCH`) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md).
+
+| Check | Result |
+| --- | --- |
+| Unit tests, fuzz targets' fixed inputs, `znfst` self-tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
+| `znfst` | Against znfsd in CI; open findings in [DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings) |
+| Linux interop | [run.sh](test/interop/run.sh) in CI on Fedora and Alpine, kernel groups required |
+| Connectathon, by hand | At `e9c4ce7`: Linux 7.2 (Fedora 45) passed basic, general, special, and lock, as root and as a user; macOS 27.2 basic, special, and lock |
+| Recovery, by hand | At `e9c4ce7`: Linux recovered locks after a server restart and a client crash, and kept handles across a restart and server-side renames, a remade file's old handle going stale; macOS's `rpc.statd` drops a restart's notice, so it doesn't reclaim |
+| Windows 11, by hand | Mounted, wrote, locked, shared, and listed a 20,000-entry directory whole |
+| Crash consistency | Audited at `84486ca`; findings fixed ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
+| Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
