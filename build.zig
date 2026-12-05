@@ -37,6 +37,8 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             },
         }),
     });
+    // For config.zig's test that the example parses.
+    znfsd.root_module.addAnonymousImport("example_config", .{ .root_source_file = b.path("examples/znfsd.conf") });
     return .{ .libnfsd = libnfsd, .znfsd = znfsd };
 }
 

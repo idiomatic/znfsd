@@ -767,6 +767,20 @@ fn parseOk(arena: std.mem.Allocator, text: []const u8) !Config {
     };
 }
 
+test "examples/znfsd.conf parses, and renders as read" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = @embedFile("example_config");
+    const c = try parseOk(arena, text);
+    const loaded = try c.load(arena);
+    try testing.expectEqual(4, loaded.rules.items.len);
+    try testing.expectEqual(3, loaded.groups.get("lab").?.items.len);
+    try testing.expectEqual(3, loaded.maps.get("art").?.items.len);
+    try testing.expectEqualStrings("/srv/team files", loaded.rules.items[3].path);
+    try testing.expectEqualStrings(text, try c.render(arena));
+}
+
 test "good lines: exports, groups, maps, comments, and quoting" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

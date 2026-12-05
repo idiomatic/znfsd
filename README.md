@@ -86,6 +86,8 @@ export /srv/home/art @lab rw squash=root map=art
 export "/srv/team files" 10.0.0.0/8 rw squash=none
 ```
 
+[examples/znfsd.conf](examples/znfsd.conf) is a fuller example, with every option and its default explained; `zig build test` checks that it parses.
+
 `#` starts a comment; a word with spaces, quotes, or backslashes goes in double quotes, with `\\`, `\"`, and `\n` inside. Host-side user and group names work in a map's LOCAL, resolved each time the file is read. The file is checked strictly and whole: a line znfsd can't read, a rule given twice, or a `map=` naming a map the file lacks is reported with its line number, and the file is refused rather than half applied.
 
 Commands edit the file in place. A line they change is rewritten in a standard form (the client as `export list` shows it, every option spelled out) but keeps its trailing comment; a new line goes after the last line for the same path, group, or map; comments, blank lines, and every other line stay exactly as written. Each edit is written to a temporary file beside it, synced, and renamed over it, so a crash leaves the old file or the new. The file must be a plain file, not a symbolic or hard link, since that rename would replace a link with a copy.
