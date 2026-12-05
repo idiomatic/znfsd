@@ -1,4 +1,4 @@
-znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
+znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
       [--config PATH] [--state PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
           [--no-portmap]

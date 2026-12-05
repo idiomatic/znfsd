@@ -125,10 +125,13 @@ NFS v3 server daemon with few options and sensible defaults.
 * **`serve` ephemera:** exports, `--group`, and `--map` shadow stored rules, groups, and maps of the same key while serving, without being stored; `--group` and `--map` repeat, one entry each, merging by name
 * **Ephemeral export:** `PATH[:OPTIONS[:CLIENTS]]`; escape `:` in PATH as `\:`; OPTIONS and CLIENTS comma-separated; CLIENTS defaults to `*`
 * **`--run-as USER`:** drops root after binding low ports, then accesses the host as USER; disables maps
-* **`--run-as` files:** gives USER the state file, which the daemon rewrites, and the config file, which commands through the daemon edit, and each one's directory (made if missing, as replacing a file needs its directory writable) only if it holds nothing but those files and their temporary files
-* **`--socket` default:** root `/var/run/znfsd.sock`; else `$XDG_RUNTIME_DIR/znfsd.sock` (Linux), `$TMPDIR/znfsd.sock` (macOS)
-* **Control socket:** a Unix socket at `--socket`, mode 0600, its path at most `sockaddr_un`'s less its NUL (103 bytes on macOS, 107 on Linux), longer ones refused
-* **Socket peers:** the daemon answers only peers running as its user or root; a command uses a socket, and its peer, only as itself, root, or the socket's owner when the socket's directory is theirs or root's and others can't write it (as for `--run-as`), so nobody else's socket can pass for the daemon
+* **`--run-as` files:** gives USER the state file, which the daemon rewrites, and the config file, which commands through the daemon edit, and each one's directory (made if missing, as replacing a file needs its directory writable) only if it holds nothing but those files, their temporary files, and the control socket
+* **`--socket` default:** `CONFIG.sock`, the config file's path plus `.sock`, as zsmbd's is, so the socket lives with the file it applies, in a directory that's znfsd's own; `--socket PATH` overrides
+* **`--socket none`:** `serve` runs without a control socket; commands then reach no daemon: `export`, `group`, and `map` edit the config file, which a daemon puts in force on SIGHUP; `stop`, `reload`, and `activity` fail; `lock` and `mount` act as without the daemon
+* **Limit:** without a control socket, nothing stops a second `serve` changing stored state (advancing the NSM state number) before its ports collide, as the socket's claim is what tells a running daemon
+* **Control socket:** a Unix socket at `--socket`, mode 0600, its directory made if missing, its path at most `sockaddr_un`'s less its NUL (103 bytes on macOS, 107 on Linux)
+* **Too-long socket paths:** refused (exit 2), defaults included, naming `--socket PATH` and `--socket none`, rather than running without a socket with a warning as zsmbd does, since a daemon without one loses `stop`, `reload`, `activity`, changes applied at once, and the second-`serve` check, which should be chosen, not fallen into
+* **Socket peers:** the daemon answers only peers running as its user or root; a command uses a socket, and its peer, only as itself, root, or the socket's owner when the socket's directory is the command's user's, root's, or the socket owner's (the config file's directory `--run-as` gave its user, whose owner can rewrite the config file commands trust anyway) and others can't write it, so nobody else's socket can pass for the daemon
 * **Socket claim:** `serve` claims it before changing stored state, so a second `serve` changes nothing; replaces only a stale socket, nothing else, binding first and checking and removing what's there through its directory opened once; at exit, removes it through that directory only if still the file bound (device and inode)
 * **Socket timeouts:** a peer has 5 s to send its request, and 5 s to take the reply
 * **`activity`:** a snapshot of live activity as JSON, from the running daemon through the control socket: clients, calls by procedure with their timing, the latest calls, exports, mounts, and locks; no web monitor (a web admin, deferred, would be a separate process reading it, in [DEVELOPMENT.md](DEVELOPMENT.md))
@@ -182,7 +185,7 @@ NFS v3 server daemon with few options and sensible defaults.
 ## Usage
 
 ```
-znfsd [--socket PATH] [--run-as USER] [--bind ADDR ...]
+znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
       [--config PATH] [--state PATH]
     serve [--{nfs,mount,stat,lock}-port PORT]
           [--no-portmap]

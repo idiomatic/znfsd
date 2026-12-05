@@ -66,17 +66,18 @@ fn run(
     }
     // Shares nothing with the daemon: no control socket or files.
     if (c.noun == .portmap) return portmapper.run(io, gpa, arena, invocation, stderr);
-    const socket = invocation.globals.socket orelse control.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
-        try stderr.print("znfsd: no control socket path: {t}; use --socket PATH\n", .{err});
+    const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
+    // `--socket none`: no control socket; null.
+    const socket: ?[]const u8 = if (invocation.globals.socket) |given|
+        (if (std.mem.eql(u8, given, "none")) null else given)
+    else
+        try control.besideConfig(arena, config_path);
+    if (socket) |path| if (path.len > control.max_path) {
+        try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH, or --socket none\n", .{ path, control.max_path });
         return 2;
     };
-    if (socket.len > control.max_path) {
-        try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH\n", .{ socket, control.max_path });
-        return 2;
-    }
 
     if (c.noun == .serve) {
-        const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
         const state_path = invocation.globals.state orelse state.defaultPath(arena, environ, libnfsd.sys.isRoot()) catch |err| {
             try stderr.print("znfsd: no state file path: {t}; use --state PATH\n", .{err});
             return 2;
@@ -94,25 +95,26 @@ fn run(
     }
 
     // Other commands go to a running daemon, so changes apply at once.
-    const sent = control.send(io, arena, socket, invocation.words) catch |err| switch (err) {
+    const sent = if (socket) |path| control.send(io, arena, path, invocation.words) catch |err| switch (err) {
         error.UntrustedSocket => {
-            try stderr.print("znfsd: control socket {s} belongs to neither you nor root, and others could have put it there; refusing to use it\n", .{socket});
+            try stderr.print("znfsd: control socket {s} belongs to neither you nor root, and others could have put it there; refusing to use it\n", .{path});
             return 1;
         },
         error.UntrustedPeer => {
-            try stderr.print("znfsd: control socket {s} is served by neither you, root, nor its owner; refusing to use it\n", .{socket});
+            try stderr.print("znfsd: control socket {s} is served by neither you, root, nor its owner; refusing to use it\n", .{path});
             return 1;
         },
         else => return err,
-    };
+    } else null;
     if (sent) |reply| {
         try stdout.writeAll(reply.out);
         try stderr.writeAll(reply.err);
         return reply.status;
     }
+    const unreached: Unreached = if (socket) |path| .{ .path = path } else .none;
     switch (c.noun) {
         .stop, .reload, .activity => {
-            try stderr.print("znfsd: no daemon answers at {s}\n", .{socket});
+            try stderr.print("znfsd: {t}: {f}\n", .{ c.noun, unreached });
             return 1;
         },
         // Locks and mount records live in the daemon: without it, there
@@ -126,18 +128,32 @@ fn run(
                 return 0;
             },
             else => {
-                try stderr.print("znfsd: {t}: needs the running daemon; none answers at {s}\n", .{ c.noun, socket });
+                try stderr.print("znfsd: {t}: needs the running daemon; {f}\n", .{ c.noun, unreached });
                 return 1;
             },
         },
         .@"export", .group, .map => {
-            const config_path = try configPath(arena, invocation.globals, environ, stderr) orelse return 2;
             const ctx: commands.Context = .{ .io = io, .config = config_path, .arena = arena, .out = stdout, .err = stderr };
             return commands.run(ctx, c.noun, c.verb.?, c.args);
         },
         .help, .serve, .portmap => unreachable,
     }
 }
+
+/// Why a command reached no daemon, for its error message.
+const Unreached = union(enum) {
+    /// `--socket none`.
+    none,
+    /// No daemon answers at this socket path.
+    path: []const u8,
+
+    pub fn format(u: Unreached, w: *Io.Writer) Io.Writer.Error!void {
+        switch (u) {
+            .none => try w.writeAll("--socket none reaches no daemon"),
+            .path => |p| try w.print("no daemon answers at {s}", .{p}),
+        }
+    }
+};
 
 /// The config file's path: `--config`, else the default.
 fn configPath(arena: std.mem.Allocator, globals: cli.Globals, environ: *const std.process.Environ.Map, stderr: *Io.Writer) !?[]const u8 {
@@ -155,14 +171,52 @@ test "without the daemon, lock and mount lists are empty and their del fails" {
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
     const socket = "/nonexistent/skynet.sock";
-    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "lock", "list" }, &out.writer, &err.writer));
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "lock", "list" }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqualStrings("", err.written());
-    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "lock", "del", "art" }, &out.writer, &err.writer));
-    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "mount", "list" }, &out.writer, &err.writer));
+    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "lock", "del", "art" }, &out.writer, &err.writer));
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "mount", "list" }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", out.written());
-    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "mount", "del", "art" }, &out.writer, &err.writer));
-    try std.testing.expectStringEndsWith(err.written(), "znfsd: mount: needs the running daemon; none answers at /nonexistent/skynet.sock\n");
+    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "mount", "del", "art" }, &out.writer, &err.writer));
+    try std.testing.expectStringEndsWith(err.written(), "znfsd: mount: needs the running daemon; no daemon answers at /nonexistent/skynet.sock\n");
+}
+
+test "the control socket defaults to the config file's path plus .sock" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(1, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/hal.conf", "stop" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: stop: no daemon answers at /nonexistent/hal.conf.sock\n", err.written());
+    // Too long once `.sock` is added: refused, not run without a socket.
+    err.clearRetainingCapacity();
+    const config_path = try std.fmt.allocPrint(arena, "/{s}", .{@as([control.max_path - 5]u8, @splat('a'))});
+    try std.testing.expectEqual(2, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", config_path, "stop" }, &out.writer, &err.writer));
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "or --socket none") != null);
+}
+
+test "--socket none reaches no daemon, and commands edit the config file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir});
+    var environ: std.process.Environ.Map = .init(arena);
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(1, try run(io, std.testing.allocator, arena, &environ, &.{ "--socket", "none", "--config", config_path, "reload" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: reload: --socket none reaches no daemon\n", err.written());
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(0, try run(io, std.testing.allocator, arena, &environ, &.{ "--socket", "none", "--config", config_path, "export", "add", dir, "*" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("", err.written());
+    const text = try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, text, "export ") != null);
 }
 
 test "a socket path too long is refused" {
@@ -173,7 +227,7 @@ test "a socket path too long is refused" {
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
     const socket = try std.fmt.allocPrint(arena, "/{s}", .{@as([control.max_path]u8, @splat('a'))});
-    try std.testing.expectEqual(2, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--socket", socket, "stop" }, &out.writer, &err.writer));
+    try std.testing.expectEqual(2, try run(std.testing.io, std.testing.allocator, arena, &environ, &.{ "--config", "/nonexistent/skynet.conf", "--socket", socket, "stop" }, &out.writer, &err.writer));
     try std.testing.expect(std.mem.indexOf(u8, err.written(), "longer than") != null);
 }
 

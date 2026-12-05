@@ -53,12 +53,11 @@ const Path = struct {
     }
 };
 
-/// The default socket path: per the user unless root, per the OS.
-pub fn defaultPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map, root: bool) error{ OutOfMemory, NoRuntimeDir }![]const u8 {
-    if (root) return "/var/run/znfsd.sock";
-    const dir = if (builtin.os.tag.isDarwin()) environ.get("TMPDIR") else environ.get("XDG_RUNTIME_DIR");
-    const d = dir orelse return error.NoRuntimeDir;
-    return std.fmt.allocPrint(arena, "{s}/znfsd.sock", .{std.mem.trimEnd(u8, d, "/")});
+/// The default socket path: the config file's, plus `.sock`, so the
+/// socket lives with the file it applies, in a directory that's the
+/// daemon's (and, under `--run-as`, becomes its user's).
+pub fn besideConfig(arena: std.mem.Allocator, config_path: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}.sock", .{config_path});
 }
 
 pub const Reply = struct {
@@ -99,17 +98,19 @@ pub fn send(io: Io, arena: std.mem.Allocator, path: []const u8, words: []const [
 }
 
 /// Whom a command trusts to be the daemon: itself, root, and the socket's
-/// owner if the socket's directory is its own or root's and others can't
-/// write it (its group trusted, as its owner chose), so only they could
-/// have put it there: a daemon run with --run-as hands the socket to its
-/// user. Anything else could be a socket planted to pass for the daemon.
+/// owner if the socket's directory is its own, root's, or that owner's,
+/// and others can't write it (its group trusted, as its owner chose), so
+/// only they could have put it there. A daemon run with --run-as hands its
+/// user the socket and the config file's directory holding it; whoever
+/// owns that directory can rewrite the config file, which commands trust
+/// anyway. Anything else could be a socket planted to pass for the daemon.
 const Trust = struct {
     self: u32,
     owner: ?u32,
 
     fn of(self: u32, socket: sys.Attr, dir: ?sys.Attr) Trust {
         const d = dir orelse return .{ .self = self, .owner = null };
-        const safe = (d.uid == self or d.uid == 0) and d.mode & 0o002 == 0;
+        const safe = (d.uid == self or d.uid == 0 or d.uid == socket.uid) and d.mode & 0o002 == 0;
         return .{ .self = self, .owner = if (safe) socket.uid else null };
     }
 
@@ -385,7 +386,7 @@ test "commands trust only themselves, root, and sockets only they could have put
     var dir = std.mem.zeroes(sys.Attr);
     dir.uid = 0;
     dir.mode = std.c.S.IFDIR | 0o775;
-    // A --run-as daemon's socket in /var/run.
+    // A --run-as daemon's socket in a directory of root's.
     const run_as: Trust = .of(0, socket, dir);
     try testing.expect(run_as.admits(666));
     try testing.expect(run_as.admits(0));
@@ -396,8 +397,14 @@ test "commands trust only themselves, root, and sockets only they could have put
     try testing.expect(!planted.admits(666));
     try testing.expect(planted.admits(501));
     try testing.expect(planted.admits(0));
-    // In someone else's directory.
+    // Beside the config file, in the directory --run-as gave its user.
     dir.uid = 666;
+    dir.mode = std.c.S.IFDIR | 0o755;
+    try testing.expect(Trust.of(0, socket, dir).admits(666));
+    dir.mode = std.c.S.IFDIR | 0o757;
+    try testing.expect(!Trust.of(0, socket, dir).admits(666));
+    // In a third user's directory.
+    dir.uid = 667;
     dir.mode = std.c.S.IFDIR | 0o755;
     try testing.expect(!Trust.of(501, socket, dir).admits(666));
     try testing.expect(!Trust.of(501, socket, null).admits(666));

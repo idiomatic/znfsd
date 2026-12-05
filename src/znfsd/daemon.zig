@@ -25,7 +25,8 @@ pub fn serve(
     invocation: cli.Invocation,
     state: *State,
     config_path: []const u8,
-    socket_path: []const u8,
+    /// Null for `--socket none`.
+    socket_path: ?[]const u8,
     stderr: *Io.Writer,
 ) !u8 {
     const options = cli.parseServe(arena, invocation.command.args) catch |err| switch (err) {
@@ -137,16 +138,8 @@ pub fn serve(
 
     // Before anything stored changes, so a second `serve` leaves the
     // running daemon's state alone.
-    var socket = control.listen(io, socket_path) catch |err| {
-        switch (err) {
-            error.InUse => try stderr.print("znfsd: another znfsd is running, with control socket {s}\n", .{socket_path}),
-            error.NotSocket => try stderr.print("znfsd: {s} isn't a socket; remove it or use --socket PATH\n", .{socket_path}),
-            error.PathTooLong => try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH\n", .{ socket_path, control.max_path }),
-            else => try stderr.print("znfsd: control socket {s}: {t}\n", .{ socket_path, err }),
-        }
-        return 1;
-    };
-    defer socket.close(io);
+    var socket: ?control.Listener = if (socket_path) |path| listen(io, path, stderr) catch return 1 else null;
+    defer if (socket) |*s| s.close(io);
 
     var files: libnfsd.files.Files = .init(gpa);
     defer files.deinit();
@@ -223,7 +216,7 @@ pub fn serve(
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
-    var controller = try io.concurrent(control.serve, .{ io, gpa, &socket.server, d.handler(), control.default_deadline });
+    var controller: ?Io.Future(Io.Cancelable!void) = if (socket) |*s| try io.concurrent(control.serve, .{ io, gpa, &s.server, d.handler(), control.default_deadline }) else null;
     var caller: libnfsd.callback.Caller = .{};
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &caller, &status, state, started.recovering, if (locking) previous else &.{}, number, &started.registered });
     // SIGHUP rereads the config file; the others stop.
@@ -235,7 +228,7 @@ pub fn serve(
         stderr.flush() catch {};
     }
     notifier.cancel(io);
-    _ = controller.cancel(io) catch {};
+    if (controller) |*f| f.cancel(io) catch {};
     _ = service.cancel(io);
 
     switch (result) {
@@ -251,6 +244,24 @@ pub fn serve(
             return 1;
         },
     }
+}
+
+/// Claims the control socket at `path`, making its directory (by default
+/// the config file's) if there's none; failures are reported to `stderr`.
+fn listen(io: Io, path: []const u8, stderr: *Io.Writer) !control.Listener {
+    if (std.fs.path.dirname(path)) |dir| Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+        try stderr.print("znfsd: control socket {s}: its directory can't be made: {t}\n", .{ path, err });
+        return error.Reported;
+    };
+    return control.listen(io, path) catch |err| {
+        switch (err) {
+            error.InUse => try stderr.print("znfsd: another znfsd is running, with control socket {s}\n", .{path}),
+            error.NotSocket => try stderr.print("znfsd: {s} isn't a socket; remove it or use --socket PATH\n", .{path}),
+            error.PathTooLong => try stderr.print("znfsd: control socket {s}: longer than {d} bytes; use a shorter --socket PATH, or --socket none\n", .{ path, control.max_path }),
+            else => try stderr.print("znfsd: control socket {s}: {t}\n", .{ path, err }),
+        }
+        return error.Reported;
+    };
 }
 
 const Daemon = struct {
@@ -545,10 +556,10 @@ const Drop = struct {
     gid: u32,
     state_path: []const u8,
     config_path: []const u8,
-    socket_path: []const u8,
+    socket_path: ?[]const u8,
     nfs: ?*libnfsd.nfs.Nfs = null,
 
-    fn init(io: Io, arena: std.mem.Allocator, user: []const u8, state_path: []const u8, config_path: []const u8, socket_path: []const u8) !Drop {
+    fn init(io: Io, arena: std.mem.Allocator, user: []const u8, state_path: []const u8, config_path: []const u8, socket_path: ?[]const u8) !Drop {
         const name = try arena.dupeSentinel(u8, user, 0);
         const pw = std.c.getpwnam(name) orelse return error.NoSuchUser;
         return .{ .io = io, .name = name, .uid = pw.uid, .gid = pw.gid, .state_path = state_path, .config_path = config_path, .socket_path = socket_path };
@@ -560,9 +571,9 @@ const Drop = struct {
         if (!d.giveFile(d.state_path, "--state", diag)) return false;
         if (!d.giveFile(d.config_path, "--config", diag)) return false;
         var buf: [libnfsd.sys.max_path + 1]u8 = undefined;
-        if (std.fmt.bufPrintSentinel(&buf, "{s}", .{d.socket_path}, 0)) |z| {
+        if (d.socket_path) |socket| if (std.fmt.bufPrintSentinel(&buf, "{s}", .{socket}, 0)) |z| {
             _ = std.c.fchownat(std.c.AT.FDCWD, z, d.uid, d.gid, std.c.AT.SYMLINK_NOFOLLOW);
-        } else |_| {}
+        } else |_| {};
         if (!become(d.name, d.uid, d.gid, diag)) return false;
         // Files are now reached as the user, who can't give them to others.
         if (d.nfs) |n| n.root = false;
@@ -597,7 +608,8 @@ const Drop = struct {
     }
 
     /// Whether the directory at `dir` holds only znfsd's files: the state
-    /// and config files, with their temporary files.
+    /// and config files, with their temporary files, and the control
+    /// socket, by default beside the config file.
     fn onlyOurs(d: *const Drop, dir: libnfsd.sys.Fd) bool {
         const sys = libnfsd.sys;
         const copy = std.c.dup(dir);
@@ -608,6 +620,7 @@ const Drop = struct {
         while (reader.next()) |entry| {
             const name = entry.name;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (d.socket_path) |socket| if (std.mem.eql(u8, name, std.fs.path.basename(socket))) continue;
             const ours = for ([_][]const u8{ d.state_path, d.config_path }) |path| {
                 const base = std.fs.path.basename(path);
                 if (!std.mem.startsWith(u8, name, base)) continue;
@@ -774,6 +787,39 @@ test "a second serve leaves the running daemon's state alone" {
     defer again.deinit();
     try testing.expectEqual(3, try again.advance(&why));
     try testing.expectEqual(1, (try again.monitors(arena)).len);
+}
+
+test "--run-as takes a directory holding the config file and its socket, and nothing else" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const config_path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{dir});
+    const drop: Drop = .{
+        .io = io,
+        .name = "art",
+        .uid = 501,
+        .gid = 20,
+        .state_path = "/nonexistent/state",
+        .config_path = config_path,
+        .socket_path = try control.besideConfig(arena, config_path),
+    };
+    for ([_][]const u8{ "znfsd.conf", "znfsd.conf.sock", "znfsd.conf.tmp-0123456789abcdef" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    const z = try arena.dupeSentinel(u8, dir, 0);
+    for ([_]bool{ true, false }) |ours| {
+        // Opened afresh, as a duplicate shares its offset.
+        const fd = std.c.open(z, .{ .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        try testing.expect(fd >= 0);
+        defer libnfsd.sys.closeFd(fd);
+        try testing.expectEqual(ours, drop.onlyOurs(fd));
+        try tmp.dir.writeFile(io, .{ .sub_path = "skynet", .data = "" });
+    }
 }
 
 test "hosts told of a restart stay stored until the grace period ends" {

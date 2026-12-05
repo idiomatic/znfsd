@@ -34,7 +34,7 @@ sudo znfsd export add /srv/projects 10.0.0.9 rw squash=none
 sudo znfsd serve
 ```
 
-While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`.
+While the daemon runs, commands reach it through its control socket and take effect at once; without it, `export`, `group`, and `map` edit the config file directly, but `lock del` and `mount del` need the daemon (and `lock list` and `mount list` print nothing, as no locks or mounts are held). Only the daemon's user and root may use the socket, and a command refuses one that someone else could have put there, such as another user's in `/tmp`. The socket lives beside the config file, at its path plus `.sock` (`/etc/znfsd/znfsd.conf.sock` as root), so each config file has its own daemon; `--socket PATH` puts it elsewhere, and `--socket none` runs without one: then `stop`, `reload`, and `activity` can't reach the daemon, and `export`, `group`, and `map` edit the config file, which the daemon puts in force on SIGHUP.
 
 Where things live, unless `--config`, `--state`, and `--socket` say otherwise:
 
@@ -44,10 +44,9 @@ Where things live, unless `--config`, `--state`, and `--socket` say otherwise:
 | Config file, macOS | `/etc/znfsd/znfsd.conf` | `~/Library/Application Support/znfsd/znfsd.conf` |
 | State file, Linux | `/var/lib/znfsd/state` | `$XDG_STATE_HOME/znfsd/state` (`~/.local/state` by default) |
 | State file, macOS | `/var/db/znfsd/state` | `~/Library/Application Support/znfsd/state` |
-| Socket, Linux | `/var/run/znfsd.sock` | `$XDG_RUNTIME_DIR/znfsd.sock` |
-| Socket, macOS | `/var/run/znfsd.sock` | `$TMPDIR/znfsd.sock` |
+| Socket | the config file's path plus `.sock` | the config file's path plus `.sock` |
 
-A socket path must fit a Unix socket address (103 bytes on macOS, 107 on Linux). znfsd listens on every address (`0.0.0.0` and `::`) unless given `--bind`, which repeats.
+A socket path must fit a Unix socket address (103 bytes on macOS, 107 on Linux); a longer one, the default included, is refused, so pick a shorter `--socket PATH`, or `--socket none`. znfsd listens on every address (`0.0.0.0` and `::`) unless given `--bind`, which repeats.
 
 ## Mounting
 
