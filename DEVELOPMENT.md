@@ -270,6 +270,15 @@ Deferred. File-system calls already pass through one narrow layer, [sys.zig](src
 
 Deferred. znfsd has no web server; [activity.zig](src/znfsd/activity.zig) feeds on libnfsd's observer hook, and `znfsd activity` returns its snapshot over the control socket. A web admin (users and passwords, changes from the web, perhaps TLS) would be a separate process, so HTTP parsing, password checks, and sessions never run in the NFS daemon, possibly as root: it reads `activity` through the control socket, and makes changes as the CLI's commands over it, never reimplementing them.
 
+The template is the web console of zsmbd, a sibling SMB server built on the same rules:
+
+* **Process:** `znfsd web [ADDR:]PORT`, a process of its own in the foreground until SIGINT or SIGTERM; a bare port is `127.0.0.1`; no default port and no TLS; with no daemon answering, it lists the config file and shows no activity
+* **Sign-in:** each run makes a random 32-byte token and prints a link, `http://ADDR/#token=TOKEN`, as Jupyter does; the fragment keeps the token out of request logs; the page trades it for a session cookie (HttpOnly, SameSite=Strict, 12 hours, extended on use); the token and sessions end with the process
+* **Changes:** every POST, PUT, and DELETE must send a custom header (`X-Znfsd: 1`), so a cross-site form can't make one; no CORS; a loopback console answers only to loopback `Host` names, against DNS rebinding
+* **Everything through the control socket:** exports, groups, maps, mounts, locks, and activity, as the CLI's commands; ephemeral entries shown but refused change (409), their controls disabled
+* **Limit:** whoever holds the token is the administrator, with no per-person accounts or roles, which a console reachable only by the daemon's user doesn't need; admin users and passwords stay deferred, in [AGENTS.md](AGENTS.md)
+* **Page:** the [embedded web app pattern](https://github.com/idiomatic/zmachine/blob/main/WEBAPP.common.md): one embedded page, no build step or framework, working at phone width
+
 ## Documentation
 
 With each change, update [AGENTS.md](AGENTS.md), [README.md](README.md), this file, [ARCHITECTURE.md](ARCHITECTURE.md), and [CHANGELOG.md](CHANGELOG.md). Copy each external specification the code relies on into [docs/specifications/](docs/specifications/README.md) and index it there.
