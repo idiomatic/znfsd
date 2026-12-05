@@ -273,7 +273,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 ### High
 
 * **MNT doesn't record the path it mounts:** [mount.zig:287](src/libnfsd/mount.zig:287) makes the handle but never calls `files.remember`, against AGENTS.md's Last-known paths; on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, unprivileged), a mounted subdirectory's handle is stale at the client's first call. Remember it after `handleOf`.
-* **Local users can hijack `znfsd portmap`'s registrations:** SET and UNSET are taken from any loopback address and port, with no owner ([portmap.zig:134](src/libnfsd/portmap.zig:134), [portmap.zig:162](src/libnfsd/portmap.zig:162)), so an unprivileged user UNSETs NFS, MOUNT, NLM, and NSM and SETs their own ports, and clients finding ports through the portmapper go to them; or pre-registers or fills the table so `serve` can't start. Record owners as `rpcbind` does: a reserved source port is the superuser's, and others can't UNSET or SET over its mappings; a root `serve` registers from a reserved port.
 * **macOS refuses every GRANTED_MSG** (inferred from Apple's NFS source): the server's cookie is 8 bytes, the size of macOS's own message ID (`la_xid`), so its `rpc.lockd` takes it as one, finds no request, and answers GRANTED_RES denied, releasing the grant; the blocked process retries after 30 s ([nlm.zig:43](src/libnfsd/nlm.zig:43), [nlm.zig:669](src/libnfsd/nlm.zig:669)). Use another length, such as 16 random bytes, and test with a macOS client.
 
 ### Medium

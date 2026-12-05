@@ -57,15 +57,41 @@ pub const Mapping = struct {
     }
 };
 
+/// Who registered a mapping, as Linux's `rpcbind` tells (its
+/// `is_localroot`): a loopback caller from a reserved port, which only root
+/// can bind, is the superuser; any other loopback caller is unknown.
+pub const Owner = enum {
+    superuser,
+    unknown,
+
+    /// The owner of a call from `address`, or null if it may not change
+    /// the table at all, not being local.
+    pub fn of(address: net.IpAddress) ?Owner {
+        if (!isLocal(address)) return null;
+        return if (address.getPort() < reserved_ports_end) .superuser else .unknown;
+    }
+};
+
+/// Ports below this are reserved: only root binds them.
+pub const reserved_ports_end = 1024;
+
 /// The portmapper's table and RPC program; `service.runPortmap` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
     mutex: Io.Mutex = .init,
-    mappings: std.ArrayList(Mapping) = .empty,
+    mappings: std.ArrayList(Entry) = .empty,
 
     /// Mappings held at most; SET past them answers false. A full table's
     /// DUMP takes 20 KiB.
     pub const max_mappings = 1024;
+    /// Of `max_mappings`, those only the superuser may take, so other
+    /// local users can't fill the table against it.
+    pub const superuser_reserve = 64;
+
+    const Entry = struct {
+        mapping: Mapping,
+        owner: Owner,
+    };
 
     pub fn init(gpa: std.mem.Allocator) Server {
         return .{ .gpa = gpa };
@@ -79,27 +105,39 @@ pub const Server = struct {
         return .{ .prog = prog, .low = vers, .high = vers, .ptr = s, .handle = handle };
     }
 
-    /// Adds a mapping unless one for its program, version, and protocol
-    /// exists, or the table is full; returns whether it was added.
-    pub fn set(s: *Server, io: Io, m: Mapping) error{ OutOfMemory, Canceled }!bool {
+    /// Adds a mapping for `owner` unless one for its program, version, and
+    /// protocol exists, whoever's, as `rpcbind` refuses, or the table is
+    /// full for `owner`; returns whether it was added.
+    pub fn set(s: *Server, io: Io, m: Mapping, owner: Owner) error{ OutOfMemory, Canceled }!bool {
         try s.mutex.lock(io);
         defer s.mutex.unlock(io);
         for (s.mappings.items) |existing| {
-            if (existing.prog == m.prog and existing.vers == m.vers and existing.prot == m.prot) return false;
+            const e = existing.mapping;
+            if (e.prog == m.prog and e.vers == m.vers and e.prot == m.prot) return false;
         }
-        if (s.mappings.items.len >= max_mappings) return false;
-        try s.mappings.append(s.gpa, m);
+        const room: usize = switch (owner) {
+            .superuser => max_mappings,
+            .unknown => max_mappings - superuser_reserve,
+        };
+        if (s.mappings.items.len >= room) return false;
+        try s.mappings.append(s.gpa, .{ .mapping = m, .owner = owner });
         return true;
     }
 
-    /// Removes every mapping for a program and version; returns whether any was.
-    pub fn unset(s: *Server, io: Io, program_: u32, version: u32) Io.Cancelable!bool {
+    /// Removes every mapping for a program and version, unless one isn't
+    /// `owner`'s and `owner` isn't the superuser, as `rpcbind`'s
+    /// `map_unset` refuses; returns whether any was removed.
+    pub fn unset(s: *Server, io: Io, program_: u32, version: u32, owner: Owner) Io.Cancelable!bool {
         try s.mutex.lock(io);
         defer s.mutex.unlock(io);
+        if (owner != .superuser) for (s.mappings.items) |entry| {
+            const m = entry.mapping;
+            if (m.prog == program_ and m.vers == version and entry.owner != owner) return false;
+        };
         var removed = false;
         var i: usize = 0;
         while (i < s.mappings.items.len) {
-            const m = s.mappings.items[i];
+            const m = s.mappings.items[i].mapping;
             if (m.prog == program_ and m.vers == version) {
                 _ = s.mappings.swapRemove(i);
                 removed = true;
@@ -112,10 +150,22 @@ pub const Server = struct {
     pub fn getport(s: *Server, io: Io, program_: u32, version: u32, prot: Prot) Io.Cancelable!u32 {
         try s.mutex.lock(io);
         defer s.mutex.unlock(io);
-        for (s.mappings.items) |m| {
+        for (s.mappings.items) |entry| {
+            const m = entry.mapping;
             if (m.prog == program_ and m.vers == version and m.prot == prot) return m.port;
         }
         return 0;
+    }
+
+    /// The owner of the mapping for a program, version, and protocol.
+    pub fn ownerOf(s: *Server, io: Io, program_: u32, version: u32, prot: Prot) Io.Cancelable!?Owner {
+        try s.mutex.lock(io);
+        defer s.mutex.unlock(io);
+        for (s.mappings.items) |entry| {
+            const m = entry.mapping;
+            if (m.prog == program_ and m.vers == version and m.prot == prot) return entry.owner;
+        }
+        return null;
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -133,11 +183,13 @@ pub const Server = struct {
             .null => {},
             .set => {
                 const m: Mapping = try .decode(&d);
-                try e.boolean(isLocal(ctx.from) and try s.set(ctx.io, m));
+                const owner = Owner.of(ctx.from);
+                try e.boolean(owner != null and try s.set(ctx.io, m, owner.?));
             },
             .unset => {
                 const m: Mapping = try .decode(&d);
-                try e.boolean(isLocal(ctx.from) and try s.unset(ctx.io, m.prog, m.vers));
+                const owner = Owner.of(ctx.from);
+                try e.boolean(owner != null and try s.unset(ctx.io, m.prog, m.vers, owner.?));
             },
             .getport => {
                 const m: Mapping = try .decode(&d);
@@ -146,9 +198,9 @@ pub const Server = struct {
             .dump => {
                 try s.mutex.lock(ctx.io);
                 defer s.mutex.unlock(ctx.io);
-                for (s.mappings.items) |m| {
+                for (s.mappings.items) |entry| {
                     try e.boolean(true);
-                    try m.encode(e);
+                    try entry.mapping.encode(e);
                 }
                 try e.boolean(false);
             },
@@ -187,6 +239,30 @@ pub const Client = struct {
             .address = address,
             .timeout = timeout,
         };
+    }
+
+    /// Opens a client from a reserved port, as `bindresvport` picks one
+    /// (512 to 1023), so a portmapper takes its registrations as the
+    /// superuser's; needs root. Fails with `AddressInUse` if every
+    /// reserved port is taken.
+    pub fn initReserved(io: Io, address: net.IpAddress, timeout: Io.Clock.Duration) net.IpAddress.BindError!Client {
+        const low = 512;
+        const count = reserved_ports_end - low;
+        var start: u16 = undefined;
+        io.random(std.mem.asBytes(&start));
+        for (0..count) |i| {
+            const local_port: u16 = @intCast(low + (start + i) % count);
+            const local: net.IpAddress = switch (address) {
+                .ip4 => .{ .ip4 = .unspecified(local_port) },
+                .ip6 => .{ .ip6 = .unspecified(local_port) },
+            };
+            const socket = local.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| switch (err) {
+                error.AddressInUse => continue,
+                else => |e| return e,
+            };
+            return .{ .io = io, .socket = socket, .address = address, .timeout = timeout };
+        }
+        return error.AddressInUse;
     }
 
     pub fn deinit(c: *Client) void {
@@ -301,23 +377,73 @@ test "serve and use a portmapper on loopback" {
     try testing.expect(!try client.unset(100003, 3));
 }
 
-test "the table holds at most max_mappings" {
+test "the table holds at most max_mappings, the last few the superuser's" {
     var s: Server = .init(testing.allocator);
     defer s.deinit();
-    for (0..Server.max_mappings) |i| {
-        try testing.expect(try s.set(testing.io, .{ .prog = 400000 + @as(u32, @intCast(i)), .vers = 1, .prot = .udp, .port = 1 }));
+    const others = Server.max_mappings - Server.superuser_reserve;
+    for (0..others) |i| {
+        try testing.expect(try s.set(testing.io, .{ .prog = 400000 + @as(u32, @intCast(i)), .vers = 1, .prot = .udp, .port = 1 }, .unknown));
     }
-    try testing.expect(!try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }));
-    try testing.expect(try s.unset(testing.io, 400000, 1));
-    try testing.expect(try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }));
+    try testing.expect(!try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }, .unknown));
+    for (others..Server.max_mappings) |i| {
+        try testing.expect(try s.set(testing.io, .{ .prog = 400000 + @as(u32, @intCast(i)), .vers = 1, .prot = .udp, .port = 1 }, .superuser));
+    }
+    try testing.expect(!try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }, .superuser));
+    try testing.expect(try s.unset(testing.io, 400000, 1, .unknown));
+    try testing.expect(try s.set(testing.io, .{ .prog = 300000, .vers = 1, .prot = .udp, .port = 1 }, .superuser));
 }
 
-test "only local callers change the table" {
+test "only local callers change the table, from a reserved port as the superuser" {
     try testing.expect(isLocal(.{ .ip4 = .loopback(0) }));
     try testing.expect(isLocal(.{ .ip6 = .loopback(0) }));
     try testing.expect(isLocal(.{ .ip6 = .fromIp4(.loopback(0)) }));
     try testing.expect(!isLocal(try .parse("192.168.64.4", 0)));
     try testing.expect(!isLocal(try .parse("fd00::1", 0)));
+    try testing.expectEqual(.superuser, Owner.of(.{ .ip4 = .loopback(1023) }));
+    try testing.expectEqual(.superuser, Owner.of(.{ .ip6 = .loopback(600) }));
+    try testing.expectEqual(.unknown, Owner.of(.{ .ip4 = .loopback(1024) }));
+    try testing.expectEqual(.unknown, Owner.of(.{ .ip6 = .fromIp4(.loopback(40000)) }));
+    try testing.expectEqual(null, Owner.of(try .parse("192.168.64.4", 600)));
+}
+
+test "other local users can't unset or replace the superuser's mappings" {
+    const io = testing.io;
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    const programs = [_]server.Program{s.program()};
+    const Call = struct {
+        fn change(p: []const server.Program, from: net.IpAddress, proc: Proc, m: Mapping) !bool {
+            var args_buf: [16]u8 = undefined;
+            var args: Io.Writer = .fixed(&args_buf);
+            try m.encode(.init(&args));
+            var call_buf: [128]u8 = undefined;
+            var w: Io.Writer = .fixed(&call_buf);
+            const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args.buffered() };
+            try call.encode(.init(&w));
+            var out: [128]u8 = undefined;
+            const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = .udp };
+            const reply = server.dispatch(p, ctx, w.buffered(), &out).?;
+            return std.mem.readInt(u32, reply[24..28], .big) == 1;
+        }
+    };
+    const root: net.IpAddress = .{ .ip4 = .loopback(700) };
+    const skynet: net.IpAddress = .{ .ip4 = .loopback(40000) };
+    const nfs: Mapping = .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 2049 };
+    try testing.expect(try Call.change(&programs, root, .set, nfs));
+    try testing.expectEqual(.superuser, try s.ownerOf(io, 100003, 3, .tcp));
+    // Neither unset nor set over by an unprivileged port.
+    try testing.expect(!try Call.change(&programs, skynet, .unset, nfs));
+    try testing.expect(!try Call.change(&programs, skynet, .set, .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 6666 }));
+    try testing.expectEqual(2049, try s.getport(io, 100003, 3, .tcp));
+    // Unknown owners unset their own; the superuser anyone's.
+    const art: Mapping = .{ .prog = 400000, .vers = 1, .prot = .udp, .port = 4000 };
+    try testing.expect(try Call.change(&programs, skynet, .set, art));
+    try testing.expectEqual(.unknown, try s.ownerOf(io, 400000, 1, .udp));
+    try testing.expect(try Call.change(&programs, skynet, .unset, art));
+    try testing.expect(try Call.change(&programs, skynet, .set, art));
+    try testing.expect(try Call.change(&programs, root, .unset, art));
+    try testing.expect(try Call.change(&programs, root, .unset, nfs));
+    try testing.expectEqual(0, try s.getport(io, 100003, 3, .tcp));
 }
 
 test "no portmapper times out" {

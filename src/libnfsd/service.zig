@@ -6,6 +6,7 @@ const Io = std.Io;
 const net = Io.net;
 const server = @import("server.zig");
 const portmap = @import("portmap.zig");
+const sys = @import("sys.zig");
 
 pub const Ports = struct {
     nfs: u16 = 2049,
@@ -108,14 +109,22 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
         }
     }
 
+    // Kept open until the registrations are undone, so a root server that
+    // drops root after binding still unregisters from its reserved port.
+    var registrar: ?portmap.Client = null;
+    defer if (registrar) |*client| client.deinit();
     var registered = false;
-    defer if (registered) unregister(io, config, registrations);
+    defer if (registered) unregister(&registrar.?, registrations);
     if (config.portmap == .auto) {
         if (!probe(io, config.portmap_address)) {
             diag.set("no portmapper answers at {f}", .{config.portmap_address});
             return error.NoPortmapper;
         }
-        try register(io, config, registrations, listeners.items, diag);
+        registrar = openRegistrar(io, config.portmap_address) catch |err| {
+            diag.set("can't open a socket to register with the portmapper: {t}", .{err});
+            return err;
+        };
+        try register(&registrar.?, registrations, listeners.items, diag);
         registered = true;
     }
 
@@ -182,7 +191,7 @@ pub const Portmapper = struct {
         }
         // Itself, as `rpcbind` lists itself.
         for (listeners.items) |l| for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
-            _ = try table.set(io, .{ .prog = portmap.prog, .vers = portmap.vers, .prot = prot, .port = l.port });
+            _ = try table.set(io, .{ .prog = portmap.prog, .vers = portmap.vers, .prot = prot, .port = l.port }, .superuser);
         };
         return .{
             .arena_state = arena_state,
@@ -271,9 +280,16 @@ fn probe(io: Io, address: net.IpAddress) bool {
     }
 }
 
-fn register(io: Io, config: Config, registrations: []const Registration, listeners: []const Listener, diag: *Diagnostic) Error!void {
-    var client = portmap.Client.init(io, config.portmap_address, .{ .raw = .fromSeconds(1), .clock = .awake }) catch return error.NoPortmapper;
-    defer client.deinit();
+/// A client to register with the portmapper at `address`: as root, from a
+/// reserved port, so the portmapper takes the registrations as the
+/// superuser's, which other local users can't undo or replace (§4).
+fn openRegistrar(io: Io, address: net.IpAddress) net.IpAddress.BindError!portmap.Client {
+    const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(1), .clock = .awake };
+    if (sys.isRoot()) return .initReserved(io, address, timeout);
+    return .init(io, address, timeout);
+}
+
+fn register(client: *portmap.Client, registrations: []const Registration, listeners: []const Listener, diag: *Diagnostic) Error!void {
     for (registrations) |r| {
         var v = r.program.low;
         while (v <= r.program.high) : (v += 1) {
@@ -287,7 +303,7 @@ fn register(io: Io, config: Config, registrations: []const Registration, listene
         }
     }
     // None was registered, so any registered from here on is ours.
-    errdefer unregister(io, config, registrations);
+    errdefer unregister(client, registrations);
     for (listeners) |l| for (l.programs) |p| {
         var v = p.low;
         while (v <= p.high) : (v += 1) {
@@ -303,9 +319,7 @@ fn register(io: Io, config: Config, registrations: []const Registration, listene
     };
 }
 
-fn unregister(io: Io, config: Config, registrations: []const Registration) void {
-    var client = portmap.Client.init(io, config.portmap_address, .{ .raw = .fromSeconds(1), .clock = .awake }) catch return;
-    defer client.deinit();
+fn unregister(client: *portmap.Client, registrations: []const Registration) void {
     for (registrations) |r| {
         var v = r.program.low;
         while (v <= r.program.high) : (v += 1) _ = client.unset(r.program.prog, v) catch {};
@@ -356,6 +370,9 @@ test "register with an existing portmapper, serve, and unregister" {
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.NotRegistered;
     try testing.expectEqual(port, try client.getport(100005, 1, .tcp));
+    // Root registers from a reserved port, as the superuser.
+    const owner: portmap.Owner = if (sys.isRoot()) .superuser else .unknown;
+    try testing.expectEqual(owner, try pmap.ownerOf(io, 100005, 3, .udp));
 
     var address = loopback;
     address.setPort(@intCast(port));
