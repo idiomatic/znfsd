@@ -111,6 +111,23 @@ pub const Caller = struct {
         };
     }
 
+    /// Forgets every port remembered for `host`, as when it restarts
+    /// (SM_NOTIFY) or its locks are freed (FREE_ALL), since its programs
+    /// may have moved.
+    pub fn forgetHost(c: *Caller, io: Io, host: net.IpAddress) void {
+        var key = host;
+        key.setPort(0);
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        var i: usize = 0;
+        while (i < c.len) {
+            if (c.ports[i].host.eql(&key)) {
+                c.ports[i] = c.ports[c.len - 1];
+                c.len -= 1;
+            } else i += 1;
+        }
+    }
+
     /// Where `host` serves `prog`: remembered, or asked of its portmapper.
     fn locate(c: *Caller, io: Io, host: net.IpAddress, prog: u32, vers: u32) Error!net.IpAddress {
         var target = host;
@@ -221,6 +238,22 @@ test "call a program registered with a host's portmapper" {
     try caller.send(io, loopback, 0x20000777, 1, 1, &big);
     const too_big: [max_args + 4]u8 = @splat(0);
     try testing.expectError(error.TooLong, caller.send(io, loopback, 0x20000777, 1, 1, &too_big));
+}
+
+test "a host's ports are forgotten together" {
+    const io = testing.io;
+    var caller: Caller = .{};
+    const hal: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 64, 9 }, .port = 0 } };
+    const art: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 64, 10 }, .port = 0 } };
+    caller.remember(io, hal, 100021, 4, 4045);
+    caller.remember(io, hal, 100024, 1, 4046);
+    caller.remember(io, art, 100021, 4, 4047);
+    var from = hal;
+    from.setPort(700); // whatever port it called from
+    caller.forgetHost(io, from);
+    try testing.expectEqual(null, try caller.lookup(io, hal, 100021, 4));
+    try testing.expectEqual(null, try caller.lookup(io, hal, 100024, 1));
+    try testing.expectEqual(4047, try caller.lookup(io, art, 100021, 4));
 }
 
 test "replies count only from where the call went" {

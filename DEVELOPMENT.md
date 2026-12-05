@@ -300,7 +300,7 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **Client bytes reach the admin's terminal unescaped:** `lock list`, `mount list`, and NLM warnings print `caller_name` and client-made paths raw ([commands.zig:311](src/znfsd/commands.zig:311), [nlm.zig:680](src/libnfsd/nlm.zig:680)). Escape control bytes.
 * **Per-/64 limits let one subscriber fill every reserve:** about a /55 takes all locks, 76 /64s the blocked queue ([quota.zig:7](src/libnfsd/quota.zig:7)). Also cap per /56 or /48.
 * **No `reply_bound` for MOUNT, NLM, or NSM:** each TCP call reserves a whole record, so a peer not reading NULL replies holds 16 MiB per connection ([server.zig](src/libnfsd/server.zig)). Bound each.
-* **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). Forget a host's ports on its notice.
+* **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). `callback.Caller.forgetHost` forgets a host's ports; NLM's SM_NOTIFY and FREE_ALL handling is still to call it.
 * **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
 * **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
 * **Ephemeral entries aren't checked against each other:** `serve /srv:rw /srv:ro` keeps the first silently ([daemon.zig:72](src/znfsd/daemon.zig:72)). Run `config.check` over them.

@@ -46,6 +46,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * Module dependencies go one way, listed in [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies), and `zig build test` fails on any import the list doesn't name ([layering.zig](src/layering.zig)); libnfsd's `nfs.statusName` moves to `server.statusName`, so MOUNT no longer imports NFS, and the test of MOUNT and NFS over an adopted connection moves from `server` to `nfs`, so `server` imports neither
 * [SECURITY.md](SECURITY.md): who and what znfsd trusts, how to report a vulnerability, and every parser of untrusted input with its bounds and fuzz target; new fuzz targets for replies to the server's own calls (now read by one function, `rpc.decodeReply`), Linux's mount points, and the state file
 * [tools/stop/loop.sh](tools/stop/README.md) starts and stops the daemon repeatedly, unprivileged, counting `stop`s that fail or hang
+* libnfsd's `callback.Caller.forgetHost`, forgetting every callback port remembered for a host, as when it restarts
 
 ### Changed
 
