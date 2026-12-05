@@ -743,7 +743,8 @@ const Drop = struct {
         while (reader.next()) |entry| {
             const name = entry.name;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (d.socket_path) |socket| if (std.mem.eql(u8, name, std.fs.path.basename(socket))) continue;
+            // The socket, and the lock claiming it.
+            if (d.socket_path) |socket| if (durable.owns(std.fs.path.basename(socket), name)) continue;
             const ours = for ([_][]const u8{ d.state_path, d.config_path }) |path| {
                 if (durable.owns(std.fs.path.basename(path), name)) break true;
             } else false;
@@ -992,7 +993,7 @@ test "--run-as takes a directory holding the config file and its socket, and not
         .config_path = config_path,
         .socket_path = try control.besideConfig(arena, config_path),
     };
-    for ([_][]const u8{ "znfsd.conf", "znfsd.conf.sock", "znfsd.conf.tmp-0123456789abcdef", "znfsd.conf.lock" }) |name| {
+    for ([_][]const u8{ "znfsd.conf", "znfsd.conf.sock", "znfsd.conf.tmp-0123456789abcdef", "znfsd.conf.lock", "znfsd.conf.sock.lock" }) |name| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
     }
     const z = try arena.dupeSentinel(u8, dir, 0);

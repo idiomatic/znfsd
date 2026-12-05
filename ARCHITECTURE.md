@@ -128,7 +128,7 @@ libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, p
 znfsd/cli:
 znfsd/durable: libnfsd
 znfsd/activity: libnfsd
-znfsd/control: libnfsd
+znfsd/control: libnfsd, durable
 znfsd/config: libnfsd, durable
 znfsd/state: libnfsd, durable
 znfsd/ephemeral: libnfsd, config
@@ -350,7 +350,7 @@ Peers are checked by their credentials (`getpeereid` on macOS, `SO_PEERCRED` on 
 
 ### The claim
 
-`serve` claims the socket before changing anything stored, so a second `serve` leaves the first's state alone. It binds first, and only if the path is taken checks what's there through its directory, opened once, so no change to the path's directories between check and removal can aim the removal elsewhere: a socket file nobody answers on is stale and replaced, one that answers means another daemon is running, and anything else at the path is left alone and `serve` fails. At exit, it removes the socket through the directory it was bound in, kept open, and only if it's still the file bound, by device and inode. Without a socket, nothing stops a second `serve` changing stored state before its ports collide.
+`serve` claims the socket before changing anything stored, so a second `serve` leaves the first's state alone. It binds first, and only if the path is taken checks what's there through its directory, opened once, so no change to the path's directories between check and removal can aim the removal elsewhere: a socket file nobody answers on is stale and replaced, one that answers means another daemon is running (checking, removing, and binding again hold `SOCKET.lock`, locked as config edits are, so of two daemons finding one stale socket the second finds the first's rather than removing it, and one waiting over 5 s for the lock takes it for another daemon starting), and anything else at the path is left alone and `serve` fails. At exit, it removes the socket through the directory it was bound in, kept open, and only if it's still the file bound, by device and inode. Without a socket, nothing stops a second `serve` changing stored state before its ports collide.
 
 ### Activity
 

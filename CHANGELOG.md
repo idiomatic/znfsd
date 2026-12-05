@@ -70,6 +70,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * RENAME and LINK answer ACCES, not STALE, when the caller can't reach the target directory: their second handle is found as the server, as the first is, and only then used as the caller
 * A UMNT from a host no export rule covers no longer looks up each component of its path as the server; its records match by the path's text, trailing slashes trimmed
 * MNT keeps the path of the handle it answers, so a mounted subdirectory's handle resolves on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root), rather than going stale at the client's first call; and MNT records a mount only once its handle is made, so a failure leaves no record
+* Two `serve`s starting at once over a stale control socket can no longer both claim it, the second removing the first's: they check, remove, and bind it under `SOCKET.lock`
 * Config edits lock `CONFIG.lock` beside the file, mode 0600, rather than its directory, which any local user could lock to hold up every command, `stop`, and SIGTERM; an edit waits at most 5 s for another's, then fails
 * Each reread of the config file keeps only the export table it builds, not the file's text and parse, which stayed in memory until exit
 * `serve` refuses ephemeral entries given twice, such as `/srv:rw /srv:ro` or one REMOTE in two `--map`s, with exit 2, naming both, rather than keeping the first silently

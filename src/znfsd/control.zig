@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const sys = @import("libnfsd").sys;
+const durable = @import("durable.zig");
 
 const log = std.log.scoped(.znfsd);
 
@@ -240,7 +241,15 @@ pub const Listener = struct {
 /// once, so a path whose directories change between can't aim the removal
 /// elsewhere; within that directory, only someone who may write it can
 /// swap the entry, and they could remove what they swap in themselves.
+/// Checking, removing, and binding again hold `PATH.lock` (`durable`'s
+/// lock), so of two daemons finding one stale socket, the second finds the
+/// first's rather than removing it; one waiting past `durable.lock_wait`
+/// is taken for another daemon starting.
 pub fn listen(io: Io, path: []const u8) ListenError!Listener {
+    return listenWaiting(io, path, durable.lock_wait);
+}
+
+fn listenWaiting(io: Io, path: []const u8, wait: Io.Duration) ListenError!Listener {
     const p: Path = try .init(path);
     const address = p.address();
     // Only the owner may connect, from the moment the socket exists.
@@ -251,6 +260,13 @@ pub fn listen(io: Io, path: []const u8) ListenError!Listener {
     const dir = openDir(path) orelse return error.AccessDenied;
     errdefer sys.closeFd(dir);
     const name = p.name();
+    var claim: durable.File = .{ .dir = dir, .path = path, .name = name };
+    var diag: durable.Diagnostic = .{};
+    claim.lock(io, wait, &diag) catch |err| return switch (err) {
+        error.Busy => error.InUse,
+        error.Failed, error.OutOfMemory => error.AccessDenied,
+    };
+    defer claim.unlock();
     var attr: sys.Attr = undefined;
     switch (sys.statAt(dir, name, &attr)) {
         .SUCCESS => {
@@ -578,6 +594,36 @@ test "listen replaces only a socket" {
     var server = try listen(io, path);
     server.close(io);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "c.sock", .{ .follow_symlinks = false }));
+}
+
+test "a stale socket is claimed under its lock, so two daemons can't both claim it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
+    var stale = try listen(io, path);
+    abandon(&stale, io);
+
+    // Another daemon, claiming it meanwhile, holds the lock: this one
+    // waits, then takes it for another daemon starting, and leaves the
+    // socket alone.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var diag: durable.Diagnostic = .{};
+    var other: durable.File = try .open(io, arena_state.allocator(), path, .existing, &diag);
+    try other.lock(io, .fromSeconds(1), &diag);
+    const before = try tmp.dir.statFile(io, "c.sock", .{ .follow_symlinks = false });
+    try testing.expectError(error.InUse, listenWaiting(io, path, .fromMilliseconds(100)));
+    const after = try tmp.dir.statFile(io, "c.sock", .{ .follow_symlinks = false });
+    try testing.expectEqual(before.inode, after.inode);
+
+    // Released, it's claimed.
+    other.close();
+    var server = try listenWaiting(io, path, .fromMilliseconds(100));
+    server.close(io);
 }
 
 test "closing removes only the socket file bound" {

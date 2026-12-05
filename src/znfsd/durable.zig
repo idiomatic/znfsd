@@ -15,6 +15,11 @@ const sys = libnfsd.sys;
 
 pub const Error = error{ Failed, OutOfMemory };
 
+pub const LockError = Error || error{
+    /// Another held the lock past the wait.
+    Busy,
+};
+
 pub const OpenError = Error || error{
     /// The directory doesn't exist, nor was it to be created.
     Missing,
@@ -100,8 +105,7 @@ pub const File = struct {
     }
 
     pub fn close(f: *File) void {
-        if (f.lock_fd >= 0) sys.closeFd(f.lock_fd);
-        f.lock_fd = -1;
+        f.unlock();
         sys.closeFd(f.dir);
         f.dir = -1;
     }
@@ -113,7 +117,7 @@ pub const File = struct {
     /// it. The lock is `NAME.lock` beside the file, mode 0600, never a
     /// link, and its owner's: a lock others could open, such as the
     /// directory, would let any local user hold every edit up.
-    pub fn lock(f: *File, io: Io, wait: Io.Duration, diag: *Diagnostic) Error!void {
+    pub fn lock(f: *File, io: Io, wait: Io.Duration, diag: *Diagnostic) LockError!void {
         var buf: [256]u8 = undefined;
         const name = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.name, lock_suffix }, 0) catch unreachable;
         const flags: std.c.O = .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
@@ -148,11 +152,17 @@ pub const File = struct {
             if (locked) break;
             if (Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) {
                 diag.set("{s}: another edit has held it for {d} s; try again", .{ f.path, wait.toSeconds() });
-                return error.Failed;
+                return error.Busy;
             }
             io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
         f.lock_fd = fd;
+    }
+
+    /// Releases the lock, if held.
+    pub fn unlock(f: *File) void {
+        if (f.lock_fd >= 0) sys.closeFd(f.lock_fd);
+        f.lock_fd = -1;
     }
 
     /// The file's contents, at most `max` bytes, or null if there's none.
@@ -370,7 +380,7 @@ test "edits lock a 0600 file of their own, not the directory, and wait for it on
     // Another edit waits, then gives up.
     var second: File = try .open(io, arena, path, .existing, &diag);
     defer second.close();
-    try testing.expectError(error.Failed, second.lock(io, .fromMilliseconds(100), &diag));
+    try testing.expectError(error.Busy, second.lock(io, .fromMilliseconds(100), &diag));
     try testing.expectStringEndsWith(diag.message(), "znfsd.conf: another edit has held it for 0 s; try again");
     // Once the first ends, it goes ahead.
     f.close();

@@ -470,7 +470,7 @@ pub const Edit = struct {
         };
         errdefer file.close();
         file.lock(io, durable.lock_wait, &diag) catch |e| switch (e) {
-            error.Failed => {
+            error.Failed, error.Busy => {
                 try err.print("znfsd: {s}\n", .{diag.message()});
                 file.close();
                 return null;
