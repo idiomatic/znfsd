@@ -60,6 +60,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* RENAME and LINK answer ACCES, not STALE, when the caller can't reach the target directory: their second handle is found as the server, as the first is, and only then used as the caller
 * A UMNT from a host no export rule covers no longer looks up each component of its path as the server; its records match by the path's text, trailing slashes trimmed
 * MNT keeps the path of the handle it answers, so a mounted subdirectory's handle resolves on a Linux server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root), rather than going stale at the client's first call; and MNT records a mount only once its handle is made, so a failure leaves no record
 * Large config files parse quickly: duplicate rules and map entries, and `map=` naming no map, are found through hash maps rather than by comparing every line with every other, so a 20,000-line file parses in 90 ms rather than 35 s in a Debug build (17 ms rather than 1.3 s in ReleaseSafe); its messages and line numbers are unchanged

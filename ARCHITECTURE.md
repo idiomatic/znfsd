@@ -300,7 +300,7 @@ As root without `--run-as`, each NFS request acts as its caller once its file's 
 - **Linux:** per-thread `setfsuid`, `setfsgid`, and `setgroups` system calls (libc's wrappers would change every thread), which also drops root's file-system overrides, then a per-thread `capset` clearing the rest of root's effective capabilities (quota and reserved-block bypass among them) unless the caller is root, restored first on return, as `setgroups` needs them; if it fails, the request does.
 - **macOS:** `pthread_setugid_np`, which takes supplementary groups from the host's membership rather than the client's, and gives new entries their directory's group under BSD rules, so znfsd then sets the caller's group where the host allows it.
 
-Each request returns to the server's identity when it ends, and learning a file system's ID and finding a file through the kernel pause the caller's identity; if it can't be resumed, the request fails rather than go on as the server. Identity belongs to the OS thread, not the task (§12).
+Each request returns to the server's identity when it ends. Handles are found as the server, a second one (RENAME's and LINK's) too, so a file the caller can't reach is ACCES when used, not STALE; learning a file system's ID and finding a file through the kernel pause the caller's identity too; if it can't be resumed, the request fails rather than go on as the server. Identity belongs to the OS thread, not the task (§12).
 
 ### Owner override
 

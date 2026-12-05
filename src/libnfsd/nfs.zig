@@ -462,7 +462,14 @@ const Request = struct {
         if (!r.table.admits(r.ctx.from, null)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         var attr: sys.Attr = undefined;
-        const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
+        // As the server, as the first handle was, even after acting as the
+        // caller for it (RENAME's and LINK's second): whether a file exists
+        // isn't the caller's to decide, but whether they may reach it is,
+        // when it's used.
+        const caller = sys.pause();
+        const resolved = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr);
+        try sys.@"resume"(caller);
+        const path = resolved catch |err| switch (err) {
             error.Stale => return .{ .failed = .stale },
             error.Canceled, error.ResumeFailed => |e| return e,
         };
@@ -3239,6 +3246,39 @@ test "case-variant names reach a nested export only under its rule" {
     try testing.expectEqual(Status.acces, try mntStatus(&f, on_disk));
     f.from = try .parse("10.9.9.9", 800);
     try testing.expectEqual(Status.ok, try mntStatus(&f, on_disk));
+}
+
+test "RENAME's and LINK's second handle is found as the server, then refused as the caller" {
+    if (!sys.isRoot()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    try f.tmp.dir.createDirPath(io, "share/p/x");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/mine", .data = "" });
+    var buf: [sys.max_path + 1]u8 = undefined;
+    for ([_][]const u8{ "", "/p", "/p/x", "/mine" }) |s| {
+        const z = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.root, s }, 0);
+        try testing.expectEqual(sys.E.SUCCESS, sys.chownIn(std.c.AT.FDCWD, z, 1000, 1000));
+    }
+    const root = try f.rootHandle();
+    const x = (try f.lookup((try f.lookup(root, "p")).ok, "x")).ok;
+    // The caller can't pass through p to reach x.
+    try f.tmp.dir.setFilePermissions(io, "share/p", .fromMode(0), .{});
+    f.uid = 1000;
+    f.gid = 1000;
+    const nfs = f.nfs.program();
+    var a: Args = .{};
+    var e = a.start(root);
+    try e.string("mine");
+    try e.opaque_(&x);
+    try e.string("mine");
+    _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
+    const mine = (try f.lookup(root, "mine")).ok;
+    e = a.start(mine);
+    try e.opaque_(&x);
+    try e.string("again");
+    _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
 }
 
 /// Whether this server finds files by handle through the kernel: always on
