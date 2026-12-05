@@ -7,6 +7,9 @@
 # A vX.Y.Z tag also checks that it's build.zig.zon's version with a
 # CHANGELOG.md section, builds release archives on each platform's own
 # runner (.github/dist.sh), and publishes them as a GitHub Release.
+# Container images are pinned by their multi-platform index's digest (as
+# Docker Hub served them on 2026-12-04), with the version they were for;
+# move a pin by looking up the tag's new digest.
 name: CI
 
 # Pushes and pull requests changing only documentation skip the builds;
@@ -55,7 +58,7 @@ jobs:
       # container can't load the modules first.
       - name: Build, test, and run the interoperability tests on Fedora
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:latest sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euc '
             dnf install -y --setopt=install_weak_deps=False curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux iproute procps-ng kmod
             . .github/zig.sh
             zig build test --summary all
@@ -78,7 +81,7 @@ jobs:
       # JavaScript actions can't run in Alpine containers, so run it directly.
       - name: Build, test, and run the interoperability tests on Alpine
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:latest sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc sh -euc '
             apk add --no-cache curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux coreutils iproute2 procps kmod
             . .github/zig.sh
             zig build test --summary all
@@ -103,7 +106,7 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     # As root, so acting as callers comes into play.
-    container: fedora:latest
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
