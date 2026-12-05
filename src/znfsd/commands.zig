@@ -507,6 +507,24 @@ test "a bad file is refused, by lists and edits, and left alone" {
     try testing.expectStringEndsWith(s.err.written(), "etc/znfsd.conf:2: skynet: not rw, ro, squash=root|all|none, or map=MAP\n");
 }
 
+test "clients needing quotes are written so the file reads back" {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    const c = s.context();
+    try testing.expectEqual(0, try run(c, .group, .add, &.{ "my lab", "10.1.0.0/16" }));
+    try testing.expectEqual(0, try run(c, .@"export", .add, &.{ s.dir, "@my lab", "ro" }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(s.arena.allocator(),
+        \\group "my lab" 10.1.0.0/16
+        \\export {s} "@my lab" ro squash=root
+        \\
+    , .{s.dir}), try s.text());
+    // Later commands still read it.
+    try testing.expectEqual(0, try run(c, .@"export", .set, &.{ s.dir, "@my lab", "rw" }));
+    try testing.expectEqual(1, try s.rules());
+    try testing.expectEqualStrings("", s.err.written());
+}
+
 test "clients are one key however they're written" {
     var s: Scratch = undefined;
     try s.init();

@@ -490,6 +490,15 @@ pub const Edit = struct {
     pub fn commit(e: *Edit, io: Io, arena: std.mem.Allocator, err: *Io.Writer) !bool {
         const text = try e.config.render(arena);
         if (std.mem.eql(u8, text, e.original)) return true;
+        // Read back before writing, so no command writes a file every
+        // later read refuses.
+        switch (try parse(arena, text)) {
+            .ok => {},
+            .bad => |problems| {
+                for (problems) |p| try err.print("znfsd: {s}: the edit would make line {d} unreadable ({s}); nothing written\n", .{ e.file.path, p.line, p.message });
+                return false;
+            },
+        }
         var diag: durable.Diagnostic = .{};
         const now = e.file.read(arena, max_size, &diag) catch |x| switch (x) {
             error.Failed => {
@@ -797,7 +806,9 @@ fn writeEntry(arena: std.mem.Allocator, w: *Io.Writer, e: Entry) !void {
         .@"export" => |r| {
             try w.writeByte(' ');
             try writeWord(w, r.path);
-            try w.print(" {s} {s} squash={t}", .{ r.client.key, if (r.options.read_only) "ro" else "rw", r.options.squash });
+            try w.writeByte(' ');
+            try writeWord(w, r.client.key);
+            try w.print(" {s} squash={t}", .{ if (r.options.read_only) "ro" else "rw", r.options.squash });
             if (r.options.map) |m| {
                 try w.writeByte(' ');
                 try writeWord(w, try std.fmt.allocPrint(arena, "map={s}", .{m}));
@@ -806,7 +817,10 @@ fn writeEntry(arena: std.mem.Allocator, w: *Io.Writer, e: Entry) !void {
         .group => |g| {
             try w.writeByte(' ');
             try writeWord(w, g.name);
-            for (g.members.items) |m| try w.print(" {s}", .{m.key});
+            for (g.members.items) |m| {
+                try w.writeByte(' ');
+                try writeWord(w, m.key);
+            }
         },
         .map => |m| {
             try w.writeByte(' ');
@@ -1156,6 +1170,26 @@ test "an edit refuses to overwrite a change saved since it read the file" {
     try testing.expect(try e.commit(io, arena, &err.writer));
     e.end();
     try testing.expectEqualStrings("group ops *\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
+}
+
+test "an edit that wouldn't read back is refused, and the file left alone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{buf[0..try tmp.dir.realPath(io, &buf)]});
+    var err: Io.Writer.Allocating = .init(arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = "group lab 10.1.0.0/16\n" });
+    var e = (try Edit.begin(io, arena, path, &err.writer)).?;
+    defer e.end();
+    // No command makes a relative path, but nothing written may hold one.
+    try e.config.putRule(arena, .{ .path = "srv", .client = .{ .client = .any, .key = "*" }, .options = .{} });
+    try testing.expect(!try e.commit(io, arena, &err.writer));
+    try testing.expectStringEndsWith(err.written(), "znfsd.conf: the edit would make line 2 unreadable (srv: not an absolute path); nothing written\n");
+    try testing.expectEqualStrings("group lab 10.1.0.0/16\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
 }
 
 test "words that need it are quoted, and read back" {
