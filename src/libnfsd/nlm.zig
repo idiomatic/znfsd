@@ -598,9 +598,13 @@ pub const Nlm = struct {
         }
     }
 
-    /// Handles GRANTED_RES from `from`: a confirmed grant is done; a
-    /// refused one is released; one refused in the client's grace period
-    /// is sent again.
+    /// Handles GRANTED_RES from `from`: a confirmed grant is done; one
+    /// refused in the client's grace period is sent again; one otherwise
+    /// refused is released if it was sent once, else kept, as the client
+    /// may have taken an earlier send whose confirmation was lost or late
+    /// and refuses the resend for finding nothing waiting (as Linux's and
+    /// macOS's lock managers do), and a client that doesn't want it asks
+    /// again or cancels.
     fn confirm(n: *Nlm, io: Io, cookie: []const u8, from: net.IpAddress, stat: Stat) !void {
         var from_buf: [64]u8 = undefined;
         const text = nsm_.addressText(from, &from_buf);
@@ -616,7 +620,7 @@ pub const Nlm = struct {
             return;
         };
         defer n.freeGrant(g);
-        if (stat != .granted) try n.releaseGranted(io, g);
+        if (stat != .granted and g.sent == 1) try n.releaseGranted(io, g);
     }
 
     /// Releases a grant's lock, which its client doesn't hold, and grants
@@ -1230,7 +1234,8 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     try testing.expectError(error.Timeout, client.nextWithin(&buf, .fromMilliseconds(500)));
     try testing.expect(try f.locks.hostHolds(io, "hal"));
 
-    // A refused grant is released.
+    // A refused grant is released, sent once; resends wait long enough.
+    f.nlm.grant_interval = .{ .raw = .fromSeconds(10), .clock = .awake };
     try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .block = true, .cookie = "art1" }).lockArgs(&a, &f.handle)));
     try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, hal.unlockArgs(&a, &f.handle)));
     cookie = try grantCookie(client, &buf);
@@ -1239,6 +1244,34 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     try xdr.Encoder.init(&w).enumeration(Stat.denied);
     try testing.expectEqual(null, try f.dispatch(ctx, .granted_res, w.buffered(), &out));
     try testing.expect(!try f.locks.hostHolds(io, "art"));
+}
+
+test "a resent grant refused is kept, as the client may hold it from an earlier send" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.nlm.grant_interval = .{ .raw = .fromMilliseconds(10), .clock = .awake };
+    const client: Client = try .init(&f.nlm);
+    defer client.deinit();
+    const ctx: server.Context = .{ .io = io, .from = .{ .ip4 = .loopback(800) }, .protocol = .udp };
+    var a: [512]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, (Request{ .who = "hal", .svid = 2, .block = true }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
+    // hal took the first send, its confirmation lost; it refuses the second.
+    const cookie = try grantCookie(client, &buf);
+    try testing.expectEqualSlices(u8, &cookie, &try grantCookie(client, &buf));
+    var res: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&res);
+    try xdr.Encoder.init(&w).opaque_(&cookie);
+    try xdr.Encoder.init(&w).enumeration(Stat.denied);
+    var out: [512]u8 = undefined;
+    try testing.expectEqual(null, try f.dispatch(ctx, .granted_res, w.buffered(), &out));
+    try testing.expectEqual(0, f.nlm.grants.items.len);
+    try testing.expect(try f.locks.hostHolds(io, "hal"));
+    try testing.expect(f.status.hosts.contains(.{ .name = "hal", .address = "127.0.0.1" }));
 }
 
 test "a client cancelling a grant it never heard of releases it" {

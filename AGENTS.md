@@ -83,7 +83,8 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 
 ### Locking
 * **NLM access:** as Linux's server opens a file to lock it: exclusive locks need write permission and a read-write export, shared ones read, TEST either, owners whatever the mode; by AUTH_SYS after squash and maps (anon without them); refused with `NLM4_FAILED`
-* **NLM callbacks:** at most 64 at once; GRANTED_MSG resent until GRANTED_RES confirms it or the request repeats; released after five sends, a refusal, or a CANCEL (§8)
+* **NLM callbacks:** at most 64 at once; GRANTED_MSG resent until GRANTED_RES confirms it or the request repeats; released after five sends, a refusal of its only send, or a CANCEL; a refused resend is kept, as the client may hold an earlier send whose confirmation was lost (§8)
+* **Limit:** a client refusing a grant whose refusal of the first send was lost keeps the lock until it unlocks, frees, or restarts, as nothing tells it from a client that holds it
 * **SM_NOTIFY and FREE_ALL:** monitored hosts are keyed by name and address together, each pair notified and released on its own; release only what the names they give hold from their address, FREE_ALL whether monitored or not (NM_LOCK's locks never are); SM_NOTIFY's name matches ignoring case, and by first label unless an address literal; an address with one monitored name releases it whatever's given
 * **Limit:** a neighbor at the same address can still give another's name, which AUTH_SYS can't tell apart
 * **Restart:** increment the NSM state number; once every service is bound and registered, send SM_NOTIFY to monitored hosts, 64 at once, in up to five rounds 2 s apart
