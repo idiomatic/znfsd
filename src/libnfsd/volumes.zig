@@ -34,11 +34,12 @@ pub const Volumes = struct {
 
     pub const Mount = struct {
         id: u64,
-        /// An export root, or a mount point beneath one.
+        /// An export root, or a mount point beneath one: on Linux, opened
+        /// for each lookup, not held, so it can be unmounted.
         path: [:0]u8,
-        /// On Linux, that directory opened for reading, for
-        /// `open_by_handle_at`; else -1.
-        fd: sys.Fd,
+        /// Its device and mount, to check it's the same when opened again.
+        dev: u64,
+        mnt: u64,
         /// On macOS, its `f_fsid`, for `fsgetpath`.
         fsid: [2]i32,
     };
@@ -60,10 +61,7 @@ pub const Volumes = struct {
     }
 
     fn freeMounts(v: *Volumes, mounts: []Mount) void {
-        for (mounts) |m| {
-            if (m.fd >= 0) sys.closeFd(m.fd);
-            v.gpa.free(m.path);
-        }
+        for (mounts) |m| v.gpa.free(m.path);
         v.gpa.free(mounts);
     }
 
@@ -197,18 +195,37 @@ pub const Volumes = struct {
             try v.mutex.lock(io);
             known = v.has(id);
         }
-        defer v.mutex.unlock(io);
-        var n: usize = 0;
+        // Copied, to open them once the lock is released, as an open can
+        // block (a dead network mount).
+        var taken: [out.len]struct { path: [sys.max_path + 1]u8, len: usize, dev: u64, mnt: u64, fsid: [2]i32 } = undefined;
+        var count: usize = 0;
         for (v.mounts) |m| {
-            if (n == out.len) break;
+            if (count == out.len) break;
             const take = if (known) m.id == id else root != null and std.mem.eql(u8, m.path, root.?);
             if (!take) continue;
+            const t = &taken[count];
+            @memcpy(t.path[0..m.path.len], m.path);
+            t.path[m.path.len] = 0;
+            t.len = m.path.len;
+            t.dev = m.dev;
+            t.mnt = m.mnt;
+            t.fsid = m.fsid;
+            count += 1;
+        }
+        v.mutex.unlock(io);
+        var n: usize = 0;
+        for (taken[0..count]) |*t| {
             var fd: sys.Fd = -1;
-            if (m.fd >= 0) {
-                fd = std.c.dup(m.fd);
-                if (fd < 0) continue;
+            if (builtin.os.tag == .linux) {
+                // For `open_by_handle_at`, on the same mount as scanned.
+                if (sys.openSafe(t.path[0..t.len :0], .{ .DIRECTORY = true }, 0, &fd) != .SUCCESS) continue;
+                var a: sys.Attr = undefined;
+                if (sys.fstat(fd, &a) != .SUCCESS or a.dev != t.dev or a.mnt != t.mnt) {
+                    sys.closeFd(fd);
+                    continue;
+                }
             }
-            out[n] = .{ .fd = fd, .fsid = m.fsid };
+            out[n] = .{ .fd = fd, .fsid = t.fsid };
             n += 1;
         }
         return n;
@@ -224,10 +241,7 @@ pub const Volumes = struct {
     fn scan(v: *Volumes, io: Io, rules: []const exports.Rule) Io.Cancelable!void {
         var found: std.ArrayList(Mount) = .empty;
         defer {
-            for (found.items) |m| {
-                if (m.fd >= 0) sys.closeFd(m.fd);
-                v.gpa.free(m.path);
-            }
+            for (found.items) |m| v.gpa.free(m.path);
             found.deinit(v.gpa);
         }
         const points = sys.mountPoints(v.gpa) catch &.{};
@@ -259,6 +273,7 @@ pub const Volumes = struct {
         if (path.len > sys.max_path) return;
         const z = v.gpa.dupeSentinel(u8, path, 0) catch return;
         var fd: sys.Fd = undefined;
+        // XFS's UUID needs it open for reading.
         const e = if (builtin.os.tag == .linux) sys.openSafe(z, .{ .DIRECTORY = true }, 0, &fd) else sys.openDirSafe(z, &fd);
         var vol: sys.Volume = undefined;
         if (e != .SUCCESS or sys.volumeOf(fd, &vol) != .SUCCESS) {
@@ -266,17 +281,11 @@ pub const Volumes = struct {
             v.gpa.free(z);
             return;
         }
-        if (builtin.os.tag != .linux) {
-            sys.closeFd(fd);
-            fd = -1;
-        }
+        sys.closeFd(fd);
         try v.mutex.lock(io);
         const id = v.add(.{ .dev = vol.dev, .mnt = vol.mnt }, vol);
         v.mutex.unlock(io);
-        list.append(v.gpa, .{ .id = id, .path = z, .fd = fd, .fsid = vol.fsid }) catch {
-            if (fd >= 0) sys.closeFd(fd);
-            v.gpa.free(z);
-        };
+        list.append(v.gpa, .{ .id = id, .path = z, .dev = vol.dev, .mnt = vol.mnt, .fsid = vol.fsid }) catch v.gpa.free(z);
     }
 };
 
@@ -393,6 +402,35 @@ test "mounted devices include the root's" {
     var attr: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat("/", &attr));
     try testing.expect(std.mem.indexOfScalar(u64, devs, attr.dev) != null);
+}
+
+test "a scan leaves the mounts beneath exports free to unmount" {
+    if (builtin.os.tag != .linux or !sys.isRoot()) return error.SkipZigTest;
+    const io = testing.io;
+    const linux = std.os.linux;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "share/m");
+    var buf: [sys.max_path]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/share", .{buf[0..n]}, 0);
+    defer testing.allocator.free(root);
+    const point = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/m", .{root}, 0);
+    defer testing.allocator.free(point);
+    if (linux.errno(linux.mount("none", point, "tmpfs", 0, 0)) != .SUCCESS) return error.SkipZigTest;
+    var mounted = true;
+    defer if (mounted) {
+        _ = linux.umount2(point, linux.MNT.DETACH);
+    };
+    var v: Volumes = .init(testing.allocator);
+    defer v.deinit();
+    const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{} }};
+    var out: [4]Volumes.Candidate = undefined;
+    const got = try v.candidates(io, 12345, &rules, root, &out);
+    for (out[0..got]) |c| sys.closeFd(c.fd);
+    try testing.expectEqual(2, v.mounts.len);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.umount(point)));
+    mounted = false;
 }
 
 test "mount points unescaped" {
