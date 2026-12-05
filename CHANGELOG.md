@@ -35,6 +35,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* `stop` no longer leaves the daemon hung (about one in five, on macOS) with the command printing `EndOfStream`: the daemon signaled itself before writing the reply, and a cancelation arriving mid-write was logged as `WriteFailed` and the control server went back to waiting for commands, so `serve` waited for it forever. The reply now goes first, a cancelation ends the control server wherever it lands, and commands run whole, shielded from it; [tools/stop/loop.sh](tools/stop/README.md) starts and stops the daemon repeatedly to check
 * A removed file's NLM locks no longer lock a new file given its inode number (Linux; ext4 and XFS soon reuse one): locks are kept by filesystem ID, inode, and generation, as handles name files, so TEST no longer names the removed file's owner as the new one's holder, nor LOCK is denied; the owner still unlocks by the old handle (found by znfst, `nlm.removed-file`)
 * An NFS call to a procedure past COMMIT (21) answers PROC_UNAVAIL, as RFC 5531 §9 asks and MOUNT, NLM, and NSM already did, rather than RPC SUCCESS with NFS3ERR_NOTSUPP, which a client can't decode as the procedure's results (found by znfst, `rpc.proc-unavail`)
 * `serve`'s option errors (an unknown option, a missing value, a bad port) print its synopsis with the exit status 2, rather than only the error's name

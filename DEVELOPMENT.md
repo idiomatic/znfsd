@@ -40,6 +40,7 @@ Each covers only what changed since the commit it last looked at.
 | [examples/znfsd.conf](examples/znfsd.conf) | An annotated config file, which a test in [config.zig](src/znfsd/config.zig) parses so it can't rot |
 | [tools/perf/](tools/perf/README.md) | Performance baseline scripts, for VMs; see its [README.md](tools/perf/README.md) |
 | [tools/crash/](tools/crash/README.md) | Crash-consistency scripts, for VMs; see its [README.md](tools/crash/README.md) |
+| [tools/stop/](tools/stop/README.md) | `loop.sh`, which starts and stops znfsd repeatedly, unprivileged, counting `stop`s that fail or hang; see its [README.md](tools/stop/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 
@@ -268,7 +269,6 @@ Found by the [Interoperability](#routine) routine; fixed ones leave this list. O
 
 ## Open findings
 
-* **`stop` can hang the daemon:** when `stop`'s SIGTERM reaches the daemon while the control server is still writing the reply, the cancellation surfaces as `WriteFailed`, is logged, and the server returns to `accept`; the main thread then waits forever, and the command prints `EndOfStream` with exit 2 ([control.zig:280](src/znfsd/control.zig:280); about one `stop` in five, macOS).
 * **Large config files parse slowly:** `config.check`'s duplicate checks compare every line with every other, so 15,000 lines take about 13 s in a Debug build; key them in hash maps.
 
 ## To do

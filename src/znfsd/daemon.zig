@@ -227,7 +227,7 @@ pub fn serve(
     var diag: libnfsd.service.Diagnostic = .{};
     var result: Outcome = .running;
     var service = try io.concurrent(runService, .{ io, gpa, config, registrations.items, &diag, &result });
-    var controller: ?Io.Future(Io.Cancelable!void) = if (socket) |*s| try io.concurrent(control.serve, .{ io, gpa, &s.server, d.handler(), control.default_deadline }) else null;
+    var controller: ?Io.Future(Io.Cancelable!void) = if (socket) |*s| try io.concurrent(runControl, .{ io, gpa, &s.server, d.handler() }) else null;
     var caller: libnfsd.callback.Caller = .{};
     var notifier = try io.concurrent(notifyRestart, .{ io, gpa, &caller, &status, state, started.recovering, if (locking) previous else &.{}, number, &started.registered });
     // SIGHUP does nothing, as changes to the config file apply without
@@ -423,36 +423,35 @@ const Daemon = struct {
         return 0;
     }
 
-    fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) u8 {
+    fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) control.Answer {
         const d: *Daemon = @ptrCast(@alignCast(ptr));
-        d.mutex.lock(d.io) catch return 1;
+        d.mutex.lock(d.io) catch return .{ .status = 1 };
         defer d.mutex.unlock(d.io);
         return d.command(arena, words, out, err) catch |e| {
             err.print("znfsd: {t}\n", .{e}) catch {};
-            return 1;
+            return .{ .status = 1 };
         };
     }
 
-    fn command(d: *Daemon, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    fn command(d: *Daemon, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) !control.Answer {
         const invocation = cli.parse(arena, words) catch |e| {
             try err.print("znfsd: {t}\n", .{e});
-            return 2;
+            return .{ .status = 2 };
         };
         const c = invocation.command;
         switch (c.noun) {
-            .stop => {
-                _ = std.c.kill(std.c.getpid(), .TERM);
-                return 0;
-            },
+            // The control server returns once the reply is written, and
+            // `runControl` then wakes `serve`.
+            .stop => return .{ .status = 0, .then = .stop },
             .activity => {
-                if (c.args.len > 0) return usage(err, "activity");
+                if (c.args.len > 0) return .{ .status = try usage(err, "activity") };
                 d.rereadIfChanged();
                 try writeSnapshot(d, arena, out);
                 try out.writeByte('\n');
-                return 0;
+                return .{ .status = 0 };
             },
-            .lock => return d.lockCommand(arena, c.verb.?, c.args, out, err),
-            .mount => return d.mountCommand(arena, c.verb.?, c.args, out, err),
+            .lock => return .{ .status = try d.lockCommand(arena, c.verb.?, c.args, out, err) },
+            .mount => return .{ .status = try d.mountCommand(arena, c.verb.?, c.args, out, err) },
             .@"export", .group, .map => {
                 const ctx: commands.Context = .{
                     .io = d.io,
@@ -463,14 +462,14 @@ const Daemon = struct {
                     .ephemera = d.ephemera,
                 };
                 const status = try commands.run(ctx, c.noun, c.verb.?, c.args);
-                if (status != 0 or c.verb.? == .list) return status;
+                if (status != 0 or c.verb.? == .list) return .{ .status = status };
                 // The file as written, hand edits since it was last read
                 // included.
-                return d.reread(err);
+                return .{ .status = try d.reread(err) };
             },
             .serve, .portmap, .help, .version => {
                 try err.print("znfsd: {t}: not a command for the daemon\n", .{c.noun});
-                return 2;
+                return .{ .status = 2 };
             },
         }
     }
@@ -813,6 +812,13 @@ fn runService(
     _ = std.c.kill(std.c.getpid(), .TERM);
 }
 
+/// Answers commands until canceled; once `stop` has its reply, wakes
+/// `serve`'s `sigwait`, so the daemon exits only after answering it.
+fn runControl(io: Io, gpa: std.mem.Allocator, server: *Io.net.Server, handler: control.Handler) Io.Cancelable!void {
+    try control.serve(io, gpa, server, handler, control.default_deadline);
+    _ = std.c.kill(std.c.getpid(), .TERM);
+}
+
 const testing = std.testing;
 
 test "a second serve leaves the running daemon's state alone" {
@@ -1062,7 +1068,7 @@ const Harness = struct {
 
     /// Runs a command as the control socket would.
     fn command(h: *Harness, words: []const []const u8) u8 {
-        return Daemon.handle(&h.d, h.arena_state.allocator(), words, &h.out.writer, &h.err.writer);
+        return Daemon.handle(&h.d, h.arena_state.allocator(), words, &h.out.writer, &h.err.writer).status;
     }
 
     fn writeConfig(h: *Harness, comptime fmt: []const u8, args: anytype) !void {

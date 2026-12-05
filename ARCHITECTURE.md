@@ -90,6 +90,7 @@ test/
   interop/           Linux's client against znfsd
 tools/
   perf/, crash/      performance and crash scripts
+  stop/              serve and stop, repeatedly
 docs/
   specifications/    the specifications followed
   images/            figures for this document
@@ -340,6 +341,8 @@ While the daemon runs, `export`, `group`, and `map` reach it through the control
 A Unix socket, mode 0600, at `--socket` or, by default, beside the config file, at its path plus `.sock` (`CONFIG.sock`, as zsmbd's), so the socket belongs to the file it applies and lives in a directory that's znfsd's own (`serve` makes it if missing); `--socket none` runs without one. The path must fit `sockaddr_un` less its NUL (103 bytes on macOS, 107 on Linux); std asserts it does rather than refusing, so znfsd checks first, and refuses a path too long, the default included, with exit 2, rather than running without a socket with a warning as zsmbd does, since a daemon without one loses `stop`, `activity`, changes applied at once, and the second-`serve` check, which should be chosen, not fallen into.
 
 Each connection carries one request, a command's words (a count, then each word's length and bytes), and one reply: the exit status, the output, and the error text, each length-prefixed, all integers big-endian u32s. Requests are at most 4096 words of at most 16 MiB each; each peer has 5 seconds to send its request and 5 seconds to take the reply, after which its connection is shut down, so a silent one can't hold up the rest.
+
+The server answers one connection at a time, in a task `serve` cancels when it stops. A command runs shielded from cancelation (`swapCancelProtection`), so it's never left half done; a cancelation while reading a request or writing a reply, which `std.Io`'s stream readers and writers report as `ReadFailed` or `WriteFailed` with the cause in their `err`, ends the server rather than that request, as `std.Io` reports a cancelation once and the server would otherwise wait in `accept` for good. `stop` answers first: its handler asks the server to return once the reply is written (`control.Then.stop`), and only then does the task wake `serve`'s `sigwait` (SIGTERM to itself, as the service's task does when it fails), so the command has its reply before the daemon exits.
 
 ### Peers
 

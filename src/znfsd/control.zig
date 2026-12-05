@@ -167,10 +167,25 @@ fn readPart(r: *Io.Reader, arena: std.mem.Allocator) ![]const u8 {
     return buf;
 }
 
-/// Runs one command for the daemon, writing to `out` and `err`.
+/// Runs one command for the daemon, writing to `out` and `err`. It runs
+/// shielded from cancelation, so a command is never left half done.
 pub const Handler = struct {
     ptr: *anyopaque,
-    handle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) u8,
+    handle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) Answer,
+};
+
+/// A command's exit status, and what the server does once it's replied.
+pub const Answer = struct {
+    status: u8,
+    then: Then = .serve_on,
+};
+
+pub const Then = enum {
+    /// Waits for the next command.
+    serve_on,
+    /// Returns from `serve`, the reply written, so the daemon can stop
+    /// with its `stop` answered.
+    stop,
 };
 
 pub const ListenError = error{ InUse, PathTooLong, NotSocket } || net.UnixAddress.ListenError;
@@ -256,8 +271,10 @@ pub fn listen(io: Io, path: []const u8) ListenError!Listener {
     return .bound(server, p, dir);
 }
 
-/// Answers requests on `server`, one at a time, until canceled, giving
-/// each peer `deadline` to send its request and then to take the reply.
+/// Answers requests on `server`, one at a time, giving each peer
+/// `deadline` to send its request and then to take the reply, until
+/// canceled or a command answers `.stop`, returning once its reply is
+/// written.
 pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handler, deadline: Io.Duration) Io.Cancelable!void {
     while (true) {
         const stream = server.accept(io) catch |err| switch (err) {
@@ -275,13 +292,27 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handl
             log.warn("control: refused a peer running as uid {?d}", .{peer});
             continue;
         }
-        // A connection closed without a request is another daemon's
-        // check for this one, not an error.
-        answer(io, gpa, stream, handler, deadline) catch |err| if (err != error.EndOfStream) log.warn("control request: {t}", .{err});
+        const then = answer(io, gpa, stream, handler, deadline) catch |err| switch (err) {
+            // Ends the server, not just this request: swallowed, it would
+            // leave the server waiting in `accept` for good, as a
+            // cancelation is reported once.
+            error.Canceled => return error.Canceled,
+            // A connection closed without a request is another daemon's
+            // check for this one, not an error.
+            error.EndOfStream => continue,
+            else => {
+                log.warn("control request: {t}", .{err});
+                continue;
+            },
+        };
+        switch (then) {
+            .serve_on => {},
+            .stop => return,
+        }
     }
 }
 
-fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler, deadline: Io.Duration) !void {
+fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler, deadline: Io.Duration) !Then {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -291,25 +322,38 @@ fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler, 
         defer timer.cancel(io) catch {};
         var read_buf: [4096]u8 = undefined;
         var reader = stream.reader(io, &read_buf);
-        const r = &reader.interface;
-        const count = try r.takeInt(u32, .big);
-        if (count > 4096) return error.TooLong;
-        const words = try arena.alloc([]const u8, count);
-        for (words) |*word| word.* = try readPart(r, arena);
-        break :words words;
+        // The stream's own error, cancelation included, hides behind
+        // the interface's ReadFailed.
+        break :words readRequest(&reader.interface, arena) catch |err| return if (reader.err) |e| e else err;
     };
 
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
-    const status = handler.handle(handler.ptr, arena, words, &out.writer, &err.writer);
+    const reply = reply: {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        break :reply handler.handle(handler.ptr, arena, words, &out.writer, &err.writer);
+    };
 
     var timer = try io.concurrent(watchdog, .{ io, stream, deadline });
     defer timer.cancel(io) catch {};
     var write_buf: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
-    const w = &writer.interface;
+    writeReply(&writer.interface, reply.status, &.{ out.written(), err.written() }) catch |e| return writer.err orelse e;
+    return reply.then;
+}
+
+fn readRequest(r: *Io.Reader, arena: std.mem.Allocator) ![]const []const u8 {
+    const count = try r.takeInt(u32, .big);
+    if (count > 4096) return error.TooLong;
+    const words = try arena.alloc([]const u8, count);
+    for (words) |*word| word.* = try readPart(r, arena);
+    return words;
+}
+
+fn writeReply(w: *Io.Writer, status: u8, parts: []const []const u8) Io.Writer.Error!void {
     try w.writeInt(u32, status, .big);
-    for ([_][]const u8{ out.written(), err.written() }) |part| {
+    for (parts) |part| {
         try w.writeInt(u32, @intCast(part.len), .big);
         try w.writeAll(part);
     }
@@ -335,11 +379,11 @@ test "send a command to a listening daemon" {
     const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
 
     const Echo = struct {
-        fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) u8 {
+        fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) Answer {
             _ = .{ ptr, arena };
             for (words) |word| out.print("{s};", .{word}) catch {};
             err.writeAll("hal") catch {};
-            return 3;
+            return .{ .status = 3 };
         }
     };
     var dummy: u8 = 0;
@@ -365,6 +409,80 @@ test "send a command to a listening daemon" {
     defer silent.close(io);
     const again = (try send(io, arena_state.allocator(), path, &.{"stop"})).?;
     try testing.expectEqualStrings("stop;", again.out);
+}
+
+test "a command answered with stop gets its reply, then serve returns" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
+
+    const Stop = struct {
+        fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) Answer {
+            _ = .{ ptr, arena, err };
+            out.writeAll("stopping") catch {};
+            return .{ .status = 0, .then = if (std.mem.eql(u8, words[0], "stop")) .stop else .serve_on };
+        }
+    };
+    var dummy: u8 = 0;
+    var listener = try listen(io, path);
+    defer listener.close(io);
+    var server = try io.concurrent(serve, .{ io, testing.allocator, &listener.server, Handler{ .ptr = &dummy, .handle = Stop.handle }, Io.Duration.fromSeconds(60) });
+    defer server.cancel(io) catch {};
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    _ = (try send(io, arena_state.allocator(), path, &.{"activity"})).?;
+    const reply = (try send(io, arena_state.allocator(), path, &.{"stop"})).?;
+    try testing.expectEqual(0, reply.status);
+    try testing.expectEqualStrings("stopping", reply.out);
+    // Returned on its own, not canceled.
+    try server.await(io);
+}
+
+test "canceled while writing a reply, serve returns Canceled" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/c.sock", .{dir});
+
+    // A reply far past the socket's buffer, never read, so writing it
+    // waits until canceled.
+    const Large = struct {
+        answered: Io.Event = .unset,
+        io: Io,
+
+        fn handle(ptr: *anyopaque, arena: std.mem.Allocator, words: []const []const u8, out: *Io.Writer, err: *Io.Writer) Answer {
+            _ = .{ arena, words, err };
+            const l: *@This() = @ptrCast(@alignCast(ptr));
+            out.splatByteAll('x', 8 * 1024 * 1024) catch {};
+            l.answered.set(l.io);
+            return .{ .status = 0 };
+        }
+    };
+    var large: Large = .{ .io = io };
+    var listener = try listen(io, path);
+    defer listener.close(io);
+    var server = try io.concurrent(serve, .{ io, testing.allocator, &listener.server, Handler{ .ptr = &large, .handle = Large.handle }, Io.Duration.fromSeconds(60) });
+    defer server.cancel(io) catch {};
+
+    const p: Path = try .init(path);
+    const stream = try p.address().connect(io);
+    defer stream.close(io);
+    var write_buf: [64]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try writer.interface.writeInt(u32, 1, .big);
+    try writer.interface.writeInt(u32, 3, .big);
+    try writer.interface.writeAll("hal");
+    try writer.interface.flush();
+    try large.answered.wait(io);
+    try testing.expectError(error.Canceled, server.cancel(io));
 }
 
 test "paths too long for a socket address are refused" {
