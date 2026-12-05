@@ -7,10 +7,13 @@ const std = @import("std");
 const Io = std.Io;
 const quota = @import("quota.zig");
 
-/// A file, by filesystem ID and inode.
+/// A file, by filesystem ID, inode, and generation, as its handle names
+/// it: a file removed and remade with its inode number reused is another
+/// file, so its predecessor's locks don't lock it.
 pub const File = struct {
     fsid: u64,
     inode: u64,
+    generation: u32,
 };
 
 /// Who holds a lock: a client host, by the name it gives and the address
@@ -515,8 +518,8 @@ pub const Locks = struct {
 
 const testing = std.testing;
 
-const file_a: File = .{ .fsid = 1, .inode = 7 };
-const file_b: File = .{ .fsid = 1, .inode = 8 };
+const file_a: File = .{ .fsid = 1, .inode = 7, .generation = 0 };
+const file_b: File = .{ .fsid = 1, .inode = 8, .generation = 0 };
 const hal: Owner = .{ .host = "hal", .address = "192.168.213.12", .svid = 1, .oh = "x" };
 const art: Owner = .{ .host = "art", .address = "192.168.213.11", .svid = 2, .oh = "y" };
 
@@ -535,6 +538,19 @@ test "shared locks coexist; exclusive ones conflict" {
     const c = (try l.conflict(io, arena_state.allocator(), file_a, hal, true, .fromLength(1000, 5))).?;
     try testing.expectEqualStrings("art", c.owner.host);
     try testing.expect(c.exclusive);
+}
+
+test "a file remade with its inode number reused isn't locked by its predecessor's locks" {
+    const io = testing.io;
+    var l: Locks = .init(testing.allocator);
+    defer l.deinit();
+    var successor = file_a;
+    successor.generation += 1;
+    try testing.expect(try l.acquire(io, file_a, hal, true, .fromLength(0, 0)));
+    try testing.expect(try l.acquire(io, successor, art, true, .fromLength(0, 0)));
+    // The removed file's owner still unlocks it by its old handle.
+    try l.release(io, file_a, hal, .fromLength(0, 0));
+    try testing.expect(!try l.acquire(io, successor, hal, true, .fromLength(0, 0)));
 }
 
 test "an owner's locks split, merge, and change kind" {
@@ -678,7 +694,7 @@ test "many locks on many files stay quick" {
     l.limits = .{ .per_address = 1 << 20, .total = 1 << 20, .reserve = 0, .reserve_each = 0 };
     // Each is its own file's; coalescing and lookups touch only that file's.
     for (0..20000) |i| {
-        const f: File = .{ .fsid = 1, .inode = i };
+        const f: File = .{ .fsid = 1, .inode = i, .generation = 0 };
         try testing.expect(try l.acquire(io, f, hal, true, .fromLength(0, 10)));
         try testing.expect(try l.acquire(io, f, hal, true, .fromLength(10, 10)));
     }

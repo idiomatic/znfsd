@@ -495,14 +495,14 @@ pub const Nlm = struct {
                 const lock: LockArgs = try .decode(d);
                 if (!n.nfs.admits(ctx.from)) return e.enumeration(Stat.denied);
                 const h = fh.Handle.decode(lock.fh) catch return e.enumeration(Stat.stale_fh);
-                try n.cancel(ctx.io, .{ .fsid = h.fsid, .inode = h.inode }, lock.owner(from), lock);
+                try n.cancel(ctx.io, .{ .fsid = h.fsid, .inode = h.inode, .generation = h.generation }, lock.owner(from), lock);
                 try e.enumeration(Stat.granted);
             },
             .unlock => {
                 const lock: LockArgs = try .decode(d);
                 if (!n.nfs.admits(ctx.from)) return e.enumeration(Stat.denied);
                 const h = fh.Handle.decode(lock.fh) catch return e.enumeration(Stat.stale_fh);
-                const file: locks_.File = .{ .fsid = h.fsid, .inode = h.inode };
+                const file: locks_.File = .{ .fsid = h.fsid, .inode = h.inode, .generation = h.generation };
                 n.locks.release(ctx.io, file, lock.owner(from), lock.range()) catch |err| switch (err) {
                     error.TooManyLocks => return e.enumeration(Stat.denied_nolocks),
                     else => |other| return other,

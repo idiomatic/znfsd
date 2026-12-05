@@ -258,7 +258,7 @@ None open.
 
 Found by [znfst](test/torture/README.md); each leaves this list when fixed or accepted as a limit, and its case then leaves [known.zig](test/torture/known.zig), whose cases the self-tests skip meanwhile and `znfst`, judging znfsd, reports as expected failures (`XFAIL`), failing the run if one passes (`XPASS`). Found on 2026-12-04 at `65d39e4` plus znfst: on the Mac, unprivileged on APFS (107 passed, 1 failed, 5 skipped with `--locking`: the cases of owners, inode reuse, and the 30 s record timeout, which passed alone with `--slow`), and as root in an Alpine container on ext4 (Apple `container`; 110 passed, 2 failed, 1 skipped with `--locking`).
 
-* **Locks outlive their file, and lock its successor** (`nlm.removed-file`; Linux only): a file locked, then removed, keeps its lock in the table, keyed by filesystem ID and inode alone ([locks.zig](src/libnfsd/locks.zig) `File`, from `Nfs.locate`), so a new file given the same inode number, as ext4 soon gives it, is already locked by the removed file's owner: TEST names it as the holder, and LOCK is denied, until the owner unlocks or its host is released. [AGENTS.md](AGENTS.md)'s Generation line makes such a file a different file for handles; the lock table doesn't. Linux's lockd holds a locked file open, so its inode can't be reused while locked (inferred, from its `nlm_file`; not tested). Fix by keying locks by generation too (the handle has it), or dropping a file's locks when REMOVE or RENAME unlinks its last name. APFS never reuses inode numbers, so macOS servers don't show it.
+None open.
 
 ## Interoperability findings
 

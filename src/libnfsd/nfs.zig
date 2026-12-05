@@ -268,7 +268,7 @@ pub const Nfs = struct {
             .@"test" => readable or writable,
         };
         if (!may) return .refused;
-        out.file = .{ .fsid = h.fsid, .inode = h.inode };
+        out.file = .{ .fsid = h.fsid, .inode = h.inode, .generation = h.generation };
         out.path_len = path.len;
         return .found;
     }

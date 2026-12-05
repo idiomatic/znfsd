@@ -66,7 +66,7 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 
 ### File handles
 * **File handles:** 64 bytes, format version 2 (version 1's went stale once); they name a file without its path, so survive renames and restarts; fileids are unique per export across the file systems it crosses (§7)
-* **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale (§7)
+* **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale and its locks not the new file's (§7, §8)
 * **Filesystem ID:** from the file system's UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number (§7)
 * **Resolution:** confined to the handle's export, by last-known path, export root, or the kernel (§7); else `NFS3ERR_STALE`
 * **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them (§7)

@@ -4,9 +4,7 @@
 //! every case; its passing (`XPASS`) fails the run, so the entry leaves
 //! this list with its fix. The self-tests skip them.
 
-pub const failures = [_]struct { name: []const u8, why: []const u8 }{
-    .{ .name = "nlm.removed-file", .why = "locks outlive their removed file, held on a new one given its inode (Linux; APFS never reuses inodes)" },
-};
+pub const failures = [_]struct { name: []const u8, why: []const u8 }{};
 
 /// Why `name` is expected to fail, if it is.
 pub fn why(name: []const u8) ?[]const u8 {

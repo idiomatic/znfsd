@@ -33,6 +33,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* A removed file's NLM locks no longer lock a new file given its inode number (Linux; ext4 and XFS soon reuse one): locks are kept by filesystem ID, inode, and generation, as handles name files, so TEST no longer names the removed file's owner as the new one's holder, nor LOCK is denied; the owner still unlocks by the old handle (found by znfst, `nlm.removed-file`)
 * An NFS call to a procedure past COMMIT (21) answers PROC_UNAVAIL, as RFC 5531 §9 asks and MOUNT, NLM, and NSM already did, rather than RPC SUCCESS with NFS3ERR_NOTSUPP, which a client can't decode as the procedure's results (found by znfst, `rpc.proc-unavail`)
 * `serve`'s option errors (an unknown option, a missing value, a bad port) print its synopsis with the exit status 2, rather than only the error's name
 * File handles' last-known paths live only in memory, bounded (two generations of at most 65536 paths and 16 MiB each), and are no longer stored: the kernel finds files by handle instead, so CREATE, MKDIR, SYMLINK, MKNOD, and RENAME no longer sync the database's WAL before replying, and the crash windows between a change and its stored path are gone. The database drops its `file_handles` table (schema version 9); libnfsd's `files.Store` hook is gone. On Linux, a server without `CAP_DAC_READ_SEARCH` (`--run-as`, or not root) now loses its handles' paths at a restart

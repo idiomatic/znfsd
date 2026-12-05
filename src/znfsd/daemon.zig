@@ -694,7 +694,7 @@ fn fileOf(io: Io, files: *libnfsd.files.Files, path: []const u8) !?libnfsd.locks
     var attr: libnfsd.sys.Attr = undefined;
     var h: libnfsd.fh.Handle = undefined;
     if (try files.handleOf(io, 0, z[0..canonical.len :0], &attr, &h) != .SUCCESS) return null;
-    return .{ .fsid = h.fsid, .inode = h.inode };
+    return .{ .fsid = h.fsid, .inode = h.inode, .generation = h.generation };
 }
 
 /// After a restart, tells the hosts that held locks, once our services are
@@ -1041,7 +1041,7 @@ test "mount list and del act on this run's records, and del forgets the host's m
     try testing.expectEqual(1, try h.monitored());
     // or locks,
     const owner: libnfsd.locks.Owner = .{ .host = "hal", .address = "192.168.213.12", .svid = 1, .oh = "x" };
-    try testing.expect(try h.locks.acquire(io, .{ .fsid = 1, .inode = 2 }, owner, true, .{ .start = 0, .end = 1 }));
+    try testing.expect(try h.locks.acquire(io, .{ .fsid = 1, .inode = 2, .generation = 0 }, owner, true, .{ .start = 0, .end = 1 }));
     try testing.expectEqual(0, h.command(&.{ "mount", "del", "192.168.213.12", "/home" }));
     try testing.expectEqual(1, try h.monitored());
     // and goes with its last record once it holds none.
