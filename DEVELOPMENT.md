@@ -304,7 +304,6 @@ From the code review and security audit of `6ade490` (proven by a scratch test u
 * **The callback port cache outlives a client reboot** (inferred): ports are kept 30 s with no forgetting on SM_NOTIFY ([callback.zig:21](src/libnfsd/callback.zig:21)). Forget a host's ports on its notice.
 * **A blocked NM_LOCK is monitored once granted** ([nlm.zig:634](src/libnfsd/nlm.zig:634)), against "NM_LOCK's locks never are".
 * **`lock del ADDRESS` matches no owner** ([nlm.zig:265](src/libnfsd/nlm.zig:265)); match by name or address, as `Nsm.forget` does.
-* **The 0.17.1 allocator workaround** doesn't cover `serveAdmitted`'s slot allocation or UDP handlers (inferred; [server.zig:724](src/libnfsd/server.zig:724)).
 * **Ephemeral entries aren't checked against each other:** `serve /srv:rw /srv:ro` keeps the first silently ([daemon.zig:72](src/znfsd/daemon.zig:72)). Run `config.check` over them.
 * **Runtime failures exit 2,** a usage error's code ([main.zig:44](src/znfsd/main.zig:44)); `stop now` stops and exits 0; parse errors print the whole usage, not the command's synopsis.
 * **Two `serve`s can both claim a stale socket** (inferred; [control.zig:251](src/znfsd/control.zig:251)). `flock` around the check, unlink, and bind.

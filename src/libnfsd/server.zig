@@ -162,11 +162,11 @@ fn encodeStatus(out: []u8, xid: u32, reply: rpc.Reply) []const u8 {
 
 /// Serves RPC over UDP on `socket` until canceled.
 pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socket: net.Socket, observer: ?*const Observer) Io.Cancelable!void {
-    const buf = gpa.alloc(u8, 2 * max_datagram) catch {
+    const buf = allocUncancelable(io, gpa, u8, 2 * max_datagram) catch {
         log.err("udp: out of memory", .{});
         return;
     };
-    defer gpa.free(buf);
+    defer freeUncancelable(io, gpa, buf);
     const in = buf[0..max_datagram];
     const out = buf[max_datagram..];
     while (true) {
@@ -411,7 +411,8 @@ const Slot = struct {
     // An allocator may wait on a cancelable lock and drop the cancelation
     // (`DebugAllocator`'s stack traces do, on macOS), which would leave the
     // next read or write deaf to it, so these allocate and free with
-    // cancelation blocked. Needless from the Zig release after 0.17.1,
+    // cancelation blocked, as do a connection's slots and UDP's buffer
+    // (`allocUncancelable`), and handlers (`dispatch`). Needless from the Zig release after 0.17.1,
     // which has https://codeberg.org/ziglang/zig/pulls/36010.
 
     /// Grows the record buffer to hold exactly `capacity` bytes, if smaller.
@@ -438,7 +439,28 @@ const Slot = struct {
         pool.release(io, peer, slot.held);
         slot.held = 0;
     }
+
+    /// Frees the small record buffer `finish` keeps.
+    fn free(slot: *Slot, io: Io, gpa: std.mem.Allocator) void {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        slot.message.deinit(gpa);
+    }
 };
+
+/// `gpa.alloc` with cancelation blocked; see `Slot`.
+fn allocUncancelable(io: Io, gpa: std.mem.Allocator, comptime T: type, n: usize) std.mem.Allocator.Error![]T {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    return gpa.alloc(T, n);
+}
+
+/// `gpa.free` with cancelation blocked; see `Slot`.
+fn freeUncancelable(io: Io, gpa: std.mem.Allocator, memory: anytype) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    gpa.free(memory);
+}
 
 /// Pool bytes a record buffer of `capacity` holds.
 fn recordHeld(capacity: usize) usize {
@@ -729,14 +751,14 @@ fn serveAdmitted(
 ) Io.Cancelable!void {
     defer options.pool.leave(io, peer);
     defer stream.close(io);
-    const slots = gpa.alloc(Slot, @max(1, options.max_calls)) catch return;
+    const slots = allocUncancelable(io, gpa, Slot, @max(1, options.max_calls)) catch return;
     @memset(slots, .{});
     defer {
         for (slots) |*s| {
             s.finish(io, gpa, options.pool, peer);
-            s.message.deinit(gpa);
+            s.free(io, gpa);
         }
-        gpa.free(slots);
+        freeUncancelable(io, gpa, slots);
     }
     var read_buf: [16 * 1024]u8 = undefined;
     var write_buf: [16 * 1024]u8 = undefined;
@@ -1046,6 +1068,84 @@ test "a call answered without a task to spare ends when canceled mid-call" {
     try sleeper.started.wait(io);
     threaded.concurrent_limit = .unlimited;
     try sleeper.cancelMidCall(io, &serving);
+}
+
+/// An allocator that waits a while in each allocation, swallowing a
+/// cancelation, as `DebugAllocator` can on macOS in Zig 0.17.1.
+const Swallowing = struct {
+    io: Io,
+    child: std.mem.Allocator,
+    entered: Io.Event = .unset,
+
+    fn allocator(s: *Swallowing) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const s: *Swallowing = @ptrCast(@alignCast(ptr));
+        s.entered.set(s.io);
+        s.io.sleep(.fromMilliseconds(100), .awake) catch {};
+        return s.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const s: *Swallowing = @ptrCast(@alignCast(ptr));
+        return s.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const s: *Swallowing = @ptrCast(@alignCast(ptr));
+        return s.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const s: *Swallowing = @ptrCast(@alignCast(ptr));
+        s.child.rawFree(memory, alignment, ret_addr);
+    }
+
+    /// Cancels `serving` once it's allocating, and fails unless it ends
+    /// soon after.
+    fn cancelWhileAllocating(s: *Swallowing, serving: *Io.Future(Io.Cancelable!void)) !void {
+        const io = s.io;
+        try s.entered.wait(io);
+        const Canceler = struct {
+            fn run(io_: Io, f: *Io.Future(Io.Cancelable!void), done: *Io.Event) void {
+                f.cancel(io_) catch {};
+                done.set(io_);
+            }
+        };
+        var done: Io.Event = .unset;
+        var canceler = try io.concurrent(Canceler.run, .{ io, serving, &done });
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => @panic("serving went on after its cancelation"),
+            error.Canceled => return error.Canceled,
+        };
+        canceler.await(io);
+    }
+};
+
+test "an allocator swallowing a cancelation doesn't keep UDP serving" {
+    const io = testing.io;
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    const lo: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const udp = try lo.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer udp.close(io);
+    var swallowing: Swallowing = .{ .io = io, .child = testing.allocator };
+    var serving = try io.concurrent(serveUdp, .{ io, swallowing.allocator(), &programs, udp, null });
+    try swallowing.cancelWhileAllocating(&serving);
+}
+
+test "an allocator swallowing a cancelation doesn't keep a connection served" {
+    const io = testing.io;
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    const pair = try testPair();
+    defer pair[1].close(io);
+    var pool: Pool = .{};
+    var swallowing: Swallowing = .{ .io = io, .child = testing.allocator };
+    var serving = try io.concurrent(serveConnection, .{ io, swallowing.allocator(), &programs, pair[0], .{ .max_record = 4096, .pool = &pool } });
+    try swallowing.cancelWhileAllocating(&serving);
 }
 
 /// A connected pair of Unix stream sockets, as `Stream`s.
