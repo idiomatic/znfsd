@@ -132,6 +132,20 @@ const LockArgs = struct {
     }
 };
 
+/// Client bytes for a log line, as `{f}`: printable ASCII as is, but for
+/// `\`, and other bytes as `\xHH`, so a name a client gives can't drive
+/// the administrator's terminal.
+const Printable = struct {
+    bytes: []const u8,
+
+    pub fn format(p: Printable, w: *Io.Writer) Io.Writer.Error!void {
+        for (p.bytes) |b| switch (b) {
+            ' '...'[', ']'...'~' => try w.writeByte(b),
+            else => try w.print("\\x{x:0>2}", .{b}),
+        };
+    }
+};
+
 /// Whether a lock's host is monitored: LOCK's are, NM_LOCK's never.
 const Monitoring = enum { monitored, unmonitored };
 
@@ -702,7 +716,7 @@ pub const Nlm = struct {
         w.lock.encode(e) catch unreachable;
         n.sendLater(io, w.address, .granted_msg, bw.buffered());
         n.track(io, w, cookie, bw.buffered()) catch {
-            log.warn("nlm: granting to {s}: out of memory; not resending", .{w.lock.caller_name});
+            log.warn("nlm: granting to {f}: out of memory; not resending", .{Printable{ .bytes = w.lock.caller_name }});
             n.freeWaiter(w);
         };
     }
@@ -754,7 +768,7 @@ pub const Nlm = struct {
                 break :done n.grants.items.len == 0;
             };
             for (expired.items) |g| {
-                log.warn("nlm: {s} didn't confirm its lock; releasing it", .{g.waiter.lock.caller_name});
+                log.warn("nlm: {f} didn't confirm its lock; releasing it", .{Printable{ .bytes = g.waiter.lock.caller_name }});
                 n.releaseGranted(io, g) catch |err| if (err == error.Canceled) {
                     for (expired.items) |x| n.freeGrant(x);
                     return error.Canceled;
@@ -948,6 +962,10 @@ const Request = struct {
         return .{ .caller_name = r.who, .fh = fh_bytes, .oh = r.who, .svid = r.svid, .offset = r.offset, .len = r.len };
     }
 };
+
+test "client names reach logs escaped" {
+    try testing.expectFmt("skynet\\x1b]0;hal\\x07 \\x5c\\xc2\\x9b~", "{f}", .{Printable{ .bytes = "skynet\x1b]0;hal\x07 \\\xc2\x9b~" }});
+}
 
 test "observers learn NLM refusals, not blocking, from replies' results" {
     var results: [16]u8 = undefined;
