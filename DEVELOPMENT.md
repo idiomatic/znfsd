@@ -2,7 +2,7 @@
 
 How to work on znfsd. [AGENTS.md](AGENTS.md) is the specification; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
-Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching. At `e9c4ce7`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, recovered its locks after a server restart and a client crash, and kept its handles across a restart and renames on the server, a removed and remade file's old handle going stale; macOS 27.2 passed basic, special, and lock (its own `rpc.statd` drops a restart's notice, so it doesn't reclaim, as found at `0c1cdd0`; not retested); Windows 11 mounted, wrote, locked, shared, and listed a 20,000-entry directory whole. The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings), fixed since; the [Routine](#routine) table's other tasks haven't been done.
+Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching. At `e9c4ce7`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, recovered its locks after a server restart and a client crash, and kept its handles across a restart and renames on the server, a removed and remade file's old handle going stale; macOS 27.2 passed basic, special, and lock (its own `rpc.statd` drops a restart's notice, so it doesn't reclaim, as found at `0c1cdd0`; not retested); Windows 11 mounted, wrote, locked, shared, and listed a 20,000-entry directory whole. The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings), fixed since; a documentation audit at `6ade490` left [findings](#documentation-findings); the fuzzing campaign, spec traceability, and libnfsd API review haven't been done.
 
 ## Requirements
 
@@ -19,7 +19,7 @@ Each covers only what changed since the commit it last looked at.
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-11-23 | `ee622cc` |
 | Security review | Untrusted AUTH_SYS clients, export confinement and symbolic-link races, identity switching and `--run-as`, NLM and NSM, resource limits, and the control socket | 2026-11-24 | `10ea5df` |
-| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [libnfsd's guide](src/libnfsd/README.md), and this file against current behavior and [AGENTS.md](AGENTS.md) | 2026-11-25 | `85de354` |
+| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [interop](test/interop/README.md), [tools](tools/perf/README.md)), [examples/znfsd.conf](examples/znfsd.conf), and this file against current behavior and [AGENTS.md](AGENTS.md) | 2026-12-04 | `6ade490` |
 | Interoperability | Connectathon (`cthon04`) and lock recovery (server restart, client crash) from current macOS, Linux, and Windows clients, per [Test tiers](#test-tiers) | 2026-12-04 | `e9c4ce7` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Kill the daemon at many points (mid-write of the state and config files, during restart notices); check the state file, the config file, the NSM state number, handles, and lock recovery afterward; crash the server's VM after replies and check what's on disk | 2026-12-04 | `84486ca` |
@@ -266,6 +266,13 @@ None open.
 Found by the [Interoperability](#routine) routine; fixed ones leave this list. On 2026-12-04, at `e9c4ce7`, no client test failed.
 
 * **`export list` with a bad config file:** after a hand edit added an unknown line, the daemon refused it (then by `reload`, since removed) (`znfsd.conf:7: bogus: not export, group, or map`, "the rules in force stay", exit 1) and the daemon kept serving, but `export list` printed the same error and listed nothing, rather than the rules in force; [AGENTS.md](AGENTS.md) doesn't say which a list shows
+
+## Documentation findings
+
+Found by the documentation audit at `6ade490`; each leaves this list when the docs, the spec, or the code settles it.
+
+* **A settled interoperability finding:** [`export list` with a bad config file](#interoperability-findings) asks which a list shows; [AGENTS.md](AGENTS.md)'s Bad file line now says commands refuse the file, [commands.zig](src/znfsd/commands.zig)'s test "a bad file is refused, by lists and edits, and left alone" and [run.sh](test/interop/run.sh)'s control-socket group check it, and [README.md](README.md) says so, so the finding can leave once confirmed as intended
+* **`activity` doesn't mark ephemeral exports:** lists through the daemon mark them `ephemeral`, but `znfsd activity`'s `exports` give only path, client, and options; [AGENTS.md](AGENTS.md) says nothing either way
 
 ## To do
 

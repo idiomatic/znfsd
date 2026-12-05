@@ -143,7 +143,7 @@ connections.concurrent(io, libnfsd.server.serveConnection, .{
 * **Caps:** adopted connections count in their pool's connection caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
 * **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Concurrency and identity](#concurrency-and-identity)).
 
-The test "a connection the embedder accepted carries MOUNT and NFS" in [server.zig](server.zig) does this over a `socketpair`.
+The test "a connection the embedder accepted carries MOUNT and NFS" in [nfs.zig](nfs.zig) does this over a `socketpair`.
 
 ## Concurrency and identity
 
@@ -249,4 +249,4 @@ Everything public is reachable, but the types and calls this guide names are the
 
 ## Testing
 
-`zig build test` runs libnfsd's unit and loopback tests; [fuzz.zig](fuzz.zig) fuzzes record marking, connections, and dispatch. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
+`zig build test` runs libnfsd's unit and loopback tests; [fuzz.zig](fuzz.zig) fuzzes record marking, connections, dispatch, replies to the server's own calls, and Linux's mount points. See [DEVELOPMENT.md](../../DEVELOPMENT.md).

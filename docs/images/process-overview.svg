@@ -94,7 +94,7 @@
   <path class="line" d="M450,330 H430 V262 H410"/>
   <text class="label" x="436" y="296">tables</text>
 
-  <path class="line" d="M650,338 H710"/>
+  <path class="line" d="M650,338 H680 V317 H710"/>
   <rect class="disk" x="710" y="300" width="150" height="34" rx="6"/>
   <text class="c" x="785" y="321">config file</text>
   <rect class="disk" x="710" y="344" width="150" height="34" rx="6"/>
@@ -109,6 +109,6 @@
   <path class="line ctl" d="M550,556 V366"/>
   <text class="label" x="558" y="470">control socket</text>
   <text class="label" x="558" y="484">CONFIG.sock</text>
-  <path class="line ctl" d="M630,576 H785 V378"/>
+  <path class="line ctl" d="M630,576 H870 V317 H860"/>
   <text class="label" x="660" y="570">without serve</text>
 </svg>

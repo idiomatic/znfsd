@@ -10,11 +10,11 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[AGENTS.md](AGENTS.md) is the authoritative specification; this page explains and illustrates it. The protocol specifications znfsd relies on are collected in [docs/specifications](docs/specifications/README.md). znfsd is under construction. Everything [AGENTS.md](AGENTS.md) specifies works, save one thing planned in [DEVELOPMENT.md](DEVELOPMENT.md): matching clients by host name. Linux 6.18 has mounted it read-write and locked, blocked, and reclaimed after a restart; macOS 27.2 and Windows 11 have mounted it read-write and locked too.
+[AGENTS.md](AGENTS.md) is the authoritative specification; this page explains and illustrates it. The protocol specifications znfsd relies on are collected in [docs/specifications](docs/specifications/README.md). znfsd is under construction. Everything [AGENTS.md](AGENTS.md) specifies works, save one thing planned in [DEVELOPMENT.md](DEVELOPMENT.md): matching clients by host name. Linux 7.2 has passed Connectathon's basic, general, special, and lock tests against it and reclaimed its locks after a restart; macOS 27.2 has passed basic, special, and lock, and Windows 11 has mounted it read-write and locked too.
 
 ## Why
 
-The NFS servers that ship with Linux and macOS spread one service across a kernel module, several daemons, `/etc/exports`, and an `exportfs` or `nfsd` reload step, each with its own syntax and quirks. znfsd is a single user-space process, configured from its command line, with changes taking effect immediately.
+The NFS servers that ship with Linux and macOS spread one service across a kernel module, several daemons, `/etc/exports`, and an `exportfs` or `nfsd` reload step, each with its own syntax and quirks. znfsd is a single user-space process, configured from its command line and one text file, with changes taking effect immediately.
 
 It's built on `libnfsd`, so other programs can embed the same server and plug in their own state storage; see [its guide](src/libnfsd/README.md).
 
