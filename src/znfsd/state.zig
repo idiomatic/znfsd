@@ -8,10 +8,13 @@
 //! A monitor's name is as the client gave it, with `%` and bytes outside
 //! printable ASCII, the space included, written `%XX`; its address is as
 //! `nsm.addressText` writes it. The file is replaced whole, through
-//! `durable`: the state number and each new host durably, before the start
-//! goes on or the LOCK's reply; dropped hosts with the next write, at the
-//! grace period's end, `forget`, and exit, as one kept by a crash only
-//! hears of the next restart once more.
+//! `durable`: the state number durably before the start goes on, and each
+//! new host before its LOCK's reply, when NSM's store `sync`s it, outside
+//! NSM's and NLM's locks, so other calls don't wait on storage; syncs at
+//! once share a write. A dropped host is marked, not written: it goes
+//! with the next write (a new host's, the grace period's end, `forget`,
+//! or exit), as one kept by a crash only hears of the next restart once
+//! more, and a host dropped and monitored again before then needs none.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,11 +38,29 @@ pub const State = struct {
     file: durable.File,
     /// The state number written.
     number: u32 = 0,
-    /// The monitored hosts, keyed by `key`, owning their keys.
-    hosts: std.StringArrayHashMapUnmanaged(void) = .empty,
-    /// Whether hosts were dropped since the last write.
+    /// The monitored hosts, keyed by `key`, owning their keys, and those
+    /// dropped since the last write.
+    hosts: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    /// How many hosts have been added; a host is in the file once
+    /// `written` reaches its `Entry.added`.
+    added: u64 = 0,
+    /// `added` as of the last write that succeeded.
+    written: u64 = 0,
+    /// Whether hosts were dropped since the last write, or it failed.
     dirty: bool = false,
+    /// Held while reading or changing the fields above, briefly.
     mutex: Io.Mutex = .init,
+    /// Held while writing the file, so writes go one at a time, and a sync
+    /// can find another's write has done its work. Taken before `mutex`.
+    writing: Io.Mutex = .init,
+
+    const Entry = struct {
+        /// `added` once it was added; 0 if it was read from the file.
+        added: u64,
+        /// Dropped since the last write, so in the file still if it was
+        /// written; the next write forgets it.
+        dropped: bool = false,
+    };
 
     /// Opens and reads the state file at `path`, creating its directory;
     /// no file is state 0 with no hosts. A file znfsd didn't write is
@@ -102,7 +123,7 @@ pub const State = struct {
                     s.gpa.free(k);
                     return e;
                 };
-                if (gop.found_existing) s.gpa.free(k);
+                if (gop.found_existing) s.gpa.free(k) else gop.value_ptr.* = .{ .added = 0 };
             } else return bad(s, diag, number);
         }
         if (!seen_state) {
@@ -120,11 +141,11 @@ pub const State = struct {
     /// before returning it, since a repeated number would make clients
     /// ignore the restart.
     pub fn advance(s: *State, diag: *durable.Diagnostic) !u32 {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
+        s.writing.lockUncancelable(s.io);
+        defer s.writing.unlock(s.io);
         const previous = s.number;
         s.number = nsm.nextState(previous);
-        s.writeLocked(diag) catch |e| {
+        s.writeHeld(diag) catch |e| {
             s.number = previous;
             return e;
         };
@@ -135,48 +156,84 @@ pub const State = struct {
     pub fn monitors(s: *State, arena: std.mem.Allocator) ![]nsm.Host {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        const out = try arena.alloc(nsm.Host, s.hosts.count());
-        for (s.hosts.keys(), out) |k, *h| {
+        var out: std.ArrayList(nsm.Host) = .empty;
+        for (s.hosts.keys(), s.hosts.values()) |k, e| {
+            if (e.dropped) continue;
             const host = unkey(k);
-            h.* = .{ .name = try arena.dupe(u8, host.name), .address = try arena.dupe(u8, host.address) };
+            try out.append(arena, .{ .name = try arena.dupe(u8, host.name), .address = try arena.dupe(u8, host.address) });
         }
-        return out;
+        return out.items;
     }
 
     /// Drops every host, durably, as when locking is off.
     pub fn clear(s: *State, diag: *durable.Diagnostic) !void {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
-        if (s.hosts.count() == 0) return;
-        for (s.hosts.keys()) |k| s.gpa.free(k);
-        s.hosts.clearRetainingCapacity();
-        s.dirty = true;
-        try s.writeLocked(diag);
+        s.writing.lockUncancelable(s.io);
+        defer s.writing.unlock(s.io);
+        {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            if (s.hosts.count() == 0) return;
+            for (s.hosts.keys()) |k| s.gpa.free(k);
+            s.hosts.clearRetainingCapacity();
+        }
+        try s.writeHeld(diag);
     }
 
-    /// Writes dropped hosts out, if any.
+    /// Writes what changed since the last write, if anything did.
     pub fn flush(s: *State) void {
-        s.mutex.lockUncancelable(s.io);
-        defer s.mutex.unlock(s.io);
-        if (s.dirty) s.writeLogged();
+        s.writing.lockUncancelable(s.io);
+        defer s.writing.unlock(s.io);
+        const changed = changed: {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            break :changed s.dirty or s.added > s.written;
+        };
+        if (changed) s.writeLogged() catch {};
     }
 
-    fn writeLogged(s: *State) void {
+    /// Writes, logging a failure; `writing` held.
+    fn writeLogged(s: *State) error{Failed}!void {
         var diag: durable.Diagnostic = .{};
-        s.writeLocked(&diag) catch |e| switch (e) {
-            error.Failed => log.warn("{s}", .{diag.message()}),
-            error.OutOfMemory => log.warn("{s}: out of memory", .{s.file.path}),
+        s.writeHeld(&diag) catch |e| {
+            switch (e) {
+                error.Failed => log.warn("{s}", .{diag.message()}),
+                error.OutOfMemory => log.warn("{s}: out of memory", .{s.file.path}),
+            }
+            return error.Failed;
         };
     }
 
-    fn writeLocked(s: *State, diag: *durable.Diagnostic) durable.Error!void {
+    /// Writes the state number and hosts, leaving out and forgetting those
+    /// dropped; `writing` held, and `mutex` only to read them.
+    fn writeHeld(s: *State, diag: *durable.Diagnostic) durable.Error!void {
         var text: Io.Writer.Allocating = .init(s.gpa);
         defer text.deinit();
-        s.render(&text.writer) catch return error.OutOfMemory;
-        try s.file.replace(s.io, text.written(), mode, .durable, diag);
-        s.dirty = false;
+        const upto = upto: {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            var i: usize = 0;
+            while (i < s.hosts.count()) {
+                if (s.hosts.values()[i].dropped) {
+                    s.gpa.free(s.hosts.keys()[i]);
+                    s.hosts.swapRemoveAt(i);
+                } else i += 1;
+            }
+            s.render(&text.writer) catch return error.OutOfMemory;
+            s.dirty = false;
+            break :upto s.added;
+        };
+        s.file.replace(s.io, text.written(), mode, .durable, diag) catch |e| {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            s.dirty = true;
+            return e;
+        };
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        s.written = upto;
     }
 
+    /// Renders the state number and every host, dropped ones included.
     fn render(s: *const State, w: *Io.Writer) Io.Writer.Error!void {
         try w.print("# znfsd's NSM state number and monitored hosts; znfsd rewrites it\nstate {d}\n", .{s.number});
         for (s.hosts.keys()) |k| {
@@ -189,9 +246,10 @@ pub const State = struct {
         }
     }
 
-    /// Keeps NSM's monitored hosts here. A new host is written durably
-    /// before `monitor` returns, so before its LOCK's reply: a crash then
-    /// can't lose a host holding a lock, which would hear of no restart.
+    /// Keeps NSM's monitored hosts here. `monitor` and `unmonitor` change
+    /// only memory, under NSM's lock; `sync` writes a new host durably,
+    /// outside it, before its LOCK's reply: a crash then can't lose a host
+    /// holding a lock, which would hear of no restart.
     pub fn store(s: *State) nsm.Store {
         const S = struct {
             fn monitor(ptr: *anyopaque, host: nsm.Host) void {
@@ -205,39 +263,71 @@ pub const State = struct {
                 };
                 if (gop.found_existing) {
                     st.gpa.free(k);
+                    // In the file still, so it needs no write.
+                    gop.value_ptr.dropped = false;
                     return;
                 }
-                st.writeLogged();
+                st.added += 1;
+                gop.value_ptr.* = .{ .added = st.added };
+            }
+            fn sync(ptr: *anyopaque, host: nsm.Host) error{Failed}!void {
+                const st: *State = @ptrCast(@alignCast(ptr));
+                const needed = needed: {
+                    st.mutex.lockUncancelable(st.io);
+                    defer st.mutex.unlock(st.io);
+                    const e = st.entry(host) orelse return;
+                    if (e.dropped or e.added <= st.written) return;
+                    break :needed e.added;
+                };
+                st.writing.lockUncancelable(st.io);
+                defer st.writing.unlock(st.io);
+                {
+                    // Another sync's write may have taken it.
+                    st.mutex.lockUncancelable(st.io);
+                    defer st.mutex.unlock(st.io);
+                    if (needed <= st.written) return;
+                }
+                try st.writeLogged();
             }
             fn unmonitor(ptr: *anyopaque, host: nsm.Host) void {
                 const st: *State = @ptrCast(@alignCast(ptr));
                 st.mutex.lockUncancelable(st.io);
                 defer st.mutex.unlock(st.io);
-                var buf: [2048]u8 = undefined;
-                var fba: std.heap.FixedBufferAllocator = .init(&buf);
-                const k = key(fba.allocator(), host) catch return;
-                const i = st.hosts.getIndex(k) orelse return;
-                st.gpa.free(st.hosts.keys()[i]);
-                st.hosts.swapRemoveAt(i);
+                const e = st.entry(host) orelse return;
+                e.dropped = true;
                 st.dirty = true;
             }
             fn forget(ptr: *anyopaque, k: []const u8) void {
                 const st: *State = @ptrCast(@alignCast(ptr));
-                st.mutex.lockUncancelable(st.io);
-                defer st.mutex.unlock(st.io);
-                var i: usize = 0;
-                while (i < st.hosts.count()) {
-                    const host = unkey(st.hosts.keys()[i]);
-                    if (std.mem.eql(u8, host.name, k) or std.mem.eql(u8, host.address, k)) {
-                        st.gpa.free(st.hosts.keys()[i]);
-                        st.hosts.swapRemoveAt(i);
-                        st.dirty = true;
-                    } else i += 1;
-                }
-                if (st.dirty) st.writeLogged();
+                st.writing.lockUncancelable(st.io);
+                defer st.writing.unlock(st.io);
+                const forgot = forgot: {
+                    st.mutex.lockUncancelable(st.io);
+                    defer st.mutex.unlock(st.io);
+                    var forgot = false;
+                    var i: usize = 0;
+                    while (i < st.hosts.count()) {
+                        const host = unkey(st.hosts.keys()[i]);
+                        if (std.mem.eql(u8, host.name, k) or std.mem.eql(u8, host.address, k)) {
+                            st.gpa.free(st.hosts.keys()[i]);
+                            st.hosts.swapRemoveAt(i);
+                            forgot = true;
+                        } else i += 1;
+                    }
+                    break :forgot forgot;
+                };
+                if (forgot) st.writeLogged() catch {};
             }
         };
-        return .{ .ptr = s, .monitor = S.monitor, .unmonitor = S.unmonitor, .forget = S.forget };
+        return .{ .ptr = s, .monitor = S.monitor, .unmonitor = S.unmonitor, .forget = S.forget, .sync = S.sync };
+    }
+
+    /// `host`'s entry; `mutex` held.
+    fn entry(s: *State, host: nsm.Host) ?*Entry {
+        var buf: [2048]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const k = key(fba.allocator(), host) catch return null;
+        return s.hosts.getPtr(k);
     }
 };
 
@@ -306,11 +396,16 @@ test "the state number advances at each start, and monitored hosts survive a cra
         try testing.expectEqual(1, try s.advance(&diag));
         const store = s.store();
         // One name at two addresses is two hosts; odd names are escaped.
-        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
-        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.66" });
-        store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
-        store.monitor(store.ptr, .{ .name = "hal 9000%\n", .address = "fd00::9" });
-        store.monitor(store.ptr, .{ .name = "", .address = "192.168.213.12" });
+        for ([_]nsm.Host{
+            .{ .name = "art", .address = "192.168.213.11" },
+            .{ .name = "art", .address = "192.168.213.66" },
+            .{ .name = "art", .address = "192.168.213.11" },
+            .{ .name = "hal 9000%\n", .address = "fd00::9" },
+            .{ .name = "", .address = "192.168.213.12" },
+        }) |h| {
+            store.monitor(store.ptr, h);
+            try store.sync.?(store.ptr, h);
+        }
         try testing.expectEqualStrings(
             \\# znfsd's NSM state number and monitored hosts; znfsd rewrites it
             \\state 1
@@ -331,7 +426,7 @@ test "the state number advances at each start, and monitored hosts survive a cra
     try testing.expectEqualStrings("", hosts[3].name);
 }
 
-test "new hosts are written durably at once; dropped ones wait for the next write" {
+test "new hosts are written durably when synced; dropped ones wait for the next write" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -343,34 +438,41 @@ test "new hosts are written durably at once; dropped ones wait for the next writ
     defer s.deinit();
     _ = try s.advance(&diag);
     const store = s.store();
+    const art: nsm.Host = .{ .name = "art", .address = "192.168.213.11" };
+    const hal: nsm.Host = .{ .name = "hal", .address = "192.168.213.12" };
 
     sys.sync_log = .{};
     defer sys.sync_log = .{};
-    store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    store.monitor(store.ptr, art);
+    try testing.expectEqual(0, sys.sync_log.synced().len);
+    try store.sync.?(store.ptr, art);
     var file_attr: sys.Attr = undefined;
     try testing.expectEqual(.SUCCESS, sys.statAt(s.file.dir, s.file.name, &file_attr));
     var dir_attr: sys.Attr = undefined;
     try testing.expectEqual(.SUCCESS, sys.fstat(s.file.dir, &dir_attr));
-    // The new file, then its directory, before `monitor` returned.
+    // The new file, then its directory, before `sync` returned.
     try testing.expectEqualSlices(u64, &.{ file_attr.ino, dir_attr.ino }, sys.sync_log.synced());
 
+    // Dropped and monitored again, as by UNLOCK and LOCK, it's written no more.
     sys.sync_log = .{};
-    store.monitor(store.ptr, .{ .name = "hal", .address = "192.168.213.12" });
-    store.unmonitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    for (0..3) |_| {
+        store.unmonitor(store.ptr, art);
+        store.monitor(store.ptr, art);
+        try store.sync.?(store.ptr, art);
+    }
+    try testing.expectEqual(0, sys.sync_log.synced().len);
+
+    store.monitor(store.ptr, hal);
+    try store.sync.?(store.ptr, hal);
     try testing.expectEqual(2, sys.sync_log.synced().len);
-    var reread: State = try .open(testing.io, testing.allocator, path, &diag);
-    try testing.expectEqual(2, (try reread.monitors(arena)).len);
-    reread.deinit();
+    store.unmonitor(store.ptr, art);
+    try testing.expectEqual(2, try storedCount(arena, path));
     s.flush();
-    reread = try .open(testing.io, testing.allocator, path, &diag);
-    try testing.expectEqual(1, (try reread.monitors(arena)).len);
-    reread.deinit();
+    try testing.expectEqualStrings("hal", (try storedOnly(arena, path)).name);
 
     // Forgetting, by name or address, writes at once.
     store.forget(store.ptr, "192.168.213.12");
-    reread = try .open(testing.io, testing.allocator, path, &diag);
-    try testing.expectEqual(0, (try reread.monitors(arena)).len);
-    reread.deinit();
+    try testing.expectEqual(0, try storedCount(arena, path));
 }
 
 test "a state file znfsd didn't write is refused" {
@@ -414,6 +516,54 @@ fn scratchState() State {
     return .{ .io = testing.io, .gpa = testing.allocator, .file = .{ .dir = -1, .path = "state", .name = "state" } };
 }
 
+test "a failed write is retried by the next sync, and dropped hosts by the next flush" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try scratchPath(&tmp, arena);
+    var diag: durable.Diagnostic = .{};
+    var s: State = try .open(testing.io, testing.allocator, path, &diag);
+    defer s.deinit();
+    _ = try s.advance(&diag);
+    const store = s.store();
+    const art: nsm.Host = .{ .name = "art", .address = "192.168.213.11" };
+    const hal: nsm.Host = .{ .name = "hal", .address = "192.168.213.12" };
+    store.monitor(store.ptr, hal);
+    try store.sync.?(store.ptr, hal);
+
+    // Out of memory, art's write fails; its next sync writes it.
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    s.gpa = failing.allocator();
+    store.monitor(store.ptr, art);
+    store.unmonitor(store.ptr, hal);
+    try testing.expectError(error.Failed, store.sync.?(store.ptr, art));
+    s.gpa = testing.allocator;
+    try testing.expectEqual(1, try storedCount(arena, path));
+    try store.sync.?(store.ptr, art);
+    try testing.expectEqualStrings("art", (try storedOnly(arena, path)).name);
+    store.unmonitor(store.ptr, art);
+    s.flush();
+    try testing.expectEqual(0, try storedCount(arena, path));
+}
+
+fn storedCount(arena: std.mem.Allocator, path: []const u8) !usize {
+    var diag: durable.Diagnostic = .{};
+    var reread: State = try .open(testing.io, testing.allocator, path, &diag);
+    defer reread.deinit();
+    return (try reread.monitors(arena)).len;
+}
+
+fn storedOnly(arena: std.mem.Allocator, path: []const u8) !nsm.Host {
+    var diag: durable.Diagnostic = .{};
+    var reread: State = try .open(testing.io, testing.allocator, path, &diag);
+    defer reread.deinit();
+    const hosts = try reread.monitors(arena);
+    try testing.expectEqual(1, hosts.len);
+    return hosts[0];
+}
+
 fn freeHosts(s: *State) void {
     for (s.hosts.keys()) |k| testing.allocator.free(k);
     s.hosts.deinit(testing.allocator);
@@ -439,7 +589,7 @@ fn stateOne(_: void, smith: *testing.Smith) anyerror!void {
         var address_buf: [64]u8 = undefined;
         const k = try key(testing.allocator, .{ .name = name, .address = nsm.addressText(address, &address_buf) });
         const gop = try s.hosts.getOrPut(testing.allocator, k);
-        if (gop.found_existing) testing.allocator.free(k);
+        if (gop.found_existing) testing.allocator.free(k) else gop.value_ptr.* = .{ .added = 0 };
     }
     var text: Io.Writer.Allocating = .init(testing.allocator);
     defer text.deinit();

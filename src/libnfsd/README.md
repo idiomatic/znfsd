@@ -187,7 +187,7 @@ Register `nlm.program()` as `.lock` and `status.program()` as `.stat`. Locking n
 Locks live only in memory. After a restart, clients reclaim them:
 
 1. Advance the NSM state number with `nsm.nextState(previous)`, keep it, and pass it to `Nsm.init`.
-2. Read the hosts that were monitored before (see `nsm.Store`, whose `monitor` should make the host durable before returning: it runs before the LOCK's reply).
+2. Read the hosts that were monitored before (see `nsm.Store`, whose `sync` should make a monitored host durable before returning: it runs before the LOCK's lock is taken, with no lock held; without `sync`, `monitor` should, though it runs under NSM's lock).
 3. If there were any, call `nlm.startGrace(io)`: from then on only reclaims are granted, until `nlm.noticesSent` or for at most 60 seconds (`nlm.notice_seconds`), then for 90 more (`nlm.grace_seconds`).
 4. Once serving, call `nsm.notify(io, &caller, hosts, state, told)`, with a `callback.Caller` and a `told` flag per host, so their clients reclaim: it tells each host not yet told, up to 64 at once (`nsm.max_notices`), marks those that answered, and returns how many did. Then call `nlm.noticesSent(io)`, and call `notify` again for the rest as you see fit.
 5. Once `nlm.awaitGraceEnd(io)` returns, forget each host with `Nsm.dropRecorded`, which drops it from the store unless it's locked again meanwhile. Dropping told hosts sooner would lose them if the server stopped before they reclaimed: the next start wouldn't tell them, nor, with no one else recorded, open a grace period.
@@ -196,12 +196,12 @@ Locks live only in memory. After a restart, clients reclaim them:
 
 ## Persistence hooks
 
-Without hooks, mounts and monitors are forgotten when the server restarts; file handles outlive restarts through the kernel, needing no hook. Each hook is a pointer and functions, set as a field before serving. They can't fail: log and carry on. libnfsd calls them as the server's own identity, never a caller's.
+Without hooks, mounts and monitors are forgotten when the server restarts; file handles outlive restarts through the kernel, needing no hook. Each hook is a pointer and functions, set as a field before serving. They can't fail, but for `nsm.Store.sync`, whose failure refuses the lock: log and carry on. libnfsd calls them as the server's own identity, never a caller's.
 
 | Hook | Field | Calls |
 |---|---|---|
 | `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
-| `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, and `forget`, of a name or address |
+| `nsm.Store` | `Nsm.store` | `monitor` and `unmonitor`, each of a name at an address, kept quick as they run under NSM's lock; `forget`, of a name or address; and optionally `sync`, making a monitored host durable |
 
 File handles are 64 bytes: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID (from the file system's UUID where it has one, else the device number; `volumes.Volumes`), inode, generation (on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS), and on Linux the kernel's own handle (`name_to_handle_at`). A handle resolves through its export: to its file's last-known path, kept in memory (bounded: two generations of 65536 paths and 16 MiB), while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, as the server (`open_by_handle_at` on Linux, which needs `CAP_DAC_READ_SEARCH`; `fsgetpath` on macOS), if that lies in the export. Otherwise it's stale. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
 

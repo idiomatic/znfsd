@@ -389,6 +389,11 @@ pub const Nlm = struct {
     fn unmonitorIdle(n: *Nlm, io: Io, host: nsm_.Host) !void {
         try n.monitoring.lock(io);
         defer n.monitoring.unlock(io);
+        try n.unmonitorIdleLocked(io, host);
+    }
+
+    /// As `unmonitorIdle`, `monitoring` held.
+    fn unmonitorIdleLocked(n: *Nlm, io: Io, host: nsm_.Host) !void {
         if (!try n.locks.hostHoldsAt(io, host.name, host.address)) n.nsm.unmonitor(io, host) catch {};
     }
 
@@ -401,17 +406,42 @@ pub const Nlm = struct {
     }
 
     /// Takes a lock for LOCK, monitoring its host; returns whether it was
-    /// taken. Fails with `TooManyHosts` when the host can't be monitored.
+    /// taken. As Linux's lockd does, the host is monitored first, durably,
+    /// so none holds a lock its restart wouldn't release; storage waits
+    /// outside every lock, so others' calls don't wait on it. Fails with
+    /// `TooManyHosts` when the host can't be monitored, and `StoreFailed`
+    /// when it can't be stored.
     fn lockMonitored(n: *Nlm, io: Io, file: locks_.File, lock: LockArgs, exclusive: bool, address: net.IpAddress) !bool {
         var buf: [64]u8 = undefined;
-        try n.monitoring.lock(io);
-        defer n.monitoring.unlock(io);
-        if (!n.nsm.fits(io, lock.caller_name, address)) return error.TooManyHosts;
-        if (!try n.locks.acquire(io, file, lock.owner(nsm_.addressText(address, &buf)), exclusive, lock.range())) return false;
         // Monitored by name and address, so a caller giving another host's
         // name takes neither its restart notices nor its FREE_ALL.
-        n.nsm.monitor(io, lock.caller_name, address) catch {};
-        return true;
+        const host: nsm_.Host = .{ .name = lock.caller_name, .address = nsm_.addressText(address, &buf) };
+        {
+            try n.monitoring.lock(io);
+            defer n.monitoring.unlock(io);
+            try n.nsm.monitor(io, lock.caller_name, address);
+        }
+        n.nsm.sync(lock.caller_name, address) catch |err| {
+            try n.unmonitorIdle(io, host);
+            return err;
+        };
+        const taken = taken: {
+            try n.monitoring.lock(io);
+            defer n.monitoring.unlock(io);
+            // Unmonitored meanwhile, as it held nothing, it's monitored
+            // again, and the store had better still have it (below).
+            try n.nsm.monitor(io, lock.caller_name, address);
+            const taken = n.locks.acquire(io, file, lock.owner(host.address), exclusive, lock.range()) catch |err| {
+                try n.unmonitorIdleLocked(io, host);
+                return err;
+            };
+            if (!taken) try n.unmonitorIdleLocked(io, host);
+            break :taken taken;
+        };
+        // Nothing to write unless it was unmonitored meanwhile, and a write
+        // since forgot it. If this write fails, the store's next retries.
+        if (taken) n.nsm.sync(lock.caller_name, address) catch {};
+        return taken;
     }
 
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
@@ -525,7 +555,8 @@ pub const Nlm = struct {
                     .lock => n.lockMonitored(ctx.io, located.file, lock, exclusive, ctx.from),
                     else => n.locks.acquire(ctx.io, located.file, lock.owner(from), exclusive, lock.range()),
                 } catch |err| switch (err) {
-                    error.TooManyLocks, error.TooManyHosts => return e.enumeration(Stat.denied_nolocks),
+                    // Refused as Linux refuses a host its statd can't monitor.
+                    error.TooManyLocks, error.TooManyHosts, error.StoreFailed => return e.enumeration(Stat.denied_nolocks),
                     else => |other| return other,
                 };
                 if (taken) {
@@ -729,7 +760,25 @@ pub const Nlm = struct {
                 .unmonitored => {},
             };
         }
-        for (granted.items) |w| n.grant(io, w);
+        for (granted.items) |w| {
+            // Stored before its client hears; else released, unheard of,
+            // and the client asks again.
+            if (w.monitoring == .monitored) n.nsm.sync(w.lock.caller_name, w.address) catch {
+                n.ungrant(io, w) catch {};
+                n.freeWaiter(w);
+                continue;
+            };
+            n.grant(io, w);
+        }
+    }
+
+    /// Releases a waiter's lock, just taken, whose host couldn't be stored.
+    fn ungrant(n: *Nlm, io: Io, w: Waiter) !void {
+        var buf: [64]u8 = undefined;
+        const owner = w.owner(&buf);
+        log.warn("nlm: granting to {f}: its host couldn't be stored; releasing the lock", .{Printable{ .bytes = owner.host }});
+        try n.locks.revoke(io, w.file, owner, w.lock.range());
+        try n.unmonitorIdle(io, .{ .name = owner.host, .address = owner.address });
     }
 
     /// Tells a client its blocked request was granted: GRANTED_MSG, with
@@ -1606,6 +1655,72 @@ test "a restart notice from an address with one monitored name releases it, what
     try notifyFrom(&f, ctx, "hal9000.example.com");
     try testing.expect(!try f.locks.hostHolds(io, "art"));
     try testing.expectEqual(0, f.status.hosts.count());
+}
+
+/// A store whose `sync` can fail, or wait, for hosts named `name`.
+const TestStore = struct {
+    name: []const u8 = "",
+    fail: bool = false,
+    /// Set when `sync` for `name` starts; it then waits for `gate`.
+    entered: Io.Event = .unset,
+    gate: ?*Io.Event = null,
+
+    fn store(t: *TestStore) nsm_.Store {
+        return .{ .ptr = t, .monitor = ignore, .unmonitor = ignore, .forget = forget, .sync = sync };
+    }
+    fn ignore(_: *anyopaque, _: nsm_.Host) void {}
+    fn forget(_: *anyopaque, _: []const u8) void {}
+    fn sync(ptr: *anyopaque, host: nsm_.Host) error{Failed}!void {
+        const t: *TestStore = @ptrCast(@alignCast(ptr));
+        if (!std.mem.eql(u8, host.name, t.name)) return;
+        t.entered.set(testing.io);
+        if (t.gate) |g| g.waitUncancelable(testing.io);
+        if (t.fail) return error.Failed;
+    }
+};
+
+test "a host that can't be stored is refused its lock, and a waiter its grant" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var ts: TestStore = .{ .name = "hal", .fail = true };
+    f.status.store = ts.store();
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    try testing.expectEqual(Stat.denied_nolocks, try f.run(ctx, .lock, (Request{ .who = "hal", .svid = 2 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(0, f.locks.count);
+    try testing.expect(!f.status.hosts.contains(.{ .name = "hal", .address = "127.0.0.1" }));
+
+    ts.fail = false;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, (Request{ .who = "hal", .svid = 2, .block = true }).lockArgs(&a, &f.handle)));
+    ts.fail = true;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
+    try testing.expectEqual(0, f.locks.count);
+    try testing.expectEqual(0, f.nlm.grants.items.len);
+    try testing.expectEqual(0, f.status.hosts.count());
+}
+
+test "storing one host holds up no other's lock" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var gate: Io.Event = .unset;
+    var ts: TestStore = .{ .name = "perihelion", .gate = &gate };
+    f.status.store = ts.store();
+    const slow: server.Context = .{ .io = io, .from = try .parse("127.0.0.2", 9), .protocol = .tcp };
+    const ctx: server.Context = .{ .io = io, .from = try .parse("127.0.0.1", 9), .protocol = .tcp };
+    var a: [512]u8 = undefined;
+    var b: [512]u8 = undefined;
+    var storing = try io.concurrent(Fixture.run, .{ &f, slow, .lock, (Request{ .who = "perihelion", .svid = 1, .len = 1 }).lockArgs(&a, &f.handle) });
+    defer _ = storing.cancel(io) catch {};
+    try ts.entered.wait(io);
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1, .offset = 10, .len = 1 }).lockArgs(&b, &f.handle)));
+    gate.set(io);
+    try testing.expectEqual(Stat.granted, try storing.await(io));
+    try testing.expectEqual(2, f.locks.count);
 }
 
 test "limits refuse with denied_nolocks" {

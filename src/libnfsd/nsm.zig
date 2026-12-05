@@ -55,13 +55,19 @@ pub const Host = struct {
     };
 };
 
-/// Where an embedder keeps the monitored hosts.
+/// Where an embedder keeps the monitored hosts. `monitor` and `unmonitor`
+/// are called under NSM's lock, so should be quick, leaving storage to
+/// `sync`.
 pub const Store = struct {
     ptr: *anyopaque,
     monitor: *const fn (ptr: *anyopaque, host: Host) void,
     unmonitor: *const fn (ptr: *anyopaque, host: Host) void,
     /// Drops every host named `key`, or at address `key`.
     forget: *const fn (ptr: *anyopaque, key: []const u8) void,
+    /// Makes `host`, as monitored, durable, before a lock is granted it;
+    /// called with no lock held, so others needn't wait on storage. A
+    /// failure refuses the lock. Without it, `monitor` should be durable.
+    sync: ?*const fn (ptr: *anyopaque, host: Host) error{Failed}!void = null,
 };
 
 /// Called when a client host reports it restarted, so its locks go; it
@@ -143,6 +149,16 @@ pub const Nsm = struct {
         n.hosts.putAssumeCapacityNoClobber(.{ .name = owned_name, .address = try n.gpa.dupe(u8, host.address) }, {});
         n.by_peer.add(host.address, 1);
         if (n.store) |s| s.monitor(s.ptr, host);
+    }
+
+    /// Makes `name` at `address`, if monitored, durable in the store, with
+    /// no lock held, before a lock it takes is granted. Fails with
+    /// `StoreFailed` if the store can't.
+    pub fn sync(n: *Nsm, name: []const u8, address: net.IpAddress) error{StoreFailed}!void {
+        const s = n.store orelse return;
+        const f = s.sync orelse return;
+        var buf: [64]u8 = undefined;
+        f(s.ptr, .{ .name = name, .address = addressText(address, &buf) }) catch return error.StoreFailed;
     }
 
     /// Whether monitoring `name` at `address` stays within the limits.

@@ -902,6 +902,7 @@ test "a second serve leaves the running daemon's state alone" {
     try testing.expectEqual(1, try state.advance(&why));
     const store = state.store();
     store.monitor(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
+    try store.sync.?(store.ptr, .{ .name = "art", .address = "192.168.213.11" });
 
     // The running daemon's control socket.
     var running = try control.listen(io, socket_path);
@@ -1032,6 +1033,7 @@ test "hosts told of a restart stay stored until the grace period ends" {
     defer state.deinit();
     const store = state.store();
     store.monitor(store.ptr, .{ .name = "art", .address = "127.0.0.1" });
+    try store.sync.?(store.ptr, .{ .name = "art", .address = "127.0.0.1" });
     const hosts = try state.monitors(arena);
 
     // art's statd, at a remembered port, answers its notice.

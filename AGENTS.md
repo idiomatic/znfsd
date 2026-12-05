@@ -132,9 +132,10 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **SIGHUP:** ignored, rather than ending the daemon as by default, as nothing needs a reload; no `reload` command
 * **Limit:** a hand edit saved in the instant between a command's last check and its rename is lost, as no rename compares first; the window is a read's length, not the command's
 * **State format:** a `#` comment line, `state N`, then `monitor NAME ADDRESS` per host; NAME as the client gave it, `%`, space, and bytes outside printable ASCII as `%XX`; ADDRESS as `nsm.addressText` writes it; read once, at start, at most 64 MiB; no file is state 0 with no hosts; any line znfsd doesn't write refuses the start, rather than risk repeating a state number
-* **Durable at once:** the state number at each start before anything is served, and each newly monitored host before its LOCK's reply or blocked lock's grant, so a crash can't lose a host holding a lock; dropped hosts written lazily, `forget` at once (§10)
+* **Durable at once:** the state number at each start before anything is served, and each newly monitored host before its LOCK's lock is taken (as Linux's lockd monitors first) or its blocked lock's grant is sent, so a crash can't lose a host holding a lock; written with no NSM or NLM lock held, so other hosts' calls don't wait on storage, and writes at once shared; a host that can't be written is refused its lock with `denied_nolocks`, as Linux refuses one its statd can't monitor, or its blocked lock's grant released, unheard of, and the next write retries (§10)
+* **Dropped hosts:** marked, not written, going with the next write, so a host unlocking and locking again writes nothing; `forget` writes at once (§10)
 * **Limit:** a crash before a dropped host is written keeps it, so it hears the next notice and opens a grace period for nothing, harmless and rare
-* **Limit:** each write rewrites every host, so 16384 hosts of 1024-byte names cost about 50 MB per new host; only that many hosts locking can make it so
+* **Limit:** each write rewrites every host, so with 16384 hosts of 1024-byte names, each new host costs about 50 MB written, and clients giving a new name with each LOCK make each one such a write, though no other host's call waits on it; a file per host, as Linux's `statd` keeps, would make each small, but changes the state file's format, so it waits for a need
 
 ## Usage
 
