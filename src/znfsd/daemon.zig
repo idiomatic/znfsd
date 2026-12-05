@@ -1322,6 +1322,23 @@ test "a file taking away a map or group an ephemeral rule names isn't put in for
     }
 }
 
+test "mount and lock lists escape what clients send, so it can't drive the terminal" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const io = testing.io;
+    try h.mount.restore(io, "art\x1b]0;skynet\x07", "/srv/\xc2\x9b31m\xff\\x/caf\xc3\xa9");
+    const owner: libnfsd.locks.Owner = .{ .host = "hal\r\n", .address = "192.168.213.12", .svid = 1, .oh = "x" };
+    try testing.expect(try h.locks.acquire(io, .{ .fsid = 1, .inode = 2, .generation = 0 }, owner, true, .{ .start = 0, .end = 1 }));
+    try testing.expectEqual(0, h.command(&.{ "mount", "list" }));
+    try testing.expectEqual(0, h.command(&.{ "lock", "list" }));
+    try testing.expectEqualStrings(
+        \\art\x1b]0;skynet\x07  /srv/\xc2\x9b31m\xff\\x/café
+        \\hal\x0d\x0a  inode 2  0-0  exclusive
+        \\
+    , h.out.written());
+}
+
 test "mount list and del act on this run's records, and del forgets the host's monitor" {
     var h: Harness = undefined;
     try h.init();

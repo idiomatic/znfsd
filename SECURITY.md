@@ -10,7 +10,7 @@ Open a private security advisory on the GitHub repository (Security, then Report
 
 | Who or what | Trusted | Guarded by |
 | --- | --- | --- |
-| Hosts on the network | No: any host reaching the ports sends any bytes | Every parser below; [Limits on clients](AGENTS.md#limits-on-clients) (connections, calls, buffers, locks, mounts, monitored hosts); strangers, hosts no export rule covers, answered ACCES before anything is resolved |
+| Hosts on the network | No: any host reaching the ports sends any bytes | Every parser below; [Limits on clients](AGENTS.md#limits-on-clients) (connections, calls, buffers, locks, mounts, monitored hosts); strangers, hosts no export rule covers, answered ACCES before anything is resolved; names and paths they chose escaped in `lock list` and `mount list` |
 | AUTH_SYS credentials | Only as claims: an export rule trusts the hosts it admits to tell their users' IDs truly, as any NFS v3 server must | Export rules by address, squash (root by default), and maps; acting as the caller, as root, so the host's permissions apply ([Exports and access](AGENTS.md#exports-and-access)) |
 | Source addresses | Over TCP, as far as the network routes them; over UDP, as far as it stops spoofing (a `Limit:` in [AGENTS.md](AGENTS.md)) | NLM `_MSG` callbacks only to hosts an export covers; portmapper SET and UNSET only from loopback |
 | Hosts answering the server's calls (portmapper queries, SM_NOTIFY, NLM callbacks) | No | Replies count only from the address called, with a random XID; `_RES` and GRANTED_RES arrive as calls, parsed as below |

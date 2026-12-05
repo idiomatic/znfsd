@@ -321,21 +321,64 @@ fn groupUser(c: Context, name: []const u8) ?[]const u8 {
 }
 
 /// Prints rows in columns separated by two spaces; a row's trailing empty
-/// cells are left off.
+/// cells are left off. Cells are escaped (`escape`), as some hold what
+/// clients sent: host names, and paths they made.
 pub fn table(out: *Io.Writer, comptime n: usize, rows: []const [n][]const u8) !void {
     var widths: [n]usize = @splat(0);
     for (rows) |row| for (row, &widths) |cell, *w| {
-        w.* = @max(w.*, cell.len);
+        w.* = @max(w.*, escapedLen(cell));
     };
     for (rows) |row| {
         var last: usize = n;
         while (last > 1 and row[last - 1].len == 0) last -= 1;
         for (row[0..last], 0..) |cell, i| {
-            try out.writeAll(cell);
-            if (i + 1 < last) try out.splatByteAll(' ', widths[i] - cell.len + 2);
+            try escape(out, cell);
+            if (i + 1 < last) try out.splatByteAll(' ', widths[i] - escapedLen(cell) + 2);
         }
         try out.writeByte('\n');
     }
+}
+
+/// Writes `text` so it can't drive a terminal: control characters (C0,
+/// DEL, and C1) and bytes that aren't UTF-8 as `\xNN`, each byte, and `\`
+/// as `\\`, so an escape can't be forged; other UTF-8 as it is.
+pub fn escape(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = plainAt(text, i);
+        if (n > 0) {
+            try w.writeAll(text[i..][0..n]);
+            i += n;
+        } else {
+            if (text[i] == '\\') try w.writeAll("\\\\") else try w.print("\\x{x:0>2}", .{text[i]});
+            i += 1;
+        }
+    }
+}
+
+fn escapedLen(text: []const u8) usize {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = plainAt(text, i);
+        if (n > 0) {
+            len += n;
+            i += n;
+        } else {
+            len += if (text[i] == '\\') 2 else 4;
+            i += 1;
+        }
+    }
+    return len;
+}
+
+/// The length of the character at `i` if it's written as it is, else 0.
+fn plainAt(text: []const u8, i: usize) usize {
+    const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return 0;
+    if (i + n > text.len) return 0;
+    const c = std.unicode.utf8Decode(text[i..][0..n]) catch return 0;
+    if (c < 0x20 or c == '\\' or (c >= 0x7f and c < 0xa0)) return 0;
+    return n;
 }
 
 const testing = std.testing;
