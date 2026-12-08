@@ -477,6 +477,9 @@ pub const Edit = struct {
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
+        // Every write holds the lock, so a temporary file now is one a
+        // killed edit left.
+        _ = file.removeTemporaries();
         const r = try readFrom(arena, &file, err) orelse {
             file.close();
             return null;
@@ -1198,6 +1201,25 @@ test "an edit refuses to overwrite a change saved since it read the file" {
     try testing.expect(try e.commit(io, arena, &err.writer));
     e.end();
     try testing.expectEqualStrings("group ops *\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
+}
+
+test "an edit removes temporary files a killed edit left, and only those" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{buf[0..try tmp.dir.realPath(io, &buf)]});
+    var err: Io.Writer.Allocating = .init(arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf.tmp-0123456789abcdef", .data = "group lab *\n" });
+    // An editor's own, by another pattern, stays.
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf.tmp-hal", .data = "" });
+    var e = (try Edit.begin(io, arena, path, &err.writer)).?;
+    e.end();
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "znfsd.conf.tmp-0123456789abcdef", .{}));
+    try tmp.dir.access(io, "znfsd.conf.tmp-hal", .{});
 }
 
 test "an edit that wouldn't read back is refused, and the file left alone" {

@@ -54,8 +54,27 @@ pub fn describe(e: sys.E) []const u8 {
     };
 }
 
-/// The longest file name the temporary file's suffix leaves room for.
-const tmp_suffix_len = ".tmp-".len + 16;
+/// A temporary file's suffix: `.tmp-`, then 16 random lowercase hex digits.
+const tmp_infix = ".tmp-";
+const tmp_digits = 16;
+const tmp_suffix_len = tmp_infix.len + tmp_digits;
+
+/// The temporary file's name for `name`, from 8 random bytes.
+fn temporaryName(buf: *[256]u8, name: []const u8, random: [8]u8) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}" ++ tmp_infix ++ "{x}", .{ name, random }, 0) catch unreachable;
+}
+
+/// Whether `name` is exactly one of the file `base`'s temporary names, as
+/// `temporaryName` makes them, so removing leftovers touches nothing else.
+pub fn isTemporary(base: []const u8, name: []const u8) bool {
+    if (name.len != base.len + tmp_suffix_len) return false;
+    if (!std.mem.startsWith(u8, name, base) or !std.mem.startsWith(u8, name[base.len..], tmp_infix)) return false;
+    for (name[base.len + tmp_infix.len ..]) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
 
 /// The lock file's suffix: edits lock `NAME.lock` beside the file.
 pub const lock_suffix = ".lock";
@@ -219,7 +238,7 @@ pub const File = struct {
         var tmp_buf: [256]u8 = undefined;
         var random: [8]u8 = undefined;
         io.random(&random);
-        const tmp = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.tmp-{x}", .{ f.name, random }, 0) catch unreachable;
+        const tmp = temporaryName(&tmp_buf, f.name, random);
         var fd: sys.Fd = undefined;
         var e = sys.createIn(f.dir, tmp, 0o600, &fd);
         if (e != .SUCCESS) {
@@ -252,6 +271,29 @@ pub const File = struct {
             diag.set("{s}: its directory can't be synced: {s}", .{ f.path, describe(e) });
             return error.Failed;
         }
+    }
+
+    /// Removes the temporary files a writer killed before its rename left
+    /// behind: only names exactly `isTemporary`'s, each unlinked by name, so
+    /// a link goes without what it names, and a directory or another
+    /// user's file in a sticky directory stays. Call it only where no live
+    /// writer can own one: the state file's daemon, once it has claimed the
+    /// control socket; the config file's edits, holding its lock. Returns
+    /// how many it removed.
+    pub fn removeTemporaries(f: *const File) usize {
+        const copy = std.c.dup(f.dir);
+        if (copy < 0) return 0;
+        var reader: sys.DirReader = undefined;
+        if (sys.DirReader.fromFd(copy, &reader) != .SUCCESS) return 0;
+        defer reader.close();
+        var removed: usize = 0;
+        // POSIX lets an entry removed while reading be returned or not;
+        // either way, no other is skipped.
+        while (reader.next()) |entry| {
+            if (!isTemporary(f.name, entry.name)) continue;
+            if (sys.unlinkIn(f.dir, entry.name) == .SUCCESS) removed += 1;
+        }
+        return removed;
     }
 
     /// Gives the file and its lock file, where there are, to `uid` and
@@ -388,6 +430,65 @@ test "edits lock a 0600 file of their own, not the directory, and wait for it on
     var third: File = try .open(io, arena, path, .existing, &diag);
     defer third.close();
     try testing.expectError(error.Failed, third.lock(io, .fromSeconds(1), &diag));
+}
+
+test "leftover temporary files are removed by exact name, links without what they name" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostic = .{};
+    var f: File = try .open(io, arena, try scratch(&tmp, arena, "state"), .create, &diag);
+    defer f.close();
+    try f.replace(io, "state 1\n", 0o600, &diag);
+
+    // What a writer killed before its rename leaves, named as `replace`
+    // names it, and a link in such a name.
+    var buf: [256]u8 = undefined;
+    const left = temporaryName(&buf, "state", @splat(0xa5));
+    try tmp.dir.writeFile(io, .{ .sub_path = left, .data = "state 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "perihelion", .data = "kept\n" });
+    try tmp.dir.symLink(io, "perihelion", "state.tmp-0123456789abcdef", .{});
+    // Near misses, and another file's temporary, stay.
+    const kept = [_][]const u8{
+        "state.tmp-0123456789abcde",
+        "state.tmp-0123456789abcdef0",
+        "state.tmp-0123456789abcdeg",
+        "statex.tmp-0123456789abcdef",
+        "znfsd.conf.tmp-0123456789abcdef",
+        "state.lock",
+    };
+    for (kept) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.createDir(io, "state.tmp-fedcba9876543210", .default_dir);
+
+    try testing.expectEqual(2, f.removeTemporaries());
+    try testing.expectEqualStrings("state 1\n", (try f.read(arena, 1024, &diag)).?);
+    try testing.expectEqualStrings("kept\n", try tmp.dir.readFileAlloc(io, "perihelion", arena, .unlimited));
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        "perihelion",
+        "state",
+        "state.lock",
+        "state.tmp-0123456789abcde",
+        "state.tmp-0123456789abcdef0",
+        "state.tmp-0123456789abcdeg",
+        "state.tmp-fedcba9876543210",
+        "statex.tmp-0123456789abcdef",
+        "znfsd.conf.tmp-0123456789abcdef",
+    }), names.items);
+    try testing.expect(isTemporary("state", left));
+    // Upper case isn't `replace`'s (and is the link's name on a
+    // case-insensitive file system).
+    try testing.expect(!isTemporary("state", "state.tmp-0123456789ABCDEF"));
 }
 
 test "a file owns its lock and temporary files, and nothing else" {

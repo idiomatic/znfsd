@@ -139,10 +139,13 @@ pub const State = struct {
 
     /// Advances the state number, as at each start, and writes it durably
     /// before returning it, since a repeated number would make clients
-    /// ignore the restart.
+    /// ignore the restart. Removes, first, temporary files a write killed
+    /// before its rename left: `serve` advances once it has claimed the
+    /// control socket, so no other daemon's write can be under way.
     pub fn advance(s: *State, diag: *durable.Diagnostic) !u32 {
         s.writing.lockUncancelable(s.io);
         defer s.writing.unlock(s.io);
+        _ = s.file.removeTemporaries();
         const previous = s.number;
         s.number = nsm.nextState(previous);
         s.writeHeld(diag) catch |e| {
@@ -424,6 +427,27 @@ test "the state number advances at each start, and monitored hosts survive a cra
     try testing.expectEqual(4, hosts.len);
     try testing.expectEqualStrings("hal 9000%\n", hosts[2].name);
     try testing.expectEqualStrings("", hosts[3].name);
+}
+
+test "a start removes temporary files a killed write left, and only those" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try scratchPath(&tmp, arena);
+    try tmp.dir.createDir(io, "state", .default_dir);
+    // As a kill between writing and renaming leaves them.
+    try tmp.dir.writeFile(io, .{ .sub_path = "state/state", .data = "state 4\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "state/state.tmp-00112233445566ff", .data = "state 5\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "state/state.tmp-mine", .data = "" });
+    var diag: durable.Diagnostic = .{};
+    var s: State = try .open(io, testing.allocator, path, &diag);
+    defer s.deinit();
+    try testing.expectEqual(5, try s.advance(&diag));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "state/state.tmp-00112233445566ff", .{}));
+    try tmp.dir.access(io, "state/state.tmp-mine", .{});
 }
 
 test "new hosts are written durably when synced; dropped ones wait for the next write" {

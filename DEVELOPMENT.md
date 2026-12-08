@@ -277,9 +277,7 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 ## Crash consistency findings
 
-Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changed the SQLite database's integrity, which held throughout.
-
-* **Temporary state files outlive a crash:** a kill between writing `state.tmp-HEX` and renaming it over `state` leaves the temporary file, and later starts neither remove nor reuse it (one stayed through three starts and a VM crash on 2026-12-08); harmless to the state, which reads only `state`, but each such crash adds a file to the state directory.
+Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changed the SQLite database's integrity, which held throughout. None open.
 
 ## Protocol test findings
 

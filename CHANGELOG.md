@@ -201,3 +201,4 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * `znfsd portmap` answers DUMP over UDP only from loopback, so forged requests can't make it flood others
 * `znfsd portmap`'s TCP calls hold reply buffers only as large as their replies can be, not a whole 64 KiB record each
 * Connections' and datagrams' warnings are logged at most once a second each, counting those left out, so a flood of connections can't grow the log
+* Temporary files a write killed before its rename leaves beside the state or config file are removed: the state file's when `serve` starts, once it has claimed the control socket, the config file's by the next edit, under its lock; only names exactly as znfsd makes them, unlinked without following links
