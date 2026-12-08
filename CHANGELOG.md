@@ -201,4 +201,5 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * `znfsd portmap` answers DUMP over UDP only from loopback, so forged requests can't make it flood others
 * `znfsd portmap`'s TCP calls hold reply buffers only as large as their replies can be, not a whole 64 KiB record each
 * Connections' and datagrams' warnings are logged at most once a second each, counting those left out, so a flood of connections can't grow the log
+* Stopping no longer hangs when a Debug build's allocator on macOS swallows the cancelation while the control socket answers a command: a request's arena and its watchdogs' tasks are allocated and freed with cancelation blocked (a test of the control socket hung in about one run in 700 under load)
 * Temporary files a write killed before its rename leaves beside the state or config file are removed: the state file's when `serve` starts, once it has claimed the control socket, the config file's by the next edit, under its lock; only names exactly as znfsd makes them, unlinked without following links
