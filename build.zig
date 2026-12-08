@@ -90,6 +90,36 @@ fn locker(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     });
 }
 
+/// The guest tools (tools/perf, tools/crash): each a role's commands,
+/// run as root in Linux VMs, sharing tools/guest.zig.
+const guest_tools = [_]struct { name: []const u8, path: []const u8, set: []const u8 }{
+    .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = "perf" },
+    .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = "perf" },
+};
+
+fn guestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tools/guest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+}
+
+fn guestTool(b: *std.Build, tool: @TypeOf(guest_tools[0]), target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const shared = guestModule(b, target, optimize);
+    return b.addExecutable(.{
+        .name = tool.name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(tool.path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "guest", .module = shared }},
+        }),
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -114,12 +144,24 @@ pub fn build(b: *std.Build) void {
 
     b.step("locktest", "Build locker, the fcntl lock holder for grant timing (tools/locktest)").dependOn(&b.addInstallArtifact(locker(b, target, optimize), .{}).step);
 
+    const perf_step = b.step("perf", "Build perf-server and perf-client, the performance baseline's guest tools (tools/perf)");
+    for (guest_tools) |tool| {
+        if (std.mem.eql(u8, tool.set, "perf")) perf_step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
+    }
+
     const test_step = b.step("test", "Run unit tests");
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this (repeatable)") orelse &.{};
     for ([_]*std.Build.Module{ main.libnfsd, main.znfsd.root_module, main.torture_tests }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+    // The guest tools' pure helpers (parsing, arithmetic), on the host.
+    for (guest_tools) |tool| {
+        const tests = b.addTest(.{ .root_module = guestTool(b, tool, target, optimize).root_module, .filters = filters });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    const guest_tests = b.addTest(.{ .root_module = guestModule(b, target, optimize), .filters = filters });
+    test_step.dependOn(&b.addRunArtifact(guest_tests).step);
 
     // ARCHITECTURE.md's module dependencies, checked against the sources.
     const paths = b.addOptions();
@@ -142,13 +184,14 @@ pub fn build(b: *std.Build) void {
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.
-    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, and locker for every host target");
+    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, locker, and the guest tools for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
         const each = artifacts(b, b.resolveTargetQuery(query), optimize, build_options);
         check_step.dependOn(&each.znfsd.step);
         check_step.dependOn(&each.znfst.step);
         check_step.dependOn(&locker(b, b.resolveTargetQuery(query), optimize).step);
+        for (guest_tools) |tool| check_step.dependOn(&guestTool(b, tool, b.resolveTargetQuery(query), optimize).step);
         for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {
             check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
         }

@@ -1,10 +1,20 @@
-# Performance baseline scripts
+# Performance baseline tools
 
-[server.sh](server.sh) and [client.sh](client.sh) run the [Performance](../../DEVELOPMENT.md#performance) baseline: znfsd and Linux's kernel nfsd as root in one Fedora VM, a Linux client in another, on terrarium's `znfsd` named network ([Test tiers](../../DEVELOPMENT.md#test-tiers)). Each command is short; give every one a timeout, in the guest (`timeout N`) and in terrarium's `exec`.
+[`perf-server`](server.zig) and [`perf-client`](client.zig) run the [Performance](../../DEVELOPMENT.md#performance) baseline: znfsd and Linux's kernel nfsd as root in one Fedora VM, a Linux client in another, on terrarium's `znfsd` named network ([Test tiers](../../DEVELOPMENT.md#test-tiers)). They're guest tools, static Zig binaries built on the host, sharing [guest.zig](../guest.zig); each command runs system commands (`dnf`, `mount`, `dd`, `fio`, `strace`, `perf`) with a timeout of its own and kills a command's whole process group past it, as coreutils' `timeout` does. Give each `exec` a timeout too. Exit status 0, 1 on a failure (said on stderr), and 2 on a usage error, which prints the synopsis.
+
+```
+perf-server prep | user | storage [GIB] | znfsd BIN | kernel | stop | drop | trim | cpu
+            | syncs SECONDS | profile SECONDS OUT [znfsd|all] | report OUT
+perf-client prep | user | mount SERVER [OPTIONS] | umount | drop | seqwrite MIB | seqread
+            | untar TAR | gitcommit | gitstatus | find | rm | dirops COUNT
+            | fio RW DEPTH JOBS [SECONDS] | stat COUNT | lookup COUNT
+```
+
+`perf-server` takes `CLIENTS` (default `192.168.213.0/24`) and `KERNEL_BLOCK` (`kernel`'s `max_block_size`, default 1 MiB) from the environment. `perf-client`'s workloads run as the user `perf` (UID and GID 501): commands through `runuser -u perf`, and `dirops`, `stat`, and `lookup` in the tool itself, which drops to that user and group alone first. Each prints `NAME VALUE UNIT` lines.
 
 ## VMs
 
-Start them one at a time: two started at once both failed the `linux/network-dhcp` tweak terrarium runs on named networks.
+Start them one at a time: two started at once both failed the `linux/network-dhcp` tweak terrarium runs on named networks. On 2026-12-08 even one at a time, the second (the client) failed it three times while the server ran; started first, the client came up, then the server, but the named network gave both dynamic addresses (.6 and .5), not their reserved ones, and the client's NAT interface had no carrier, so it couldn't reach the internet (copy the tree in with `terrarium put`). Check `ip -br addr` before using the addresses below.
 
 ```sh
 terrarium start Fedora-Cloud-Base-Generic-45-1.4.aarch64 --provision cloud-init \
@@ -13,20 +23,23 @@ terrarium start Fedora-Cloud-Base-Generic-45-1.4.aarch64 --provision cloud-init 
   --ephemeral --memory 4096 --network znfsd:fedora     # 192.168.213.20
 ```
 
-Build znfsd on the Mac and copy it and the scripts in:
+The prepared layers `znfsd-fedora45-server` and `znfsd-fedora45-client` ([Test tiers](../../DEVELOPMENT.md#test-tiers)) skip `prep`'s install and the client's reboot. Build znfsd and the tools on the Mac and copy them in:
 
 ```sh
 zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd-linux
+zig build perf -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd-linux
 terrarium put SERVER /tmp/znfsd-linux/bin/znfsd /root/znfsd
-terrarium put SERVER tools/perf/server.sh /root/server.sh
-terrarium put CLIENT tools/perf/client.sh /root/client.sh
+terrarium put SERVER /tmp/znfsd-linux/bin/perf-server /root/perf-server
+terrarium put CLIENT /tmp/znfsd-linux/bin/perf-client /root/perf-client
 ```
 
 ## Setup
 
-Server: `server.sh prep`, `server.sh user`, `server.sh storage 4`, then `server.sh znfsd /root/znfsd` (or `server.sh kernel`). Client: `client.sh prep`, reboot (`systemctl reboot`, then `terrarium wait CLIENT --reboot`), `client.sh user`, and `client.sh mount 192.168.213.10 [OPTIONS]`. Don't run `setenforce`: Fedora 45's kernel oopsed in SELinux on it, and on `drop_caches` with SELinux on, which is why `client.sh prep` turns it off at boot. Fetch the tree on the client: `curl -LO https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz` (SHA-256 `1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24`), then `xz -d`.
+Server: `perf-server prep`, `user`, `storage 4`, then `perf-server znfsd /root/znfsd` (or `kernel`). Client: `perf-client prep`, reboot (`systemctl reboot`, then `terrarium wait CLIENT --reboot`), `user`, and `mount SERVER [OPTIONS]`, which prints the mount's flags from `nfsstat -m`. Don't run `setenforce`: Fedora 45's kernel oopsed in SELinux on it, and on `drop_caches` with SELinux on, which is why `perf-client prep` turns it off at boot. Fetch the tree on the client: `curl -LO https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz` (SHA-256 `1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24`), then `xz -d`.
 
-The loop file lives on the server's 5 GB root, so run `server.sh trim` after deleting large files, or writes fail with ENOSPC.
+`prep` deletes the default route through the named network's interface (`enp0s2`), which points at the VM's own address, makes `/etc/nsswitch.conf` resolve hosts by files and DNS, and resolves through 1.1.1.1. The loop file lives on the server's 5 GB root, so run `perf-server trim` after deleting large files, or writes fail with ENOSPC.
+
+Fedora 45's kernel (7.2.11) on the client also logged `BUG: Bad rss-counter state` once on 2026-12-08, after which every NFS mount failed with "Protocol not supported" (the server still mounted from itself); a reboot cleared it.
 
 ## Runs
 
@@ -34,11 +47,13 @@ The loop file lives on the server's 5 GB root, so run `server.sh trim` after del
 | --- | --- | --- |
 | Sequential | `seqwrite 1024`, `umount`, `drop`; server `drop`; `mount`, `seqread` | `cpu` before and after |
 | Random 4 KiB | `fio randread 16 1 10`, `fio randread 1 16 10`, with `mount ... nconnect=4` too | `cpu`; `profile 10 OUT` |
-| Metadata | `untar TAR`, `find`, `rm` (cold: remount and `drop` both sides first) | `profile 20 OUT` |
+| Metadata | `untar TAR`, `gitcommit`, `gitstatus`, `find`, `rm` (cold: remount and `drop` both sides first) | `profile 20 OUT` |
 | Round trips | `mount SERVER actimeo=0,lookupcache=none`, then `stat 10000`, `lookup 3000` | |
 | Directory syncs | `dirops 20` | `syncs 25`, started first |
 
-Then `server.sh report OUT` prints the profile's top costs by self time and including callees. znfsd's own frames don't unwind through `compiler_rt`; `perf annotate -s SYMBOL` shows where time goes within one.
+`fio`'s RW is `randread` or `randwrite`; its JSON stays in `/var/tmp/znfsd-perf/fio.json`. `dirops` makes its files, directories, and renames in the tool itself, so unlike the shell loop it replaced it times no process starts; it leaves them for `syncs` to classify (remove `/mnt/perf/dirops` as `perf` after, as root is squashed). `syncs` counts each traced call once by name, its `<... resumed>` line aside. `untar` and `rm` remove the old tree as `perf`, as root, squashed, can't.
+
+Then `perf-server report OUT` prints the profile's top costs by self time and including callees. znfsd's own frames don't unwind through `compiler_rt`; `perf annotate -s SYMBOL` shows where time goes within one.
 
 ## macOS
 

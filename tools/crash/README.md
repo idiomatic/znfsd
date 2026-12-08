@@ -4,7 +4,7 @@
 
 ## VMs
 
-As in [tools/perf](../perf/README.md): Fedora Cloud Base Generic 45 with `--provision cloud-init --ephemeral --memory 3072`, the server on `--network znfsd:server` (192.168.213.10), then the client on `znfsd:fedora` (.20), one at a time. On the client, run [tools/perf/client.sh](../perf/client.sh)'s `prep` and `user`, reboot (it turns SELinux off; don't skip it), then `client.sh prep`, which names it `fedora` (both VMs boot as `terrarium`, which NLM and NSM would confuse). On the server, `server.sh prep` and `server.sh storage`.
+As in [tools/perf](../perf/README.md): Fedora Cloud Base Generic 45 with `--provision cloud-init --ephemeral --memory 3072`, the server on `--network znfsd:server` (192.168.213.10), then the client on `znfsd:fedora` (.20), one at a time. On the client, run [tools/perf](../perf/README.md)'s `perf-client prep` and `user`, reboot (it turns SELinux off; don't skip it), then `client.sh prep`, which names it `fedora` (both VMs boot as `terrarium`, which NLM and NSM would confuse). On the server, `server.sh prep` and `server.sh storage`.
 
 Build and install, checking the checksum in the VM:
 
