@@ -90,13 +90,15 @@ fn locker(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     });
 }
 
-/// The guest tools (tools/perf, tools/crash): each a role's commands,
-/// run as root in Linux VMs, sharing tools/guest.zig.
+/// The guest tools (tools/perf, tools/crash, test/interop): each a role's
+/// commands, run as root in Linux VMs and containers, sharing
+/// tools/guest.zig.
 const guest_tools = [_]struct { name: []const u8, path: []const u8, set: []const u8 }{
     .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = "perf" },
     .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = "perf" },
     .{ .name = "crash-server", .path = "tools/crash/server.zig", .set = "crash" },
     .{ .name = "crash-client", .path = "tools/crash/client.zig", .set = "crash" },
+    .{ .name = "interop", .path = "test/interop/interop.zig", .set = "interop" },
 };
 
 fn guestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -148,8 +150,9 @@ pub fn build(b: *std.Build) void {
 
     const perf_step = b.step("perf", "Build perf-server and perf-client, the performance baseline's guest tools (tools/perf)");
     const crash_step = b.step("crash", "Build crash-server and crash-client, the crash-consistency audit's guest tools (tools/crash)");
+    const interop_step = b.step("interop", "Build interop, the interoperability tests (test/interop)");
     for (guest_tools) |tool| {
-        const step = if (std.mem.eql(u8, tool.set, "perf")) perf_step else crash_step;
+        const step = if (std.mem.eql(u8, tool.set, "perf")) perf_step else if (std.mem.eql(u8, tool.set, "crash")) crash_step else interop_step;
         step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
     }
 
@@ -188,7 +191,7 @@ pub fn build(b: *std.Build) void {
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.
-    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, locker, and the guest tools for every host target");
+    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, locker, and the guest tools (interop included) for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
         const each = artifacts(b, b.resolveTargetQuery(query), optimize, build_options);

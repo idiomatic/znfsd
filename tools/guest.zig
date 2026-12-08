@@ -149,14 +149,7 @@ pub const Guest = struct {
 
     /// Reads a whole file, streaming, as /proc's files report no size.
     pub fn readFile(g: Guest, path: []const u8, limit: usize) ![]u8 {
-        const file = Io.Dir.cwd().openFile(g.io, path, .{}) catch |e| return g.fail("{s}: {t}", .{ path, e });
-        defer file.close(g.io);
-        var buffer: [4096]u8 = undefined;
-        var reader = file.readerStreaming(g.io, &buffer);
-        return reader.interface.allocRemaining(g.arena, .limited(limit)) catch |e| switch (e) {
-            error.ReadFailed => g.fail("{s}: {t}", .{ path, reader.err orelse error.ReadFailed }),
-            else => g.fail("{s}: {t}", .{ path, e }),
-        };
+        return readStreaming(g.io, g.arena, path, limit) catch |e| g.fail("{s}: {t}", .{ path, e });
     }
 
     pub fn writeFile(g: Guest, path: []const u8, data: []const u8) !void {
@@ -254,6 +247,19 @@ pub const Guest = struct {
         return std.mem.trim(u8, r.stdout, " \n");
     }
 };
+
+/// Reads a whole file, streaming, as /proc's files report no size (a
+/// positional read of their stated size reads nothing).
+pub fn readStreaming(io: Io, gpa: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    return reader.interface.allocRemaining(gpa, .limited(limit)) catch |e| switch (e) {
+        error.ReadFailed => return reader.err orelse error.ReadFailed,
+        else => |other| return other,
+    };
+}
 
 extern "c" fn setgroups(size: usize, list: [*]const c.gid_t) c_int;
 

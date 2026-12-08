@@ -59,14 +59,15 @@ jobs:
       - name: Build, test, and run the interoperability tests on Fedora
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euc '
-            dnf install -y --setopt=install_weak_deps=False curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux iproute procps-ng kmod
+            dnf install -y --setopt=install_weak_deps=False curl tar xz git nfs-utils rpcbind rsync util-linux iproute kmod
             . .github/zig.sh
             zig build test --summary all
             zig build check
             zig build
             zig build torture
+            zig build interop
             zig-out/bin/znfsd --version
-            INTEROP_REQUIRE_KERNEL=1 sh test/interop/run.sh'
+            INTEROP_REQUIRE_KERNEL=1 zig-out/bin/interop'
 
   alpine:
     strategy:
@@ -82,14 +83,15 @@ jobs:
       - name: Build, test, and run the interoperability tests on Alpine
         run: |
           docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc sh -euc '
-            apk add --no-cache curl tar xz git nfs-utils rpcbind rsync diffutils python3 util-linux coreutils iproute2 procps kmod
+            apk add --no-cache curl tar xz git nfs-utils rpcbind rsync util-linux coreutils iproute2 kmod
             . .github/zig.sh
             zig build test --summary all
             zig build check
             zig build
             zig build torture
+            zig build interop
             zig-out/bin/znfsd --version
-            INTEROP_REQUIRE_KERNEL=1 sh test/interop/run.sh'
+            INTEROP_REQUIRE_KERNEL=1 zig-out/bin/interop'
 
   macos:
     runs-on: macos-latest
