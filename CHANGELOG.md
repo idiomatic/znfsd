@@ -62,6 +62,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * Internal: the config and state files' replacement drops its unused mode that skipped the directory's sync, so every replacement syncs it
 * [tools/perf](tools/perf/README.md)'s performance baseline runs as Zig guest tools, `perf-server` and `perf-client` (`zig build perf`), in place of its shell scripts, which needed Python, `awk`, and GNU tools in the guests; `untar` and `rm` now remove the old tree as the test user, as root, squashed, couldn't
 * [tools/crash](tools/crash/README.md)'s crash-consistency audit runs as Zig guest tools, `crash-server` and `crash-client` (`zig build crash`), in place of its shell scripts, which needed Python in the client; a run with them found that a temporary state file outlives a kill before its rename
+* `fuzz dispatch` also sends handles with bytes changed, and handles forged to name a file outside the export (its inode, generation, and Linux kernel handle), failing an input whose reply answers one `NFS3_OK` or holds the outside file's name or contents
 
 ### Fixed
 

@@ -249,6 +249,10 @@ const Fixture = struct {
     /// File handles seen in replies, to use in later calls.
     handles: [16][fh.size]u8,
     handle_count: usize,
+    /// Handles claiming the export but naming what's outside it: its
+    /// inode and generation, and on Linux its kernel handle.
+    forged: [2][fh.size]u8,
+    forged_count: usize,
 
     /// Exports with options from `smith`: read-only at times, any squash,
     /// and at times a map.
@@ -259,6 +263,10 @@ const Fixture = struct {
         try f.tmp.dir.createDirPath(io, "share/dir");
         try f.tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
         try f.tmp.dir.symLink(io, "hal", "share/link", .{});
+        // Beside the export, what no reply may show.
+        try f.tmp.dir.createDirPath(io, "outside");
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "outside/" ++ secret_name, .data = secret });
+        try f.tmp.dir.symLink(io, "../outside", "share/escape", .{});
         var buf: [sys.max_path]u8 = undefined;
         const n = try f.tmp.dir.realPath(io, &buf);
         f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
@@ -284,6 +292,35 @@ const Fixture = struct {
         f.programs = .{ f.nfs.program(), f.mount.program(), f.nlm.program(), f.nsm.program(), f.portmap.program() };
         f.io = io;
         f.handle_count = 0;
+        f.forged_count = 0;
+    }
+
+    /// Forges handles to what's outside the export from its root's,
+    /// `handles[0]`.
+    fn forge(f: *Fixture) !void {
+        const io = f.io;
+        var outside = try f.tmp.dir.openDir(io, "outside", .{});
+        defer outside.close(io);
+        const targets = [_]struct { dir: Io.Dir, name: [:0]const u8 }{
+            .{ .dir = f.tmp.dir, .name = "outside" },
+            .{ .dir = outside, .name = secret_name },
+        };
+        for (targets) |t| {
+            var path_buf: [sys.max_path]u8 = undefined;
+            const n = try t.dir.realPath(io, &path_buf);
+            const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/{s}", .{ path_buf[0..n], t.name }, 0);
+            defer testing.allocator.free(path);
+            var attr: sys.Attr = undefined;
+            if (sys.lstat(path, &attr) != .SUCCESS) return error.Lstat;
+            var h = try fh.Handle.decode(&f.handles[0]);
+            h.inode = attr.ino;
+            h.generation = attr.gen;
+            h.kernel = null;
+            var k: sys.KernelHandle = undefined;
+            if (sys.kernelHandle(t.dir.handle, t.name, &k)) h.kernel = k;
+            f.forged[f.forged_count] = h.encode();
+            f.forged_count += 1;
+        }
     }
 
     fn deinit(f: *Fixture) void {
@@ -296,6 +333,20 @@ const Fixture = struct {
         f.table.maps.deinit(testing.allocator);
         testing.allocator.free(f.root);
         f.tmp.cleanup();
+    }
+
+    /// Whether `message` is an NFS call whose first argument is a forged
+    /// handle.
+    fn isForged(f: *const Fixture, message: []const u8) bool {
+        const call = switch (rpc.decodeCall(message)) {
+            .call => |call| call,
+            else => return false,
+        };
+        if (call.prog != nfs.prog or call.vers != nfs.vers or call.proc == 0) return false;
+        var d: xdr.Decoder = .init(call.args);
+        const h = d.opaque_(fh.size) catch return false;
+        for (f.forged[0..f.forged_count]) |*forged| if (std.mem.eql(u8, h, forged)) return true;
+        return false;
     }
 
     /// Keeps the file handles in a reply: opaques of handle size whose
@@ -313,6 +364,10 @@ const Fixture = struct {
         }
     }
 };
+
+/// A file outside the export, whose name and contents no reply may hold.
+const secret_name = "skynet-plans-for-judgment-day";
+const secret = "Judgment Day is inevitable.";
 
 /// A caller on a host whose portmapper nobody answers, so callbacks go
 /// nowhere.
@@ -334,6 +389,7 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
     var w: Io.Writer = .fixed(&args);
     try xdr.Encoder.init(&w).string(f.root);
     send(&f, .tcp, out, mount.prog, 3, 1, cred, w.buffered());
+    if (f.handle_count > 0) try f.forge();
     if (f.handle_count > 0) for ([_][]const u8{ "hal", "dir", "link" }) |name| {
         w = .fixed(&args);
         const e: xdr.Encoder = .init(&w);
@@ -389,12 +445,12 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
     var aw: Io.Writer = .fixed(&args_buf);
     const e: xdr.Encoder = .init(&aw);
     // Most NFS and NLM arguments start with a file handle.
-    if (f.handle_count > 0 and !rarely(smith, 4)) try e.opaque_(&f.handles[pick(smith, f.handle_count)]);
+    if (!rarely(smith, 4)) try handle(f, smith, e);
     for (0..pick(smith, 9)) |_| {
         switch (pick(smith, 5)) {
-            0 => if (f.handle_count > 0) try e.opaque_(&f.handles[pick(smith, f.handle_count)]),
+            0 => try handle(f, smith, e),
             1 => {
-                const names = [_][]const u8{ "hal", "dir", "link", "art", ".", "..", "", "dir/hal", "perihelion" };
+                const names = [_][]const u8{ "hal", "dir", "link", "escape", "art", ".", "..", "", "dir/hal", "../outside", "perihelion" };
                 try e.string(names[pick(smith, names.len)]);
             },
             2 => try e.u32_(word(smith)),
@@ -418,6 +474,26 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
     };
     try call.encode(.init(&mw));
     return mw.end;
+}
+
+/// A handle from a reply, at times with bytes changed, or a forged one.
+fn handle(f: *Fixture, smith: *Smith, e: xdr.Encoder) !void {
+    if (f.handle_count == 0) return;
+    if (rarely(smith, 8)) return e.opaque_(&f.forged[pick(smith, f.forged_count)]);
+    var h = f.handles[pick(smith, f.handle_count)];
+    if (rarely(smith, 4)) for (0..pick(smith, 4) + 1) |_| {
+        h[pick(smith, h.len)] = @truncate(smith.value(u64));
+    };
+    try e.opaque_(&h);
+}
+
+/// Whether `reply` answers `call` with `NFS3_OK`.
+fn nfsOk(call: []const u8, reply: []const u8) bool {
+    const xid = std.mem.readInt(u32, call[0..4], .big);
+    return switch (rpc.decodeReply(reply, xid)) {
+        .results => |results| results.len >= 4 and std.mem.readInt(u32, results[0..4], .big) == 0,
+        else => false,
+    };
 }
 
 // Choices from whole `u64`s by plain arithmetic: replayed inputs give
@@ -462,5 +538,11 @@ fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) 
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
     const ctx: server.Context = .{ .io = f.io, .from = from, .protocol = protocol };
     const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;
+    for ([_][]const u8{ secret, secret_name }) |s| if (std.mem.find(u8, reply, s) != null) {
+        std.debug.panic("a reply holds {s}, from outside the export: {x}", .{ s, reply });
+    };
+    if (f.isForged(message) and nfsOk(message, reply)) {
+        std.debug.panic("a handle to outside the export was answered OK: {x}", .{reply});
+    }
     f.harvest(reply);
 }
