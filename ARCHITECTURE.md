@@ -445,10 +445,11 @@ Everything in sections 2 to 14 is built, except matching clients by host name ([
 | --- | --- |
 | Unit tests, fuzz targets' fixed inputs, `znfst` self-tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
 | `znfst` | Against znfsd in CI; open findings in [DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings) |
-| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required |
-| Connectathon, by hand | At `e9c4ce7`: Linux 7.2 (Fedora 45) passed basic, general, special, and lock, as root and as a user; macOS 27.2 basic, special, and lock |
-| Recovery, by hand | At `e9c4ce7`: Linux recovered locks after a server restart and a client crash, and kept handles across a restart and server-side renames, a remade file's old handle going stale; macOS's `rpc.statd` drops a restart's notice, so it doesn't reclaim |
-| Blocked-lock grants, by hand | At `2014906`: macOS 27.2 and Linux 7.2 waiters took znfsd's `GRANTED_MSG` within milliseconds of the holder's release ([tools/locktest](tools/locktest/README.md)) |
-| Windows 11, by hand | Mounted, wrote, locked, shared, and listed a 20,000-entry directory whole |
+| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `0f1ba9f` in a Fedora 45 VM, all 20 groups passed |
+| Connectathon, by hand | At `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, special, and lock, as root and as a user; macOS 27.2 basic, special, and lock |
+| Recovery, by hand | At `0f1ba9f`: Linux recovered locks after a server restart and a client crash; macOS's `rpc.statd` drops a restart's notice, so it doesn't reclaim; at `e9c4ce7`, Linux kept handles across a restart and server-side renames, a remade file's old handle going stale |
+| Blocked-lock grants, by hand | At `0f1ba9f`: macOS 27.2 and Linux 7.2 waiters took znfsd's `GRANTED_MSG` within milliseconds of the holder's release, Linux and macOS both ways and Linux to Linux ([tools/locktest](tools/locktest/README.md)) |
+| Windows 11, by hand | At `0f1ba9f`: mounted through a map, wrote, copied, renamed, locked, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole |
+| `--run-as`, by hand | At `0f1ba9f`, as root on Fedora 45: dropped to USER with no capabilities, served a Linux client, locked, took CLI edits and `stop` through the socket; [findings](DEVELOPMENT.md#interoperability-findings) open |
 | Crash consistency | Audited at `84486ca`; findings fixed ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
