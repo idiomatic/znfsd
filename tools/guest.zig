@@ -72,12 +72,12 @@ pub const Guest = struct {
         return r.stdout;
     }
 
-    const Captured = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
+    pub const Captured = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
 
     /// Runs `argv` in a process group of its own, collecting its output;
     /// past `seconds`, kills the whole group, as coreutils' `timeout`
     /// does, so helpers it started (mount's mount.nfs) go too.
-    fn capture(g: Guest, seconds: u32, argv: []const []const u8) error{Failed}!Captured {
+    pub fn capture(g: Guest, seconds: u32, argv: []const []const u8) error{Failed}!Captured {
         const deadline: Io.Timeout = .{ .deadline = .fromNow(g.io, .{ .raw = .fromSeconds(seconds), .clock = .awake }) };
         var child = std.process.spawn(g.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .pgid = 0 }) catch |e| switch (e) {
             error.FileNotFound => return g.fail("{s}: not found", .{argv[0]}),

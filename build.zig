@@ -95,6 +95,8 @@ fn locker(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
 const guest_tools = [_]struct { name: []const u8, path: []const u8, set: []const u8 }{
     .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = "perf" },
     .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = "perf" },
+    .{ .name = "crash-server", .path = "tools/crash/server.zig", .set = "crash" },
+    .{ .name = "crash-client", .path = "tools/crash/client.zig", .set = "crash" },
 };
 
 fn guestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -145,8 +147,10 @@ pub fn build(b: *std.Build) void {
     b.step("locktest", "Build locker, the fcntl lock holder for grant timing (tools/locktest)").dependOn(&b.addInstallArtifact(locker(b, target, optimize), .{}).step);
 
     const perf_step = b.step("perf", "Build perf-server and perf-client, the performance baseline's guest tools (tools/perf)");
+    const crash_step = b.step("crash", "Build crash-server and crash-client, the crash-consistency audit's guest tools (tools/crash)");
     for (guest_tools) |tool| {
-        if (std.mem.eql(u8, tool.set, "perf")) perf_step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
+        const step = if (std.mem.eql(u8, tool.set, "perf")) perf_step else crash_step;
+        step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
     }
 
     const test_step = b.step("test", "Run unit tests");

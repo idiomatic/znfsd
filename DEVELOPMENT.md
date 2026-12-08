@@ -39,7 +39,7 @@ Each covers only what changed since the commit it last looked at.
 | [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, run by `zig build test` |
 | [examples/znfsd.conf](examples/znfsd.conf) | An annotated config file, which a test in [config.zig](src/znfsd/config.zig) parses so it can't rot |
 | [tools/perf/](tools/perf/README.md) | `perf-server` and `perf-client`, the performance baseline's guest tools (`zig build perf`); see its [README.md](tools/perf/README.md) |
-| [tools/crash/](tools/crash/README.md) | Crash-consistency scripts, for VMs; see its [README.md](tools/crash/README.md) |
+| [tools/crash/](tools/crash/README.md) | `crash-server` and `crash-client`, the crash-consistency audit's guest tools (`zig build crash`); see its [README.md](tools/crash/README.md) |
 | [tools/locktest/](tools/locktest/README.md) | `locker`, an `fcntl` lock holder that times a blocked lock's grant, built for client VMs (`zig build locktest`); see its [README.md](tools/locktest/README.md) |
 | [tools/stop/](tools/stop/README.md) | `loop.sh`, which starts and stops znfsd repeatedly, unprivileged, counting `stop`s that fail or hang; see its [README.md](tools/stop/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical |
@@ -237,7 +237,7 @@ Found by the [Performance](#performance) baseline; fixed ones leave this list.
 
 ## Crash consistency
 
-Audited on 2026-12-04 at `84486ca`; [tools/crash](tools/crash/README.md) holds the scripts and how to rerun them. znfsd kept its state in SQLite then; it has since moved to a config file and a state file, each replaced whole through a synced temporary file and rename, and mount records to memory, none of which this audit covered: the next should kill between the temporary file's sync, the rename, and the directory's sync, for both files.
+Audited on 2026-12-04 at `84486ca`; [tools/crash](tools/crash/README.md) holds the tools and how to rerun them. znfsd kept its state in SQLite then; it has since moved to a config file and a state file, each replaced whole through a synced temporary file and rename, and mount records to memory, none of which this audit covered: the next should kill between the temporary file's sync, the rename, and the directory's sync, for both files.
 
 * **VMs:** Fedora Cloud Base Generic 45-1.4 aarch64 (kernel 7.2.11-300.fc45), 3072 MB and 4 vCPUs each, server .10 and client .20 on the `znfsd` network, the client booted `selinux=0`
 * **znfsd:** `84486ca`, `zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe`, as root, registered with the VM's `rpcbind`, serving `/srv/crash` and `/srv/ext` read-write (default squash); for the migration, `a44563d` (schema version 6) built the same way
@@ -265,13 +265,20 @@ The database passed `integrity_check` after every kill and crash, and the NSM st
 
 Fixes since, measured in-process on 2026-12-04, 300 creates a round, three rounds: a WAL sync (SQLite's `xSync`, full) after storing a path, on top of a CREATE's file and directory syncs and its insert, took a CREATE's server-side work from 222–311 µs to 462–572 µs on ext4 (Apple `container`, Alpine, kernel 6.18), and from 4.1–5.0 ms to 8.1–9.1 ms on the Mac's APFS, where each `F_FULLFSYNC` costs about 2–4 ms (an `F_FULLFSYNC` of the WAL through a descriptor of znfsd's own took as long, 8.9 ms); a `wal_checkpoint(FULL)` instead took 803–859 µs on ext4. One sync more for each of CREATE, MKDIR, SYMLINK, MKNOD, and RENAME, each already syncing one or two, was taken as modest; neither measured over the network. Superseded since: paths aren't stored, as the kernel finds files by handle, so those syncs are gone.
 
+Tools check on 2026-12-08 at `4c9e0fc`, by the Zig tools that replaced the scripts, not an audit: the prepared Fedora 45 layers at 4096 MB, znfsd ReleaseSafe; the client holding 700 files (500 on `/srv/crash`, 200 on `/srv/ext`) and an fcntl lock, which made the state file's first monitor write (`pwrite64` of `state.tmp-HEX`, `fsync` of it, `renameat` in its directory, `fsync` of the directory, as `trace` showed):
+
+| Point | How | Outcome |
+| --- | --- | --- |
+| The startup write of the NSM state number | `start renameat 1 /var/lib/znfsd-crash`, after a `kill` | Held: killed before the rename, `state 1` and the monitor intact; the next start took state 3, the client reclaimed its lock, and all 700 handles read back ok; the temporary file was left behind (below) |
+| VM crash after CREATE (EXCLUSIVE), MKDIR, RENAME, REMOVE, a FILE_SYNC WRITE, and UNSTABLE WRITEs then COMMIT | Once, the unsynced control file lost | Held: each change on disk, the data whole; state 3 then 5, monitor kept, the lock reclaimed, all 700 handles ok |
+
 Unverified: a host power loss (the host's cache under the VM's disk); macOS and Windows clients; ext4 or XFS under a VM crash.
 
 ## Crash consistency findings
 
 Found by the [Crash consistency](#crash-consistency) audit; fixed ones leave this list. None changed the SQLite database's integrity, which held throughout.
 
-None open.
+* **Temporary state files outlive a crash:** a kill between writing `state.tmp-HEX` and renaming it over `state` leaves the temporary file, and later starts neither remove nor reuse it (one stayed through three starts and a VM crash on 2026-12-08); harmless to the state, which reads only `state`, but each such crash adds a file to the state directory.
 
 ## Protocol test findings
 
