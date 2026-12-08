@@ -81,7 +81,7 @@ Every parser of untrusted input has a target, listed with its bounds in [SECURIT
 | `fuzz mount points` | [fuzz.zig](src/libnfsd/fuzz.zig) | `sys.unescapeMountPoint`: any text, and any path escaped as Linux's `/proc/self/mountinfo` escapes it, which must read back as itself |
 | `fuzz state file` | [state.zig](src/znfsd/state.zig) | The state file: hosts with any names (up to 1024 bytes) and addresses must read back as written, and any text is read or refused |
 
-An input fails on a panic, a leak, or an error log. `zig build test` replays 300 fixed pseudorandom inputs per target; to search, name one:
+An input fails on a panic, a leak, or an error log. `fuzz connection` and `fuzz dispatch` serve on an `Io` of their own, allocating from `c_allocator`, as `Io.Threaded` frees a task just after waking its awaiter, which `testing.io`'s tasks would show as a leak. `zig build test` replays 300 fixed pseudorandom inputs per target; to search, name one:
 
 ```sh
 zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"

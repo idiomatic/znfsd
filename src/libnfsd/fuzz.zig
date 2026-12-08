@@ -28,6 +28,14 @@ const Locks = @import("locks.zig").Locks;
 /// Inputs each test runs without `--fuzz`, from a fixed seed.
 const smoke_inputs = 300;
 
+/// An `Io` for the server under test, whose own allocations aren't
+/// `testing.allocator`'s. The fuzzer checks that for leaks after each
+/// input, but `Io.Threaded` frees a group's task just after waking its
+/// awaiter (`Group.Task.start`), so a call's task can outlive the input.
+fn serverIo() Io.Threaded {
+    return .init(std.heap.c_allocator, .{});
+}
+
 /// Runs `testOne` on fixed pseudorandom inputs, then fuzzes it.
 fn fuzz(context: anytype, comptime testOne: fn (@TypeOf(context), *Smith) anyerror!void) !void {
     var prng: std.Random.DefaultPrng = .init(0x9000);
@@ -115,7 +123,9 @@ fn mountPointOne(_: void, smith: *Smith) anyerror!void {
 
 test "fuzz connection" {
     testing.log_level = .err; // refused records are logged as warnings
-    try fuzz({}, connectionOne);
+    var threaded = serverIo();
+    defer threaded.deinit();
+    try fuzz(threaded.io(), connectionOne);
 }
 
 /// Echoes procedure 1's arguments; answers others empty.
@@ -128,8 +138,7 @@ fn echo(_: *anyopaque, _: server.Context, call: rpc.Call, results: *Io.Writer) r
 /// random, some lying about their lengths, some cut short, from a peer
 /// that may share an address with no other; once it closes, the pool must
 /// hold nothing.
-fn connectionOne(_: void, smith: *Smith) anyerror!void {
-    const io = testing.io;
+fn connectionOne(io: Io, smith: *Smith) anyerror!void {
     var ptr: u8 = 0;
     const programs = [_]server.Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &ptr, .handle = echo }};
     // Records past the kept buffers' 4 KiB, and a pool that makes calls
@@ -145,7 +154,7 @@ fn connectionOne(_: void, smith: *Smith) anyerror!void {
 
     var served = try io.concurrent(server.serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
     defer served.cancel(io) catch {};
-    var drained = try io.concurrent(drain, .{pair[1]});
+    var drained = try io.concurrent(drain, .{ io, pair[1] });
     defer drained.cancel(io);
 
     var write_buf: [1024]u8 = undefined;
@@ -198,9 +207,9 @@ fn writeRecord(smith: *Smith, w: *Io.Writer) !void {
 }
 
 /// Reads replies until the server closes the connection.
-fn drain(stream: net.Stream) void {
+fn drain(io: Io, stream: net.Stream) void {
     var buf: [4096]u8 = undefined;
-    var reader = stream.reader(testing.io, &buf);
+    var reader = stream.reader(io, &buf);
     _ = reader.interface.discardRemaining() catch {};
 }
 
@@ -208,8 +217,17 @@ test "fuzz dispatch" {
     // Reply buffers as the servers size them, reused across inputs.
     const out = try std.heap.page_allocator.alloc(u8, 1024 * 1024 + 4096);
     defer std.heap.page_allocator.free(out);
-    try fuzz(out, dispatchOne);
+    var threaded = serverIo();
+    defer threaded.deinit();
+    try fuzz(Dispatch{ .io = threaded.io(), .out = out }, dispatchOne);
 }
+
+/// What every input of `fuzz dispatch` shares.
+const Dispatch = struct {
+    /// Serves the calls (NLM's callbacks, at times).
+    io: Io,
+    out: []u8,
+};
 
 /// Programs as a daemon serves them, over a fresh export.
 const Fixture = struct {
@@ -226,14 +244,15 @@ const Fixture = struct {
     nlm: nlm.Nlm,
     portmap: portmap.Server,
     programs: [5]server.Program,
+    /// The server's.
+    io: Io,
     /// File handles seen in replies, to use in later calls.
     handles: [16][fh.size]u8,
     handle_count: usize,
 
     /// Exports with options from `smith`: read-only at times, any squash,
     /// and at times a map.
-    fn init(f: *Fixture, smith: *Smith) !void {
-        const io = testing.io;
+    fn init(f: *Fixture, io: Io, smith: *Smith) !void {
         const gpa = testing.allocator;
         f.tmp = testing.tmpDir(.{});
         errdefer f.tmp.cleanup();
@@ -263,13 +282,13 @@ const Fixture = struct {
         f.nlm = .init(gpa, &f.nfs, &f.locks, &f.nsm);
         f.portmap = .init(gpa);
         f.programs = .{ f.nfs.program(), f.mount.program(), f.nlm.program(), f.nsm.program(), f.portmap.program() };
+        f.io = io;
         f.handle_count = 0;
     }
 
     fn deinit(f: *Fixture) void {
-        const io = testing.io;
         f.portmap.deinit();
-        f.nlm.deinit(io);
+        f.nlm.deinit(f.io);
         f.nsm.deinit();
         f.locks.deinit();
         f.mount.deinit();
@@ -299,9 +318,10 @@ const Fixture = struct {
 /// nowhere.
 const from: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 9 } };
 
-fn dispatchOne(out: []u8, smith: *Smith) anyerror!void {
+fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
+    const out = d.out;
     var f: Fixture = undefined;
-    try f.init(smith);
+    try f.init(d.io, smith);
     defer f.deinit();
 
     // Mount the export and look up its entries, for real handles.
@@ -440,7 +460,7 @@ fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) 
         else => {},
     }
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
-    const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = protocol };
+    const ctx: server.Context = .{ .io = f.io, .from = from, .protocol = protocol };
     const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;
     f.harvest(reply);
 }
