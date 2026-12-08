@@ -7,6 +7,7 @@ const net = Io.net;
 const server = @import("server.zig");
 const portmap = @import("portmap.zig");
 const sys = @import("sys.zig");
+const uncancelable = @import("uncancelable.zig");
 
 pub const Ports = struct {
     nfs: u16 = 2049,
@@ -88,7 +89,10 @@ const Listener = struct {
 
 /// Binds, registers, and serves `registrations` until canceled.
 pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []const Registration, diag: *Diagnostic) (Error || Io.Cancelable)!void {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    // Lest the allocator swallow a cancelation (see `uncancelable`), and
+    // `serveAll` wait for good.
+    var unblocked: uncancelable.Allocator = .{ .io = io, .child = gpa };
+    var arena_state: std.heap.ArenaAllocator = .init(unblocked.allocator());
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -116,7 +120,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
     var registered = false;
     defer if (registered) unregister(&registrar.?, registrations);
     if (config.portmap == .auto) {
-        if (!probe(io, config.portmap_address)) {
+        if (!try probe(io, config.portmap_address)) {
             diag.set("no portmapper answers at {f}", .{config.portmap_address});
             return error.NoPortmapper;
         }
@@ -140,8 +144,8 @@ fn serveAll(io: Io, gpa: std.mem.Allocator, listeners: []Listener, options: serv
     var group: Io.Group = .init;
     defer group.cancel(io);
     for (listeners) |*l| {
-        try group.concurrent(io, server.serveUdp, .{ io, gpa, l.programs, l.udp, options.observer });
-        try group.concurrent(io, server.serveTcp, .{ io, gpa, l.programs, &l.tcp, options });
+        try uncancelable.groupConcurrent(&group, io, server.serveUdp, .{ io, gpa, l.programs, l.udp, options.observer });
+        try uncancelable.groupConcurrent(&group, io, server.serveTcp, .{ io, gpa, l.programs, &l.tcp, options });
     }
     try group.await(io);
 }
@@ -173,7 +177,7 @@ pub const Portmapper = struct {
     pub fn bind(io: Io, gpa: std.mem.Allocator, table: *portmap.Server, config: PortmapConfig, diag: *Diagnostic) (Error || Io.Cancelable)!Portmapper {
         const probe_address: ?net.IpAddress = config.probe_address orelse
             if (config.port != 0) .{ .ip4 = .loopback(config.port) } else null;
-        if (probe_address) |address| if (probe(io, address)) {
+        if (probe_address) |address| if (try probe(io, address)) {
             diag.set("a portmapper already answers at {f}", .{address});
             return error.PortmapperRunning;
         };
@@ -258,7 +262,7 @@ fn inUse(err: anytype, name: []const u8, address: net.IpAddress, diag: *Diagnost
 
 /// Whether a portmapper answers at `address`, first waking macOS's
 /// on-demand `rpcbind`, which can take a few seconds to answer.
-fn probe(io: Io, address: net.IpAddress) bool {
+fn probe(io: Io, address: net.IpAddress) Io.Cancelable!bool {
     // Only the system's own portmapper, on port 111, is woken.
     const woke = address.getPort() == portmap.port and portmap.wakeMacos(io);
     var client = portmap.Client.init(io, address, .{ .raw = .fromMilliseconds(300), .clock = .awake }) catch return false;
@@ -271,9 +275,9 @@ fn probe(io: Io, address: net.IpAddress) bool {
     const deadline: Io.Clock.Timestamp = .fromNow(io, patience);
     while (true) {
         client.ping() catch |err| {
-            if (err == error.Canceled) return false;
+            if (err == error.Canceled) return error.Canceled;
             if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return false;
-            io.sleep(.fromMilliseconds(200), .awake) catch return false;
+            try io.sleep(.fromMilliseconds(200), .awake);
             continue;
         };
         return true;
@@ -289,12 +293,12 @@ fn openRegistrar(io: Io, address: net.IpAddress) net.IpAddress.BindError!portmap
     return .init(io, address, timeout);
 }
 
-fn register(client: *portmap.Client, registrations: []const Registration, listeners: []const Listener, diag: *Diagnostic) Error!void {
+fn register(client: *portmap.Client, registrations: []const Registration, listeners: []const Listener, diag: *Diagnostic) (Error || Io.Cancelable)!void {
     for (registrations) |r| {
         var v = r.program.low;
         while (v <= r.program.high) : (v += 1) {
             for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
-                const existing = client.getport(r.program.prog, v, prot) catch return error.NoPortmapper;
+                const existing = client.getport(r.program.prog, v, prot) catch |err| return noPortmapper(err);
                 if (existing != 0) {
                     diag.set("program {d} version {d} is already registered, on port {d}", .{ r.program.prog, v, existing });
                     return error.AlreadyRegistered;
@@ -308,7 +312,7 @@ fn register(client: *portmap.Client, registrations: []const Registration, listen
         var v = p.low;
         while (v <= p.high) : (v += 1) {
             for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
-                const ok = client.set(.{ .prog = p.prog, .vers = v, .prot = prot, .port = l.port }) catch return error.NoPortmapper;
+                const ok = client.set(.{ .prog = p.prog, .vers = v, .prot = prot, .port = l.port }) catch |err| return noPortmapper(err);
                 // Several bind addresses share a port, so repeats are expected.
                 if (!ok and (client.getport(p.prog, v, prot) catch 0) != l.port) {
                     diag.set("the portmapper refused program {d} version {d}", .{ p.prog, v });
@@ -317,6 +321,12 @@ fn register(client: *portmap.Client, registrations: []const Registration, listen
             }
         }
     };
+}
+
+/// A portmapper call's failure, as `register` reports it: canceled, or
+/// no portmapper.
+fn noPortmapper(err: portmap.Client.Error) error{ NoPortmapper, Canceled } {
+    return if (err == error.Canceled) error.Canceled else error.NoPortmapper;
 }
 
 fn unregister(client: *portmap.Client, registrations: []const Registration) void {
@@ -555,4 +565,80 @@ test "no portmapper fails, as root too, unless off" {
     var service = try io.concurrent(run, .{ io, testing.allocator, off, &registrations, &diag });
     try io.sleep(.fromMilliseconds(20), .awake);
     _ = service.cancel(io) catch {};
+}
+
+test "canceled while probing for a portmapper, run returns Canceled" {
+    const io = testing.io;
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const silent = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent.close(io);
+    var dummy: u8 = 0;
+    const registrations = [_]Registration{.{
+        .program = .{ .prog = 100005, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler },
+        .service = .mount,
+    }};
+    const config: Config = .{
+        .binds = &.{loopback},
+        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .portmap_address = silent.address,
+    };
+    var diag: Diagnostic = .{};
+    var service = try io.concurrent(run, .{ io, testing.allocator, config, &registrations, &diag });
+    // The probe waits about a second before giving up.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, service.cancel(io));
+}
+
+/// Runs the service once `gate` is set, so a test can arm its allocator
+/// first.
+fn gatedRun(gate: *Io.Event, io: Io, gpa: std.mem.Allocator, config: Config, registrations: []const Registration, diag: *Diagnostic) (Error || Io.Cancelable)!void {
+    try gate.wait(io);
+    return run(io, gpa, config, registrations, diag);
+}
+
+test "an allocator swallowing a cancelation as the service starts doesn't keep it serving" {
+    const io = testing.io;
+    var dummy: u8 = 0;
+    const registrations = [_]Registration{.{
+        .program = .{ .prog = 100005, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler },
+        .service = .mount,
+    }};
+    const config: Config = .{
+        .binds = &.{.{ .ip4 = .loopback(0) }},
+        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .portmap = .off,
+    };
+    var diag: Diagnostic = .{};
+    var swallowing: uncancelable.Swallowing = .{ .io = io, .child = testing.allocator };
+    var gate: Io.Event = .unset;
+    var service = try io.concurrent(gatedRun, .{ &gate, io, swallowing.allocator(), config, &registrations, &diag });
+    var canceler = try swallowing.cancelWhenEntered(&service);
+    // Its arena's first allocation swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
+}
+
+/// Serves `p` once `gate` is set, so a test can arm its allocator first.
+fn gatedPortmapper(gate: *Io.Event, p: *Portmapper, io: Io) (Io.ConcurrentError || Io.Cancelable)!void {
+    try gate.wait(io);
+    return p.serve(io, testing.allocator);
+}
+
+test "an allocator swallowing a cancelation as listeners' tasks start doesn't keep them serving" {
+    var swallowing: uncancelable.Swallowing = .{ .child = testing.allocator };
+    var threaded: Io.Threaded = .init(swallowing.allocator(), .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    swallowing.io = io;
+    var table: portmap.Server = .init(testing.allocator);
+    defer table.deinit();
+    var diag: Diagnostic = .{};
+    var pmap: Portmapper = try .bind(io, testing.allocator, &table, .{ .binds = &.{.{ .ip4 = .loopback(0) }}, .port = 0 }, &diag);
+    defer pmap.deinit(io);
+    var gate: Io.Event = .unset;
+    var serving = try io.concurrent(gatedPortmapper, .{ &gate, &pmap, io });
+    var canceler = try swallowing.cancelWhenEntered(&serving);
+    // `std.Io`'s allocation of the first listener's task swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
 }

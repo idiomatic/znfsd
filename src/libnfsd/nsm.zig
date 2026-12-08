@@ -10,6 +10,7 @@ const server = @import("server.zig");
 const callback = @import("callback.zig");
 const quota = @import("quota.zig");
 const sys = @import("sys.zig");
+const uncancelable = @import("uncancelable.zig");
 
 pub const prog: u32 = 100024;
 pub const vers: u32 = 1;
@@ -321,8 +322,8 @@ pub const max_notices = 64;
 /// Tells each host not yet `told` that this server restarted, with
 /// SM_NOTIFY to its statd, so it reclaims its locks; up to `max_notices`
 /// at once. Marks in `told`, which parallels `hosts`, each that answered,
-/// and returns how many did.
-pub fn notify(io: Io, caller: *callback.Caller, hosts: []const Host, state: u32, told: []bool) usize {
+/// and returns how many did, unless canceled.
+pub fn notify(io: Io, caller: *callback.Caller, hosts: []const Host, state: u32, told: []bool) Io.Cancelable!usize {
     std.debug.assert(told.len == hosts.len);
     var name_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const me = std.posix.gethostname(&name_buf) catch "znfsd";
@@ -338,10 +339,11 @@ pub fn notify(io: Io, caller: *callback.Caller, hosts: []const Host, state: u32,
     // tells the hosts left.
     std.debug.assert(sys.actingAsServer());
     for (0..@min(hosts.len, max_notices) -| 1) |_| {
-        group.concurrent(io, Round.work, .{ &round, io }) catch break;
+        uncancelable.groupConcurrent(&group, io, Round.work, .{ &round, io }) catch break;
     }
-    round.work(io);
-    group.await(io) catch {};
+    // A cancelation is passed on, as `std.Io` reports one only once.
+    try round.work(io);
+    try group.await(io);
     return round.answered.load(.monotonic);
 }
 
@@ -355,7 +357,7 @@ const Round = struct {
     next: std.atomic.Value(usize) = .init(0),
     answered: std.atomic.Value(usize) = .init(0),
 
-    fn work(r: *Round, io: Io) void {
+    fn work(r: *Round, io: Io) Io.Cancelable!void {
         while (true) {
             const i = r.next.fetchAdd(1, .monotonic);
             if (i >= r.hosts.len) return;
@@ -363,7 +365,7 @@ const Round = struct {
             const address = net.IpAddress.parse(r.hosts[i].address, 0) catch continue;
             var reply: [64]u8 = undefined;
             _ = r.caller.call(io, address, prog, vers, @backingInt(Proc.notify), r.args, &reply) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled => return error.Canceled,
                 else => continue,
             };
             r.told[i] = true;
@@ -600,7 +602,7 @@ test "silent hosts are told of a restart at once, not one after another" {
     }
     var told: [16]bool = @splat(false);
     const start = Io.Clock.awake.now(io);
-    try testing.expectEqual(0, notify(io, &caller, &hosts, 3, &told));
+    try testing.expectEqual(0, try notify(io, &caller, &hosts, 3, &told));
     // One call's timeout (3 s) for all, not one for each.
     const took = start.durationTo(Io.Clock.awake.now(io));
     try testing.expect(took.nanoseconds < 10 * std.time.ns_per_s);
@@ -638,4 +640,52 @@ test "forget hosts by name or by address" {
     try n.forget(io, "192.168.213.66");
     try testing.expectEqual(1, n.hosts.count());
     try testing.expect(n.monitoredAt(io, "hal", try .parse("192.168.213.12", 0)));
+}
+
+test "canceled while telling hosts of a restart, notify returns Canceled" {
+    const io = testing.io;
+    const silent = try net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent.close(io);
+    var caller: callback.Caller = .{};
+    caller.remember(io, .{ .ip4 = .loopback(0) }, prog, vers, silent.address.getPort());
+    var hosts: [2]Host = .{
+        .{ .name = "art", .address = "127.0.0.1" },
+        .{ .name = "hal", .address = "127.0.0.1" },
+    };
+    var told: [2]bool = @splat(false);
+    var notifying = try io.concurrent(notify, .{ io, &caller, &hosts, 3, &told });
+    // Each call waits 3 s for an answer.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, notifying.cancel(io));
+}
+
+/// Tells `hosts` once `gate` is set, so a test can arm its allocator first,
+/// then waits, as the daemon's notifier waits for the grace period's end.
+fn gatedNotify(gate: *Io.Event, io: Io, caller: *callback.Caller, hosts: []const Host, told: []bool) Io.Cancelable!void {
+    try gate.wait(io);
+    _ = try notify(io, caller, hosts, 3, told);
+    try io.sleep(.fromSeconds(60), .awake);
+}
+
+test "an allocator swallowing a cancelation as notices' tasks start doesn't keep the notifier waiting" {
+    var swallowing: uncancelable.Swallowing = .{ .child = testing.allocator };
+    var threaded: Io.Threaded = .init(swallowing.allocator(), .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    swallowing.io = io;
+    const silent = try net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent.close(io);
+    var caller: callback.Caller = .{};
+    caller.remember(io, .{ .ip4 = .loopback(0) }, prog, vers, silent.address.getPort());
+    var hosts: [2]Host = .{
+        .{ .name = "art", .address = "127.0.0.1" },
+        .{ .name = "hal", .address = "127.0.0.1" },
+    };
+    var told: [2]bool = @splat(false);
+    var gate: Io.Event = .unset;
+    var notifier = try io.concurrent(gatedNotify, .{ &gate, io, &caller, &hosts, &told });
+    var canceler = try swallowing.cancelWhenEntered(&notifier);
+    // `std.Io`'s allocation of a notice's task swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
 }

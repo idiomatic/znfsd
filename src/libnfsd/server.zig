@@ -8,6 +8,7 @@ const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
 const quota = @import("quota.zig");
 const sys = @import("sys.zig");
+const uncancelable = @import("uncancelable.zig");
 
 const log = std.log.scoped(.libnfsd);
 /// `log`, for `throttled`'s, whose own `log` hides it.
@@ -434,7 +435,7 @@ pub fn serveTcp(
             continue;
         };
         std.debug.assert(sys.actingAsServer());
-        connections.concurrent(io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
+        uncancelable.groupConcurrent(&connections, io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
             pool.leave(io, peer);
             throttled(.warn, "tcp connection: {t}").log(io, .{err});
             stream.close(io);
@@ -456,12 +457,10 @@ const Slot = struct {
     /// Bytes reserved from the pool.
     held: usize = 0,
 
-    // An allocator may wait on a cancelable lock and drop the cancelation
-    // (`DebugAllocator`'s stack traces do, on macOS), which would leave the
-    // next read or write deaf to it, so these allocate and free with
-    // cancelation blocked, as do a connection's slots and UDP's buffer
-    // (`allocUncancelable`), and handlers (`dispatch`). Needless from the Zig release after 0.17.1,
-    // which has https://codeberg.org/ziglang/zig/pulls/36010.
+    // These allocate and free with cancelation blocked, lest the allocator
+    // swallow it (see `uncancelable`), as do a connection's slots and UDP's
+    // buffer (`allocUncancelable`), the tasks connections and calls run in
+    // (`uncancelable.groupConcurrent`), and handlers (`dispatch`).
 
     /// Grows the record buffer to hold exactly `capacity` bytes, if smaller.
     fn grow(slot: *Slot, io: Io, gpa: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!void {
@@ -864,7 +863,7 @@ fn serveAdmitted(
         // Without a task to spare, answer before reading on.
         _ = c.in_flight.fetchAdd(1, .monotonic);
         std.debug.assert(sys.actingAsServer());
-        calls.concurrent(io, Connection.answer, .{ &c, slot }) catch try c.answer(slot);
+        uncancelable.groupConcurrent(&calls, io, Connection.answer, .{ &c, slot }) catch try c.answer(slot);
     }
     // The peer is gone or misbehaved; let calls already read finish, unless
     // their replies stall.
@@ -1129,59 +1128,11 @@ test "a call answered without a task to spare ends when canceled mid-call" {
     try sleeper.cancelMidCall(io, &serving);
 }
 
-/// An allocator that waits a while in each allocation, swallowing a
-/// cancelation, as `DebugAllocator` can on macOS in Zig 0.17.1.
-const Swallowing = struct {
-    io: Io,
-    child: std.mem.Allocator,
-    entered: Io.Event = .unset,
-
-    fn allocator(s: *Swallowing) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        s.entered.set(s.io);
-        s.io.sleep(.fromMilliseconds(100), .awake) catch {};
-        return s.child.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        return s.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        return s.child.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        s.child.rawFree(memory, alignment, ret_addr);
-    }
-
-    /// Cancels `serving` once it's allocating, and fails unless it ends
-    /// soon after.
-    fn cancelWhileAllocating(s: *Swallowing, serving: *Io.Future(Io.Cancelable!void)) !void {
-        const io = s.io;
-        try s.entered.wait(io);
-        const Canceler = struct {
-            fn run(io_: Io, f: *Io.Future(Io.Cancelable!void), done: *Io.Event) void {
-                f.cancel(io_) catch {};
-                done.set(io_);
-            }
-        };
-        var done: Io.Event = .unset;
-        var canceler = try io.concurrent(Canceler.run, .{ io, serving, &done });
-        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => @panic("serving went on after its cancelation"),
-            error.Canceled => return error.Canceled,
-        };
-        canceler.await(io);
-    }
-};
+/// Serves UDP once `gate` is set, so a test can arm its allocator first.
+fn gatedUdp(gate: *Io.Event, io: Io, gpa: std.mem.Allocator, programs: []const Program, socket: net.Socket) Io.Cancelable!void {
+    try gate.wait(io);
+    return serveUdp(io, gpa, programs, socket, null);
+}
 
 test "an allocator swallowing a cancelation doesn't keep UDP serving" {
     const io = testing.io;
@@ -1190,9 +1141,23 @@ test "an allocator swallowing a cancelation doesn't keep UDP serving" {
     const lo: net.IpAddress = .{ .ip4 = .loopback(0) };
     const udp = try lo.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer udp.close(io);
-    var swallowing: Swallowing = .{ .io = io, .child = testing.allocator };
-    var serving = try io.concurrent(serveUdp, .{ io, swallowing.allocator(), &programs, udp, null });
-    try swallowing.cancelWhileAllocating(&serving);
+    var swallowing: uncancelable.Swallowing = .{ .io = io, .child = testing.allocator };
+    var gate: Io.Event = .unset;
+    var serving = try io.concurrent(gatedUdp, .{ &gate, io, swallowing.allocator(), &programs, udp });
+    var canceler = try swallowing.cancelWhenEntered(&serving);
+    // Its buffer's allocation swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
+}
+
+/// Serves a connection once `gate` is set, so a test can arm its allocator
+/// first.
+fn gatedConnection(gate: *Io.Event, io: Io, gpa: std.mem.Allocator, programs: []const Program, stream: net.Stream, options: ConnectionOptions) Io.Cancelable!void {
+    gate.wait(io) catch |err| {
+        stream.close(io);
+        return err;
+    };
+    return serveConnection(io, gpa, programs, stream, options);
 }
 
 test "an allocator swallowing a cancelation doesn't keep a connection served" {
@@ -1202,9 +1167,55 @@ test "an allocator swallowing a cancelation doesn't keep a connection served" {
     const pair = try testPair();
     defer pair[1].close(io);
     var pool: Pool = .{};
-    var swallowing: Swallowing = .{ .io = io, .child = testing.allocator };
-    var serving = try io.concurrent(serveConnection, .{ io, swallowing.allocator(), &programs, pair[0], .{ .max_record = 4096, .pool = &pool } });
-    try swallowing.cancelWhileAllocating(&serving);
+    var swallowing: uncancelable.Swallowing = .{ .io = io, .child = testing.allocator };
+    var gate: Io.Event = .unset;
+    var serving = try io.concurrent(gatedConnection, .{ &gate, io, swallowing.allocator(), &programs, pair[0], .{ .max_record = 4096, .pool = &pool } });
+    var canceler = try swallowing.cancelWhenEntered(&serving);
+    // Its slots' allocation swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
+}
+
+test "an allocator swallowing a cancelation as a connection's task starts doesn't keep TCP accepting" {
+    var swallowing: uncancelable.Swallowing = .{ .child = testing.allocator };
+    var threaded: Io.Threaded = .init(swallowing.allocator(), .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    swallowing.io = io;
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    const lo: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var tcp = try lo.listen(io, .{ .reuse_address = true });
+    defer tcp.deinit(io);
+    var pool: Pool = .{};
+    var serving = try io.concurrent(serveTcp, .{ io, testing.allocator, &programs, &tcp, .{ .max_record = 4096, .pool = &pool } });
+    var canceler = try swallowing.cancelWhenEntered(&serving);
+    // `std.Io`'s allocation of the connection's task swallows.
+    const stream = try tcp.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try swallowing.expectEnded(&canceler);
+}
+
+test "an allocator swallowing a cancelation as a call's task starts doesn't keep a connection reading" {
+    var swallowing: uncancelable.Swallowing = .{ .child = testing.allocator };
+    var threaded: Io.Threaded = .init(swallowing.allocator(), .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    swallowing.io = io;
+    var echo: Echo = .{};
+    const programs = [_]Program{echo.program()};
+    const pair = try testPair();
+    defer pair[1].close(io);
+    var pool: Pool = .{};
+    var serving = try io.concurrent(serveConnection, .{ io, testing.allocator, &programs, pair[0], .{ .max_record = 4096, .pool = &pool } });
+    var canceler = try swallowing.cancelWhenEntered(&serving);
+    // `std.Io`'s allocation of the call's task swallows.
+    var write_buf: [128]u8 = undefined;
+    var writer = pair[1].writer(io, &write_buf);
+    var call_buf: [64]u8 = undefined;
+    try rpc.record.write(&writer.interface, encodeCall(&call_buf, 400000, 1, 0, ""));
+    try writer.interface.flush();
+    try swallowing.expectEnded(&canceler);
 }
 
 /// A connected pair of Unix stream sockets, as `Stream`s.

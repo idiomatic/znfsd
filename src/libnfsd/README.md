@@ -189,7 +189,7 @@ Locks live only in memory. After a restart, clients reclaim them:
 1. Advance the NSM state number with `nsm.nextState(previous)`, keep it, and pass it to `Nsm.init`.
 2. Read the hosts that were monitored before (see `nsm.Store`, whose `sync` should make a monitored host durable before returning: it runs before the LOCK's lock is taken, with no lock held; without `sync`, `monitor` should, though it runs under NSM's lock).
 3. If there were any, call `nlm.startGrace(io)`: from then on only reclaims are granted, until `nlm.noticesSent` or for at most 60 seconds (`nlm.notice_seconds`), then for 90 more (`nlm.grace_seconds`).
-4. Once serving, call `nsm.notify(io, &caller, hosts, state, told)`, with a `callback.Caller` and a `told` flag per host, so their clients reclaim: it tells each host not yet told, up to 64 at once (`nsm.max_notices`), marks those that answered, and returns how many did. Then call `nlm.noticesSent(io)`, and call `notify` again for the rest as you see fit.
+4. Once serving, call `nsm.notify(io, &caller, hosts, state, told)`, with a `callback.Caller` and a `told` flag per host, so their clients reclaim: it tells each host not yet told, up to 64 at once (`nsm.max_notices`), marks those that answered, and returns how many did, or `error.Canceled` if its task was canceled. Then call `nlm.noticesSent(io)`, and call `notify` again for the rest as you see fit.
 5. Once `nlm.awaitGraceEnd(io)` returns, forget each host with `Nsm.dropRecorded`, which drops it from the store unless it's locked again meanwhile. Dropping told hosts sooner would lose them if the server stopped before they reclaimed: the next start wouldn't tell them, nor, with no one else recorded, open a grace period.
 
 `nlm.releaseHost` releases a host's locks, by the name it gives or the address it calls from (as `nsm.addressText` writes it), and `nlm.releaseHostFile` its locks on one file, as for an administrator; `locks.snapshot` lists them. `Nfs.locate` turns a file handle into the lock table's key, if the caller's credentials allow the use (`Nfs.LockUse`): an exclusive lock needs writing on a read-write export, a shared one reading, TEST either, owners exempt.
@@ -231,6 +231,7 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 | `portmap` | portmapper v2: `Server`, the table and its program, and `Client`, for probing and registering |
 | `rpc`, `xdr` | ONC RPC messages, AUTH_SYS, record marking, and XDR |
 | `sys` | the file-system calls, identity switching (`become`, `revert`, `pause`, `resume`), and `canonical` |
+| `uncancelable` | `Allocator` and `groupConcurrent`: allocating and starting tasks with cancelation blocked, as a task canceled to stop must in Zig 0.17.1, whose `DebugAllocator` can swallow a cancelation; `Swallowing`, an allocator that does, for tests |
 
 Everything public is reachable, but the types and calls this guide names are the ones meant for embedders; the rest serve the protocols and tests, and may change.
 

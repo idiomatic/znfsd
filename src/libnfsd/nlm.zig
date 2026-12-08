@@ -822,14 +822,19 @@ pub const Nlm = struct {
 
     /// Resends grants as they come due, doubling the wait after each send,
     /// and releases those still unconfirmed after `grant_sends`. Ends when
-    /// none are left.
+    /// none are left, or when canceled, only while it sleeps.
     fn resend(n: *Nlm, io: Io) Io.Cancelable!void {
         while (true) {
             try io.sleep(n.grant_interval.raw, n.grant_interval.clock);
+            // Blocked, as handlers are: it allocates and frees, lest the
+            // allocator swallow a cancelation (see `uncancelable`), and the
+            // sleep go on, and it leaves no release half done.
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
             var expired: std.ArrayList(Grant) = .empty;
             defer expired.deinit(n.gpa);
             const done = done: {
-                try n.mutex.lock(io);
+                n.mutex.lockUncancelable(io);
                 defer n.mutex.unlock(io);
                 var i: usize = 0;
                 while (i < n.grants.items.len) {
@@ -854,10 +859,7 @@ pub const Nlm = struct {
             };
             for (expired.items) |g| {
                 log.warn("nlm: {f} didn't confirm its lock; releasing it", .{Printable{ .bytes = g.waiter.lock.caller_name }});
-                n.releaseGranted(io, g) catch |err| if (err == error.Canceled) {
-                    for (expired.items) |x| n.freeGrant(x);
-                    return error.Canceled;
-                };
+                n.releaseGranted(io, g) catch {};
             }
             for (expired.items) |g| n.freeGrant(g);
             if (done) return;
@@ -995,6 +997,7 @@ const Flights = struct {
 const testing = std.testing;
 const exports = @import("exports.zig");
 const Files = @import("files.zig").Files;
+const uncancelable = @import("uncancelable.zig");
 
 /// A server exporting a directory that holds the file `hal`, for NLM's tests.
 const Fixture = struct {
@@ -1557,6 +1560,38 @@ test "GRANTED_MSG goes again until confirmed, and its lock goes if never" {
     try xdr.Encoder.init(&w).enumeration(Stat.denied);
     try testing.expectEqual(null, try f.dispatch(ctx, .granted_res, w.buffered(), &out));
     try testing.expect(!try f.locks.hostHolds(io, "art"));
+}
+
+test "an allocator swallowing a cancelation doesn't keep grants resent" {
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Resends long enough that five outlast the test's patience.
+    f.nlm.grant_interval = .{ .raw = .fromMilliseconds(200), .clock = .awake };
+    var swallowing: uncancelable.Swallowing = .{ .io = io, .child = testing.allocator };
+    f.nlm.gpa = swallowing.allocator();
+    const client: Client = try .init(&f.nlm);
+    defer client.deinit();
+    const ctx: server.Context = .{ .io = io, .from = .{ .ip4 = .loopback(800) }, .protocol = .udp };
+    var a: [512]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .lock, (Request{ .who = "art", .svid = 1 }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.blocked, try f.run(ctx, .lock, (Request{ .who = "hal", .svid = 2, .block = true }).lockArgs(&a, &f.handle)));
+    try testing.expectEqual(Stat.granted, try f.run(ctx, .unlock, (Request{ .who = "art", .svid = 1 }).unlockArgs(&a, &f.handle)));
+    _ = try client.next(&buf);
+    // Once the first send's task has freed its copy.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    const Callbacks = struct {
+        nlm: *Nlm,
+        pub fn cancel(c: *@This(), io_: Io) void {
+            c.nlm.callbacks.cancel(io_);
+        }
+    };
+    var callbacks: Callbacks = .{ .nlm = &f.nlm };
+    var canceler = try swallowing.cancelWhenEntered(&callbacks);
+    // The resend's copy of its arguments swallows.
+    try swallowing.expectEnded(&canceler);
 }
 
 test "a resent grant refused is kept, as the client may hold it from an earlier send" {

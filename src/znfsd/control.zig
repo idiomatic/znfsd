@@ -9,7 +9,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
-const sys = @import("libnfsd").sys;
+const libnfsd = @import("libnfsd");
+const sys = libnfsd.sys;
 const durable = @import("durable.zig");
 
 const log = std.log.scoped(.znfsd);
@@ -328,51 +329,11 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, server: *net.Server, handler: Handl
     }
 }
 
-// An allocator may wait on a cancelable lock and drop the cancelation
-// (`DebugAllocator`'s stack traces do, on macOS), after which `std.Io`
-// makes every wait uncancelable, leaving `serve` in `accept` for good, so
-// `answer` allocates and frees with cancelation blocked: its arena through
-// `Uncancelable`, and the watchdog's task, which `Io` allocates, in
-// `startWatchdog` and `stopWatchdog`. Needless from the Zig release after
-// 0.17.1, which has https://codeberg.org/ziglang/zig/pulls/36010.
-
-/// `child`, with cancelation blocked in each call.
-const Uncancelable = struct {
-    io: Io,
-    child: std.mem.Allocator,
-
-    fn allocator(u: *Uncancelable) std.mem.Allocator {
-        return .{ .ptr = u, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const u: *Uncancelable = @ptrCast(@alignCast(ptr));
-        const protection = u.io.swapCancelProtection(.blocked);
-        defer _ = u.io.swapCancelProtection(protection);
-        return u.child.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const u: *Uncancelable = @ptrCast(@alignCast(ptr));
-        const protection = u.io.swapCancelProtection(.blocked);
-        defer _ = u.io.swapCancelProtection(protection);
-        return u.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const u: *Uncancelable = @ptrCast(@alignCast(ptr));
-        const protection = u.io.swapCancelProtection(.blocked);
-        defer _ = u.io.swapCancelProtection(protection);
-        return u.child.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const u: *Uncancelable = @ptrCast(@alignCast(ptr));
-        const protection = u.io.swapCancelProtection(.blocked);
-        defer _ = u.io.swapCancelProtection(protection);
-        u.child.rawFree(memory, alignment, ret_addr);
-    }
-};
+// A request allocates and frees with cancelation blocked, lest the
+// allocator swallow it (see libnfsd's `uncancelable`) and leave `serve` in
+// `accept` for good: its arena through `uncancelable.Allocator`, and the
+// watchdog's task, which `Io` allocates, in `startWatchdog` and
+// `stopWatchdog`.
 
 const Watchdog = Io.Future(Io.Cancelable!void);
 
@@ -389,8 +350,8 @@ fn stopWatchdog(io: Io, timer: *Watchdog) void {
 }
 
 fn answer(io: Io, gpa: std.mem.Allocator, stream: net.Stream, handler: Handler, deadline: Io.Duration) !Then {
-    var uncancelable: Uncancelable = .{ .io = io, .child = gpa };
-    var arena_state: std.heap.ArenaAllocator = .init(uncancelable.allocator());
+    var unblocked: libnfsd.uncancelable.Allocator = .{ .io = io, .child = gpa };
+    var arena_state: std.heap.ArenaAllocator = .init(unblocked.allocator());
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -562,53 +523,11 @@ test "canceled while writing a reply, serve returns Canceled" {
     try testing.expectError(error.Canceled, server.cancel(io));
 }
 
-/// An allocator that, once armed, waits a while in its next allocation or
-/// free, swallowing a cancelation, as `DebugAllocator` can on macOS in Zig
-/// 0.17.1 (see `libnfsd.server`'s `Slot`).
-const Swallowing = struct {
-    io: Io = undefined,
-    child: std.mem.Allocator,
-    armed: std.atomic.Value(bool) = .init(false),
-    entered: Io.Event = .unset,
-
-    fn allocator(s: *Swallowing) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn swallow(s: *Swallowing) void {
-        if (!s.armed.swap(false, .acq_rel)) return;
-        s.entered.set(s.io);
-        s.io.sleep(.fromMilliseconds(100), .awake) catch {};
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        s.swallow();
-        return s.child.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        return s.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        return s.child.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const s: *Swallowing = @ptrCast(@alignCast(ptr));
-        s.swallow();
-        s.child.rawFree(memory, alignment, ret_addr);
-    }
-};
-
 /// Cancels `serve` while a request's allocation swallows the cancelation,
 /// in the `Io`'s allocator (the watchdog's task) or `serve`'s, and fails
 /// unless it ends soon after, rather than waiting in `accept` for good.
 fn expectCanceledWhileAllocating(swallower: enum { io, gpa }) !void {
-    var swallowing: Swallowing = .{ .child = testing.allocator };
+    var swallowing: libnfsd.uncancelable.Swallowing = .{ .child = testing.allocator };
     var threaded: Io.Threaded = .init(if (swallower == .io) swallowing.allocator() else testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -627,32 +546,18 @@ fn expectCanceledWhileAllocating(swallower: enum { io, gpa }) !void {
             return .{ .status = 0 };
         }
     };
-    const Canceler = struct {
-        fn run(io_: Io, f: *Io.Future(Io.Cancelable!void), entered: *Io.Event, done: *Io.Event) void {
-            entered.waitUncancelable(io_);
-            f.cancel(io_) catch {};
-            done.set(io_);
-        }
-    };
     var dummy: u8 = 0;
     var listener = try listen(io, path);
     defer listener.close(io);
     const gpa = if (swallower == .gpa) swallowing.allocator() else testing.allocator;
     var serving = try io.concurrent(serve, .{ io, gpa, &listener.server, Handler{ .ptr = &dummy, .handle = Echo.handle }, Io.Duration.fromSeconds(5) });
-    var done: Io.Event = .unset;
-    var canceler = try io.concurrent(Canceler.run, .{ io, &serving, &swallowing.entered, &done });
-    swallowing.armed.store(true, .release);
+    var canceler = try swallowing.cancelWhenEntered(&serving);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     // Answered or not, as the cancelation lands mid-request.
     _ = send(io, arena_state.allocator(), path, &.{"activity"}) catch null;
-    done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
-        // Unrecoverable: the server would never end, nor the test.
-        error.Timeout => @panic("serve went on after its cancelation"),
-        error.Canceled => return error.Canceled,
-    };
-    canceler.await(io);
+    try swallowing.expectEnded(&canceler);
 }
 
 test "canceled while its task's allocator swallows it, serve returns" {

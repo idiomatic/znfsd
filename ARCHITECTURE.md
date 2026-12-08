@@ -58,6 +58,7 @@ src/
     wire.zig         XDR and RPC alone, for znfst
     sys.zig          file-system calls through libc
     quota.zig        per-address and total limits
+    uncancelable.zig allocating with cancelation blocked
     exports.zig      rules, clients, groups, maps
     fh.zig           the file-handle format
     volumes.zig      file systems by stable ID
@@ -107,6 +108,7 @@ Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a 
 ```text
 libnfsd/xdr:
 libnfsd/sys:
+libnfsd/uncancelable:
 libnfsd/quota:
 libnfsd/rpc: xdr
 libnfsd/wire: rpc, xdr
@@ -115,16 +117,16 @@ libnfsd/fh: sys
 libnfsd/locks: quota
 libnfsd/volumes: exports, sys
 libnfsd/files: exports, fh, sys, volumes
-libnfsd/server: quota, rpc, sys, xdr
+libnfsd/server: quota, rpc, sys, uncancelable, xdr
 libnfsd/portmap: rpc, server, xdr
-libnfsd/service: portmap, rpc, server, sys, xdr
+libnfsd/service: portmap, rpc, server, sys, uncancelable, xdr
 libnfsd/callback: portmap, rpc, server
 libnfsd/mount: exports, fh, files, quota, rpc, server, sys, xdr
 libnfsd/nfs: exports, fh, files, locks, mount, rpc, server, sys, xdr
-libnfsd/nsm: callback, quota, rpc, server, sys, xdr
-libnfsd/nlm: callback, exports, fh, files, locks, nfs, nsm, quota, rpc, server, sys, xdr
+libnfsd/nsm: callback, quota, rpc, server, sys, uncancelable, xdr
+libnfsd/nlm: callback, exports, fh, files, locks, nfs, nsm, quota, rpc, server, sys, uncancelable, xdr
 libnfsd/fuzz: exports, fh, files, locks, mount, nfs, nlm, nsm, portmap, rpc, server, sys, xdr
-libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, volumes, wire, xdr
+libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
 znfsd/cli:
 znfsd/durable: libnfsd
 znfsd/activity: libnfsd
@@ -344,7 +346,7 @@ A Unix socket, mode 0600, at `--socket` or, by default, beside the config file, 
 
 Each connection carries one request, a command's words (a count, then each word's length and bytes), and one reply: the exit status, the output, and the error text, each length-prefixed, all integers big-endian u32s. Requests are at most 4096 words of at most 16 MiB each; each peer has 5 seconds to send its request and 5 seconds to take the reply, after which its connection is shut down, so a silent one can't hold up the rest.
 
-The server answers one connection at a time, in a task `serve` cancels when it stops. A command runs shielded from cancelation (`swapCancelProtection`), so it's never left half done; a cancelation while reading a request or writing a reply, which `std.Io`'s stream readers and writers report as `ReadFailed` or `WriteFailed` with the cause in their `err`, ends the server rather than that request, as `std.Io` reports a cancelation once and the server would otherwise wait in `accept` for good. For the same reason a request allocates and frees with cancelation blocked (its arena through `control.Uncancelable`, and its watchdogs' tasks, which `std.Io` allocates), as libnfsd's server does for calls' buffers: in Zig 0.17.1, `DebugAllocator` on macOS can drop a cancelation in a lock its stack traces take, and a `stop` landing there in a Debug build left the server in `accept` (about one test run in 700 under load). `stop` answers first: its handler asks the server to return once the reply is written (`control.Then.stop`), and only then does the task wake `serve`'s `sigwait` (SIGTERM to itself, as the service's task does when it fails), so the command has its reply before the daemon exits.
+The server answers one connection at a time, in a task `serve` cancels when it stops. A command runs shielded from cancelation (`swapCancelProtection`), so it's never left half done; a cancelation while reading a request or writing a reply, which `std.Io`'s stream readers and writers report as `ReadFailed` or `WriteFailed` with the cause in their `err`, ends the server rather than that request, as `std.Io` reports a cancelation once and the server would otherwise wait in `accept` for good. For the same reason a request allocates and frees with cancelation blocked (its arena through libnfsd's `uncancelable.Allocator`, and its watchdogs' tasks, which `std.Io` allocates), as every task canceled to stop does (§12): a `stop` landing in an allocation in a Debug build left the server in `accept` (about one test run in 700 under load). `stop` answers first: its handler asks the server to return once the reply is written (`control.Then.stop`), and only then does the task wake `serve`'s `sigwait` (SIGTERM to itself, as the service's task does when it fails), so the command has its reply before the daemon exits.
 
 ### Peers
 
@@ -377,6 +379,8 @@ Everything that waits (networking, waiting, concurrency) goes through `std.Io`, 
 Identity belongs to the OS thread, not the task, so nothing waits while acting except as the server: a request that finds the path cache's lock taken pauses the caller's identity, waits as the server, then resumes the caller on whatever thread it's then on, and no task is started while acting (debug builds assert it), as a new thread would inherit the caller's credentials. That's enough for `std.Io.Threaded`, which never interleaves tasks on a thread; an `Io` that switches tasks only at waits would be too.
 
 Handlers run with cancelation blocked (`server.dispatch`): they answer `error.Canceled` with a status, as with any failure, and `std.Io` reports a cancelation once, so one a handler saw would be lost, and UDP's loop, or a TCP reader answering a call itself for want of a task, would serve on, and `stop` would wait for good. Blocked, a cancelation waits for the handler to return (none waits on a client, as callbacks go in the background), then ends the loop at its next wait.
+
+Tasks canceled to stop allocate, free, and start tasks, which `std.Io` allocates, only with cancelation blocked ([uncancelable.zig](src/libnfsd/uncancelable.zig)): in Zig 0.17.1, `DebugAllocator` on macOS takes a cancelable lock while capturing a stack trace and drops the cancelation it gets there ([fixed](https://codeberg.org/ziglang/zig/pulls/36010) after 0.17.1), after which `std.Io` makes every wait of that task uncancelable, so a listener would stay in `accept`, a connection reading, `service.run` in its group's `await`, and the restart notifier and grant resender in their sleeps, for good or for minutes. Blocked, the cancelation waits for the task's next cancelable wait. So the listeners start connections' tasks, and connections calls', through `uncancelable.groupConcurrent`, as SM_NOTIFY's rounds start their senders and `service.run` its listeners; `service.run`'s arena, the notifier's list, and the control socket's requests allocate through `uncancelable.Allocator`; calls' buffers and UDP's are allocated blocked (§4); and the grant resender runs blocked between its sleeps, as handlers do. Release builds take libc's `malloc`, which never waits on `std.Io`, but embedders may give libnfsd any allocator. Likewise a task seeing `error.Canceled` passes it on rather than going on, since nothing reports it again: SM_NOTIFY's rounds and the portmapper probe return it.
 
 znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a server: `std.Io.Evented` stubs TCP listen and accept on Linux (io_uring) and also UDP bind on macOS (Grand Central Dispatch). Switching later touches only znfsd's `main`. Its allocator is `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; not std's for ReleaseSafe, which never reuses memory, nor `std.heap.smp_allocator`, which grows without bound when blocks are freed on other threads than allocated them, as call buffers are.
 

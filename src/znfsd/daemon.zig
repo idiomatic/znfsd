@@ -835,14 +835,17 @@ fn fileOf(io: Io, files: *libnfsd.files.Files, path: []const u8) !?libnfsd.locks
 /// so if the daemon stops before they reclaim, the next start tells them
 /// again and opens another; one that locked again meanwhile stays.
 fn notifyRestart(io: Io, gpa: std.mem.Allocator, caller: *libnfsd.callback.Caller, status: *libnfsd.nsm.Nsm, saved: *State, recovering: ?*libnfsd.nlm.Nlm, hosts: []const libnfsd.nsm.Host, number: u32, registered: *Io.Event) void {
-    const told = gpa.alloc(bool, hosts.len) catch return;
-    defer gpa.free(told);
+    // Lest the allocator swallow a cancelation (see libnfsd's
+    // `uncancelable`), and the waits below go on.
+    var unblocked: libnfsd.uncancelable.Allocator = .{ .io = io, .child = gpa };
+    const told = unblocked.allocator().alloc(bool, hosts.len) catch return;
+    defer unblocked.allocator().free(told);
     @memset(told, false);
     registered.wait(io) catch return;
     var answered: usize = 0;
     for (0..5) |attempt| {
         if (attempt > 0) io.sleep(.fromSeconds(2), .awake) catch return;
-        answered += libnfsd.nsm.notify(io, caller, hosts, number, told);
+        answered += libnfsd.nsm.notify(io, caller, hosts, number, told) catch return;
         if (attempt == 0) if (recovering) |n| n.noticesSent(io);
         if (answered == hosts.len) break;
     }
@@ -1082,6 +1085,39 @@ test "hosts told of a restart stay stored until the grace period ends" {
     nlm.grace_end.store(0, .monotonic);
     notifier.await(io);
     try testing.expectEqual(0, try storedHosts(arena, state_path));
+}
+
+/// `notifyRestart`, once `gate` is set, so a test can arm its allocator
+/// first.
+fn gatedNotifyRestart(gate: *Io.Event, io: Io, gpa: std.mem.Allocator, caller: *libnfsd.callback.Caller, status: *libnfsd.nsm.Nsm, saved: *State, hosts: []const libnfsd.nsm.Host, registered: *Io.Event) void {
+    gate.wait(io) catch return;
+    notifyRestart(io, gpa, caller, status, saved, null, hosts, 3, registered);
+}
+
+test "an allocator swallowing a cancelation doesn't keep the notifier waiting" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [libnfsd.sys.max_path]u8 = undefined;
+    const state_path = try std.fmt.bufPrint(&path_buf, "{s}/state", .{dir});
+    var why: durable.Diagnostic = .{};
+    var state: State = try .open(io, testing.allocator, state_path, &why);
+    defer state.deinit();
+    var status: libnfsd.nsm.Nsm = .init(testing.allocator, 3);
+    defer status.deinit();
+    var caller: libnfsd.callback.Caller = .{};
+    const hosts = [_]libnfsd.nsm.Host{.{ .name = "art", .address = "127.0.0.1" }};
+    // Never registered, as when the service fails to start.
+    var registered: Io.Event = .unset;
+    var swallowing: libnfsd.uncancelable.Swallowing = .{ .io = io, .child = testing.allocator };
+    var gate: Io.Event = .unset;
+    var notifier = try io.concurrent(gatedNotifyRestart, .{ &gate, io, swallowing.allocator(), &caller, &status, &state, &hosts, &registered });
+    var canceler = try swallowing.cancelWhenEntered(&notifier);
+    // Its list of hosts told swallows.
+    gate.set(io);
+    try swallowing.expectEnded(&canceler);
 }
 
 /// How many hosts the state file at `path` holds, as a restart reads it.

@@ -21,6 +21,7 @@ pub const locks = @import("locks.zig");
 pub const callback = @import("callback.zig");
 pub const nsm = @import("nsm.zig");
 pub const nlm = @import("nlm.zig");
+pub const uncancelable = @import("uncancelable.zig");
 
 pub const version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
 
