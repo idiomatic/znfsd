@@ -31,11 +31,14 @@ pub const Entry = struct {
 
 /// Paths in two generations, so the cache stays bounded whatever clients
 /// look up: paths cached or used go in the young one, and when it fills,
-/// the old one is dropped and the young one becomes old.
+/// the old one is dropped and the young one becomes old. Each stays
+/// within `max_paths` and `max_bytes` whatever renames do, a moved path
+/// that won't fit being dropped, as aging drops paths.
 const Generations = struct {
     young: Map = .empty,
     old: Map = .empty,
     young_bytes: usize = 0,
+    old_bytes: usize = 0,
 
     const Map = std.AutoHashMapUnmanaged(Key, []u8);
 
@@ -58,6 +61,7 @@ const Generations = struct {
         while (it.next()) |p| gpa.free(p.*);
         g.old.clearRetainingCapacity();
         std.mem.swap(Map, &g.young, &g.old);
+        g.old_bytes = g.young_bytes;
         g.young_bytes = 0;
     }
 
@@ -70,6 +74,7 @@ const Generations = struct {
     fn get(g: *Generations, gpa: std.mem.Allocator, key: Key) ?[]const u8 {
         if (g.young.get(key)) |p| return p;
         const kv = g.old.fetchRemove(key) orelse return null;
+        g.old_bytes -= kv.value.len;
         g.room(gpa, kv.value.len);
         g.young.put(gpa, key, kv.value) catch {
             gpa.free(kv.value);
@@ -87,13 +92,21 @@ const Generations = struct {
     fn put(g: *Generations, gpa: std.mem.Allocator, key: Key, path: []const u8) std.mem.Allocator.Error!void {
         if (g.young.getPtr(key)) |p| {
             if (std.mem.eql(u8, p.*, path)) return;
-            const copy = try gpa.dupe(u8, path);
-            g.young_bytes = g.young_bytes - p.len + copy.len;
-            gpa.free(p.*);
-            p.* = copy;
-            return;
+            if (g.young_bytes - p.len + path.len <= max_bytes) {
+                const copy = try gpa.dupe(u8, path);
+                g.young_bytes = g.young_bytes - p.len + copy.len;
+                gpa.free(p.*);
+                p.* = copy;
+                return;
+            }
+            // Longer, it won't fit: put it anew, aging if need be.
+            const kv = g.young.fetchRemove(key).?;
+            g.young_bytes -= kv.value.len;
+            gpa.free(kv.value);
+        } else if (g.old.fetchRemove(key)) |kv| {
+            g.old_bytes -= kv.value.len;
+            gpa.free(kv.value);
         }
-        if (g.old.fetchRemove(key)) |kv| gpa.free(kv.value);
         g.room(gpa, path.len);
         const copy = try gpa.dupe(u8, path);
         g.young.put(gpa, key, copy) catch |err| {
@@ -104,28 +117,31 @@ const Generations = struct {
     }
 
     /// After a directory moves from `old` to `new`, moves the paths of
-    /// everything beneath it too, dropping those grown too long to use.
+    /// everything beneath it too, dropping those grown too long to use,
+    /// and those that would push their generation past `max_bytes`. It
+    /// walks both generations, at most `2 * max_paths` paths.
     fn renamePrefix(g: *Generations, gpa: std.mem.Allocator, old: []const u8, new: []const u8) std.mem.Allocator.Error!void {
-        for ([_]*Map{ &g.young, &g.old }, [_]bool{ true, false }) |m, young| {
-            var too_long: std.ArrayList(Key) = .empty;
-            defer too_long.deinit(gpa);
+        for ([_]*Map{ &g.young, &g.old }, [_]*usize{ &g.young_bytes, &g.old_bytes }) |m, bytes| {
+            var dropped: std.ArrayList(Key) = .empty;
+            defer dropped.deinit(gpa);
             var it = m.iterator();
             while (it.next()) |kv| {
                 const path = kv.value_ptr.*;
                 if (!std.mem.startsWith(u8, path, old) or path.len == old.len or path[old.len] != '/') continue;
-                if (new.len + path.len - old.len > sys.max_path) {
-                    try too_long.append(gpa, kv.key_ptr.*);
+                const len = new.len + path.len - old.len;
+                if (len > sys.max_path or bytes.* - path.len + len > max_bytes) {
+                    // Counted out now, so what's kept is checked against
+                    // what's left.
+                    try dropped.append(gpa, kv.key_ptr.*);
+                    bytes.* -= path.len;
                     continue;
                 }
                 const moved = try std.mem.concat(gpa, u8, &.{ new, path[old.len..] });
-                if (young) g.young_bytes = g.young_bytes - path.len + moved.len;
+                bytes.* = bytes.* - path.len + moved.len;
                 gpa.free(path);
                 kv.value_ptr.* = moved;
             }
-            for (too_long.items) |k| if (m.fetchRemove(k)) |kv| {
-                if (young) g.young_bytes -= kv.value.len;
-                gpa.free(kv.value);
-            };
+            for (dropped.items) |k| if (m.fetchRemove(k)) |kv| gpa.free(kv.value);
         }
     }
 };
@@ -354,6 +370,71 @@ test "the cache stays bounded, keeping what's used" {
     try testing.expectEqual(Generations.max_bytes, g.young_bytes);
     try g.put(gpa, key(i), &big);
     try testing.expectEqual(big.len, g.young_bytes);
+}
+
+/// Checks that each generation holds what it counts, within its bounds.
+fn expectBounded(g: *const Generations) !void {
+    for ([_]*const Generations.Map{ &g.young, &g.old }, [_]usize{ g.young_bytes, g.old_bytes }) |m, counted| {
+        var bytes: usize = 0;
+        var it = m.valueIterator();
+        while (it.next()) |p| bytes += p.len;
+        try testing.expectEqual(counted, bytes);
+        try testing.expect(bytes <= Generations.max_bytes);
+        try testing.expect(m.count() <= Generations.max_paths);
+    }
+}
+
+test "a path replaced by a longer one keeps the cache bounded" {
+    const gpa = testing.allocator;
+    var g: Generations = .{};
+    defer g.deinit(gpa);
+    const key = struct {
+        fn of(ino: u64) Key {
+            return .{ .export_id = 1, .fsid = 0, .inode = ino };
+        }
+    }.of;
+    var half: [2048]u8 = @splat('h');
+    half[0] = '/';
+    var i: u64 = 0;
+    while (i < Generations.max_bytes / half.len) : (i += 1) try g.put(gpa, key(i), &half);
+    try testing.expectEqual(Generations.max_bytes, g.young_bytes);
+    // Grown, the path no longer fits the full young generation: it ages.
+    var whole: [4096]u8 = @splat('w');
+    whole[0] = '/';
+    try g.put(gpa, key(0), &whole);
+    try expectBounded(&g);
+    try testing.expectEqualStrings(&whole, g.peek(key(0)).?);
+    try testing.expectEqualStrings(&half, g.peek(key(1)).?);
+}
+
+test "renames keep each generation within its bound" {
+    const gpa = testing.allocator;
+    const key = struct {
+        fn of(ino: u64) Key {
+            return .{ .export_id = 1, .fsid = 0, .inode = ino };
+        }
+    }.of;
+    // A 1000-byte directory path, in names of at most 199 bytes.
+    var long: [1000]u8 = @splat('n');
+    var j: usize = 0;
+    while (j < long.len) : (j += 200) long[j] = '/';
+    const paths = 30000;
+    // In the young generation, then in the old.
+    for ([_]bool{ false, true }) |aged| {
+        var g: Generations = .{};
+        defer g.deinit(gpa);
+        var buf: [32]u8 = undefined;
+        var i: u64 = 0;
+        while (i < paths) : (i += 1) try g.put(gpa, key(i), try std.fmt.bufPrint(&buf, "/srv/a/{d}", .{i}));
+        if (aged) g.age(gpa);
+        try g.renamePrefix(gpa, "/srv/a", &long);
+        try expectBounded(&g);
+        // What's kept has moved; what isn't is found again by lookup.
+        const m = if (aged) &g.old else &g.young;
+        try testing.expect(m.count() > 0 and m.count() < paths);
+        var it = m.valueIterator();
+        while (it.next()) |p| try testing.expect(std.mem.startsWith(u8, p.*, &long));
+    }
 }
 
 test "renaming a directory moves the paths beneath it" {
