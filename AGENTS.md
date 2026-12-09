@@ -7,7 +7,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
 * **`libnfsd`:** embeddable implementation ([guide](src/libnfsd/README.md)), whose export options default to empty UID lists, sharing nothing until the embedder says, and which takes UIDs only, leaving names to its embedder; `znfsd`, the CLI daemon, is built on it
 * **Adopted connections:** libnfsd's `server.serveConnection` serves a stream the embedder accepted (any address family), every given program on it, until the peer closes it or the task is canceled, then closes it; AUTH_SYS taken as given
-* **Trust:** untrusted: network hosts, their AUTH_SYS claims and AUTH_NONE calls (UID lists hold only as far as host rules admit, as any admitted host can claim any UID), hosts answering the server's calls, mount points' names, and local users other than the daemon's user and root; trusted: those two, the command line, embedders, and the kernel; [SECURITY.md](SECURITY.md) lists each parser of untrusted input with its bounds and fuzz target
+* **Trust:** untrusted: network hosts, their AUTH_SYS claims and AUTH_NONE calls (UID lists hold only as far as host rules admit, as any admitted host can claim any UID), hosts answering the server's calls, and local users other than the daemon's user and root; trusted: those two, the command line, embedders, and the kernel; [SECURITY.md](SECURITY.md) lists each parser of untrusted input with its bounds and fuzz target
 * **Agent hazards:** on the Mac, run znfsd on its fixed ports or register with its `rpcbind` only under the `nfs-ports` lock (`.coordination/README.md`); kernel clients and root portmappers run in VMs or containers ([DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)), prepared clients saved as new layers
 * **Docs:** keep this file, [README.md](README.md), [DEVELOPMENT.md](DEVELOPMENT.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [CHANGELOG.md](CHANGELOG.md) current with each change; copy specifications to `docs/specifications/` and index them in its [README.md](docs/specifications/README.md)
 
@@ -60,7 +60,11 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Exports:** on `serve`'s command line only, `PATH[:OPTIONS[:CLIENTS]]` (`\:` escapes `:` in PATH; lists comma-separated; CLIENTS defaults to `*`); nothing stored, so changing them means restarting, which costs clients a pause (§9)
 * **Checks:** PATH must exist and is made canonical; a CLIENT that isn't a CIDR, an address, or `*`, and a second rule for one path and canonical CLIENT key, exit 2, naming the argument (and the earlier one, for a repeat)
 * **No exports:** `serve` given none runs, logging that it exports nothing, and answers every MNT ACCES, as every host is a stranger
-* **Export options:** always sync, crossmnt, no subtree check, AUTH_SYS (and AUTH_NONE, as `nobody`)
+* **Export options:** always sync, no crossmnt, no subtree check, AUTH_SYS (and AUTH_NONE, as `nobody`)
+* **File systems:** an export covers the file system its root is on (its device, and on Linux its mount, so a bind mount is another), as Linux's nfsd does without `crossmnt` or `nohide` (§5)
+* **Mount points inside an export:** LOOKUP of one of another file system answers ACCES, unless it's an exported path, reached then under its own rule; MNT of a path on another file system answers ACCES; READDIR lists its name, and READDIRPLUS lists it without attributes or handle, as an entry it can't reach; Linux's nfsd shows the directory beneath instead, which a server reaching files by path can't (§5)
+* **Limit:** clients list such a mount point's name but can't stat or enter it, so `ls -l` shows an error for it (inferred: unit tests and `znfst` check the replies; no kernel client was run)
+* **Limit:** a Btrfs subvolume beneath an export root is a file system of its own (its device, and its ID, §7), so it's refused unless exported, where Linux's nfsd, as subvolumes aren't mounts, serves it (inferred; not run on Btrfs)
 * **Strangers** (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * **MNT:** the path's links resolved first, ACCES unless the result lies inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
 * **MOUNT versions:** 3 only, the only one registered with the portmapper; calls in any other version answer PROG_MISMATCH (low 3, high 3), as NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I)
@@ -69,6 +73,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **MOUNT EXPORT and DUMP:** only the caller's: exports admitting it, each with its rule's client, and its own mount records
 * **Rule matching:** the most specific CLIENT wins, whole, without merging: the longest CIDR (an address being a /32 or /128), then `*`; CLIENT keys canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one, as are `10.0.0.1/8` and `10.0.0.0/8`
 * **Nested exports:** a path's export is the longest exported path holding it; another spelling of an export root (case-insensitive file systems) reaches it only under its own rules (§5)
+* **Limit:** a nested export on another file system shows its own fileids beneath its parent's, so a client that doesn't take a changed `fsid` for a mount of its own may see two files share a fileid (inferred; Linux's client mounts it apart, macOS's unknown)
 * **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * **Paths from clients or handles:** reached through descriptors following no symbolic link in any component, so none reaches outside its export (§5)
 
@@ -91,17 +96,16 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Limit:** on macOS, which has no `syncfs`, a link's, device's, or FIFO's changed attributes reach storage with their directory's sync only if APFS commits the volume with it (inferred; unverified)
 
 ### File handles
-* **File handles:** 64 bytes, format version 2 (other versions answer BADHANDLE); they name a file without its path, so survive renames and restarts; fileids are unique per export across the file systems it crosses (§7)
+* **File handles:** 64 bytes, format version 2 (other versions answer BADHANDLE); they name a file without its path, so survive renames and restarts; fileids are inode numbers (§7)
 * **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale (§7)
-* **Filesystem ID:** from the file system's UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number (§7)
-* **Resolution:** confined to the handle's export, by last-known path, export root, or the kernel (§7); else `NFS3ERR_STALE`
+* **Filesystem ID:** each export's file system's, from its UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number; file systems sharing a UUID (cloned disk images) share it, their handles told apart by export (§7)
+* **Resolution:** confined to the handle's export and the file system its root is on, by last-known path, export root, or the kernel through the export root (§7); else `NFS3ERR_STALE`
 * **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each (§7)
 * **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as root does, or as a service manager can grant it alone (systemd's `AmbientCapabilities=`); `--run-as` gives it up with root
 * **Limit:** on macOS, volumes that reuse inode numbers (FAT, exFAT) let a handle to a removed file reach a new one given its number, as they have no generation
 * **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
-* **Remounts:** a file system unmounted and mounted again under another device number keeps its ID, the earlier device's being forgotten once it's no longer mounted; on macOS, which keys file systems by device number alone, those of devices no longer mounted are forgotten when a handle is made, at most once a second, so a volume reusing one is learned afresh
+* **Remounts:** a file system unmounted and mounted again, under another device number too, keeps its ID, worked out afresh for each device and mount; on macOS, which keys file systems by device number alone, those of devices no longer mounted are forgotten when a handle is made, at most once a second, so a volume reusing one is learned afresh
 * **Limit:** on macOS, a volume mounted under a device number another's unmount freed takes that one's ID if no handle was made between, or within the second, as telling them apart would mean reading every volume's UUID; a restart corrects it
-* **Limit:** of two file systems sharing a UUID (cloned disk images) and mounted at once, the first seen keeps it, which a restart can change, so handles may go stale, or reach the other clone's copy
 * **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
 * **Limit:** Linux finds a file the kernel no longer caches only through the directory its connectable handle names (Linux 6.13+; not tmpfs, which caches everything), so one moved to another directory since goes stale, as does any with a plain handle
 
@@ -143,5 +147,5 @@ ID       UID | user name
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](ARCHITECTURE.md) §15
 * **Deferred, supported by design:** NFS v4.0, v4.1, and v4.2 (whose locking is in the protocol); pluggable file-system backends in libnfsd, the local file system being one
-* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, `--group` and `@GROUP` clients, host and `*.domain` clients, and MOUNT versions 1 and 2; see [CHANGELOG.md](CHANGELOG.md)
+* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, `--group` and `@GROUP` clients, host and `*.domain` clients, MOUNT versions 1 and 2, and crossmnt; see [CHANGELOG.md](CHANGELOG.md)
 * **Unresolved:** none
