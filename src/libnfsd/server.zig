@@ -16,7 +16,7 @@ const scoped_log = log;
 /// A message others' connections and datagrams can cause, before any export
 /// rule is checked: logged at most once a second, saying how many were
 /// left out since, so a flood can't grow the log. Each message has its own
-/// throttle, shared process-wide. NLM's callback warnings use it too.
+/// throttle, shared process-wide.
 pub fn throttled(comptime level: std.log.Level, comptime format: []const u8) type {
     return struct {
         var throttle: Throttle = .{};
@@ -1050,7 +1050,7 @@ test "serve over UDP and TCP on loopback" {
 }
 
 /// A program whose one procedure waits a while, turning a cancelation into
-/// a status, as NFS's, MOUNT's, NLM's, and NSM's handlers do.
+/// a status, as NFS's and MOUNT's handlers do.
 const Sleeper = struct {
     started: Io.Event = .unset,
 

@@ -192,7 +192,7 @@ const Self = struct {
 /// `attr`: READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and
 /// DELETE too for writers, each only as `self`'s own access allows, a
 /// writer's owner override included; nothing for other callers.
-pub fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, self: *const Self) u32 {
+fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, self: *const Self) u32 {
     if (!options.mayRead(uid)) return 0;
     const writer = options.mayWrite(uid);
     // The daemon opens a regular file it owns whatever the mode, for
@@ -1550,7 +1550,7 @@ fn wcc(e: xdr.Encoder, pre: ?sys.Attr, post: ?Outward) Error!void {
     try postOpAttr(e, post);
 }
 
-/// The device of an export's root, as the server sees it.
+/// The device of an export's root.
 fn rootDev(path: []const u8) ?u64 {
     var buf: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;

@@ -304,10 +304,9 @@ pub const Files = struct {
         return null;
     }
 
-    /// Where the kernel finds `h`'s file now: on Linux by
-    /// its kernel handle (`open_by_handle_at`, which needs
-    /// `CAP_DAC_READ_SEARCH`), then its path from `/proc/self/fd`; on
-    /// macOS by inode (`fsgetpath`). Unchecked: the caller checks it lies
+    /// Where the kernel finds `h`'s file now: on Linux by its kernel handle
+    /// (`open_by_handle_at`, which needs `CAP_DAC_READ_SEARCH`), then its
+    /// path from `/proc/self/fd`; on macOS by inode (`fsgetpath`). Unchecked: the caller checks it lies
     /// in the export and is the file.
     fn byKernel(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
         switch (builtin.os.tag) {

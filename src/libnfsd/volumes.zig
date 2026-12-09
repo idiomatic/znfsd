@@ -174,10 +174,10 @@ pub const Volumes = struct {
     }
 
     /// Where to look for a file on file system `id` in the export rooted
-    /// at `root`: the scanned mounts with that ID, else
-    /// (a Btrfs subvolume, which has no mount of its own) the export
-    /// root's. Scans `rules`' export roots and the mounts beneath them
-    /// first when `id` isn't known, at most once a second.
+    /// at `root`: the scanned mounts with that ID, else (a Btrfs subvolume,
+    /// which has no mount of its own) the export root's. Scans `rules`'
+    /// export roots and the mounts beneath them first when `id` isn't
+    /// known, at most once a second.
     pub fn candidates(v: *Volumes, io: Io, id: u64, rules: []const exports.Rule, root: ?[]const u8, out: *[4]Candidate) Io.Cancelable!usize {
         try v.mutex.lock(io);
         var known = v.has(id);

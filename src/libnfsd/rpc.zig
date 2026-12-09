@@ -141,7 +141,7 @@ pub const Range = struct { low: u32, high: u32 };
 /// A reply's status. After `success`, the caller encodes the results.
 pub const Reply = union(enum) {
     success,
-    /// Send nothing, as for NLM's asynchronous `_MSG` procedures.
+    /// Send nothing, as for a protocol's asynchronous message procedures.
     none,
     prog_unavail,
     prog_mismatch: Range,
@@ -240,8 +240,7 @@ pub const Answer = union(enum) {
 };
 
 /// Reads `message` as the reply to our call `xid`, as the server's own
-/// calls (portmapper queries and registrations, NSM's SM_NOTIFY) await
-/// them.
+/// calls (portmapper queries and registrations) await them.
 pub fn decodeReply(message: []const u8, xid: u32) Answer {
     if (message.len < 24 or std.mem.readInt(u32, message[0..4], .big) != xid) return .other;
     // REPLY, MSG_ACCEPTED, AUTH_NONE verifier, SUCCESS
