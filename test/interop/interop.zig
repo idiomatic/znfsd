@@ -734,9 +734,7 @@ const Ctx = struct {
         const pl = try x.fmt("{s}/plock", .{x.m});
         const f = try x.create(pl);
         defer f.close(x.io);
-        var lock = std.mem.zeroes(c.Flock);
-        lock.type = c.F.WRLCK;
-        lock.whence = 0; // SEEK_SET; start 0 and len 0 cover the whole file.
+        var lock = wholeFileWriteLock();
         if (c.fcntl(f.handle, c.F.SETLK, &lock) != 0) {
             x.note("fcntl F_SETLK: {t}", .{c.errno(@as(c_int, -1))});
             return false;
@@ -892,8 +890,7 @@ const Ctx = struct {
     /// and ports are its own, and `znfsd portmap` serves it there.
     fn startNamespace(x: *Ctx) !void {
         // A run that was killed may have left them behind.
-        _ = try x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 });
-        _ = try x.run(&.{ "ip", "netns", "del", netns_name }, .{ .quiet = true, .timeout = 30 });
+        try x.removeNamespace();
         const steps = [_][]const []const u8{
             &.{ "ip", "netns", "add", netns_name },
             &.{ "ip", "link", "add", veth_ours, "type", "veth", "peer", "name", veth_theirs },
@@ -931,10 +928,7 @@ const Ctx = struct {
             return;
         }
         x.say("server: on loopback (no network namespace: {s})", .{why.?});
-        if (x.ns != null) {
-            _ = try x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 });
-            _ = try x.run(&.{ "ip", "netns", "del", netns_name }, .{ .quiet = true, .timeout = 30 });
-        }
+        if (x.ns != null) try x.removeNamespace();
         x.ns = null;
         x.srv = "127.0.0.1";
         x.cli = "127.0.0.1";
@@ -942,6 +936,12 @@ const Ctx = struct {
             x.say("no portmapper for the server", .{});
             return error.Setup;
         }
+    }
+
+    /// Removes the namespace and its veth pair, quietly, there or not.
+    fn removeNamespace(x: *Ctx) !void {
+        _ = try x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 });
+        _ = try x.run(&.{ "ip", "netns", "del", netns_name }, .{ .quiet = true, .timeout = 30 });
     }
 
     /// `serve`'s arguments: its exports, as the server's user.
@@ -1002,10 +1002,7 @@ const Ctx = struct {
         if (x.sp) |p| x.stopProc(p);
         if (x.pmp) |p| x.stopProc(p);
         if (x.cpm) |p| x.stopProc(p);
-        if (x.ns != null) {
-            _ = x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 }) catch {};
-            _ = x.run(&.{ "ip", "netns", "del", netns_name }, .{ .quiet = true, .timeout = 30 }) catch {};
-        }
+        if (x.ns != null) x.removeNamespace() catch {};
         Io.Dir.cwd().deleteTree(x.io, x.w) catch {};
         x.log.deinit(x.gpa);
     }
@@ -1095,14 +1092,21 @@ fn fcntlProbe(io: Io, args: []const [:0]const u8) u8 {
     if (args.len != 1) return 2;
     const f = Io.Dir.cwd().openFile(io, args[0], .{ .mode = .read_write }) catch return 2;
     defer f.close(io);
-    var lock = std.mem.zeroes(c.Flock);
-    lock.type = c.F.WRLCK;
-    lock.whence = 0;
+    var lock = wholeFileWriteLock();
     if (c.fcntl(f.handle, c.F.SETLK, &lock) == 0) return 1;
     return switch (c.errno(@as(c_int, -1))) {
         .AGAIN, .ACCES => 0,
         else => 2,
     };
+}
+
+/// An fcntl write lock of the whole file: from SEEK_SET's start 0, for
+/// length 0, the rest of it.
+fn wholeFileWriteLock() c.Flock {
+    var lock = std.mem.zeroes(c.Flock);
+    lock.type = c.F.WRLCK;
+    lock.whence = 0;
+    return lock;
 }
 
 fn flock(f: Io.File, op: c_int) c.E {

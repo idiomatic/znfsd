@@ -1,5 +1,5 @@
-//! Shared by the guest tools (tools/perf, tools/crash), which run as root
-//! in Linux VMs: running system commands with timeouts, timing, the
+//! Shared by the guest tools (tools/perf, test/interop), which run as
+//! root in Linux VMs and containers: running system commands with timeouts, timing, the
 //! network fix every Fedora guest on terrarium's named network needs, the
 //! test user, and dropping to it in-process.
 
