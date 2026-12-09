@@ -590,7 +590,7 @@ test "UID lists: writers=* admits every UID, and UID 0 only as listed" {
 
 // AGENTS.md, Identity and access, Owner override: "the daemon opens a
 // file it owns whatever its mode, ... for writers only, so a writer keeps
-// writing a file it made read-only"; and Owners: "SETATTR of an owner or
+// writing a file it made read-only"; and Owner changes: "SETATTR of an owner or
 // group other than the file's goes to the OS ..., answering what it
 // returns (`EPERM` as PERM)", here a user's.
 test "a writer writes a file made read-only, a reader can't, and a user's daemon can't give it away" {
@@ -666,9 +666,9 @@ test "the write verifier is constant within a run and changes at each start, and
     try testing.expectEqualStrings("onetwothree", try r.read("share/f"));
 }
 
-// AGENTS.md, Daemon, Exit status: "a bad value (... an export that
-// doesn't parse or whose path doesn't resolve ...) exits 2 naming it,
-// without the synopsis"; and Exports, Checks.
+// AGENTS.md, Daemon, Bad values: "... an export that doesn't parse or
+// whose path doesn't resolve ... exits 2 naming it, without the
+// synopsis"; and Exports, Checks.
 test "a bad export exits 2, naming it, without the synopsis or binding a port" {
     const r = try Run.init();
     defer r.deinit();
@@ -691,7 +691,7 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
     try testing.expectEqualStrings(text, try d.logText());
 }
 
-// AGENTS.md, Identity and access, UID lists: "default `writers` the
+// AGENTS.md, Identity and access, Default lists: "`writers` the
 // daemon's user's UID (after `--run-as`) and `readers` empty, so an
 // export is its user's alone"; and Start: "`serve` logs each rule as
 // resolved".
@@ -915,8 +915,8 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     try testing.expect(d.exit.?.cpu_us < 1_000_000);
 }
 
-// AGENTS.md, Network and portmapper, Registration: "finding none, it
-// warns, naming the system's `rpcbind`, `znfsd portmap`, and
+// AGENTS.md, Network and portmapper, No portmapper: "finding none,
+// `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and
 // `--no-portmap`, and serves unregistered".
 test "serve with no portmapper warns, naming rpcbind, znfsd portmap, and --no-portmap, and serves" {
     // Only where nothing answers at 127.0.0.1:111: never on macOS, whose
@@ -1037,7 +1037,7 @@ fn getport(r: *Run, prog: u32, vers: u32) !u32 {
 
 // AGENTS.md, Identity and access, Privilege: "`serve` runs as whoever
 // starts it, root included, whose UID is then the default writer"; and
-// Owners: "SETATTR of an owner or group other than the file's goes to the
+// Owner changes: "SETATTR of an owner or group other than the file's goes to the
 // OS ..., so a root daemon gives files away".
 test "root: serve as root without --run-as serves as root, UID 0 its writer, and gives files away" {
     const r = try Run.init();

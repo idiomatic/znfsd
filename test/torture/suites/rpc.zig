@@ -12,7 +12,7 @@ pub const cases = [_]h.Case{
     .{ .name = "rpc.prog-unavail", .spec = "RFC 5531 §9 (PROG_UNAVAIL)", .run = progUnavail },
     .{ .name = "rpc.proc-unavail", .spec = "RFC 5531 §9 (PROC_UNAVAIL)", .run = procUnavail },
     .{ .name = "rpc.rpc-mismatch", .spec = "RFC 5531 §9 (RPC_MISMATCH)", .run = rpcMismatch },
-    .{ .name = "rpc.auth-none", .spec = "AGENTS.md AUTH_NONE (UID 65534; a non-empty body AUTH_BADCRED; other flavors AUTH_TOOWEAK); RFC 5531 §9, §10.1", .run = authNone },
+    .{ .name = "rpc.auth-none", .spec = "AGENTS.md AUTH_NONE (UID 65534; a non-empty body AUTH_BADCRED); AGENTS.md Other flavors (AUTH_TOOWEAK); RFC 5531 §9, §10.1", .run = authNone },
     .{ .name = "rpc.auth-badcred", .spec = "SECURITY.md AUTH_SYS (16 groups, 255-byte names); RFC 5531 appendix A", .run = authBadcred },
     .{ .name = "rpc.garbage-args", .spec = "RFC 5531 §9 (GARBAGE_ARGS)", .run = garbageArgs },
     .{ .name = "record.fragments", .spec = "RFC 5531 §11 (record marking)", .run = fragments },

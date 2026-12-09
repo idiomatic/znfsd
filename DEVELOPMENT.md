@@ -18,7 +18,7 @@ Each routine covers only what changed since the commit it last looked at; update
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `f9ff801` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-08 | `f9ff801` |
-| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), and this file, against the code and [AGENTS.md](AGENTS.md) | 2026-12-08 | `123f5ff` |
+| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [AGENTS.md](AGENTS.md), and [AGENTS.md](AGENTS.md)'s own style | 2026-12-08 | `69c66ed` |
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers) | 2026-12-08 | `0f1ba9f` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
@@ -329,7 +329,7 @@ Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each 
 
 ## API review findings
 
-From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:347) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
+From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:362) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
 
 * **High: Humboldt doesn't build against libnfsd:** [`Mount.init`](src/libnfsd/mount.zig:94) takes the `Files`, and Humboldt's `agent/nfs.zig` still calls `.init(gpa, n.table)` (checked with `zig build agent` there, which also fails on two zsmbd changes); it also uses `MapEntry`, `Ids`, `Table.maps`, and `Options.read_only`, which libnfsd doesn't have (its rules want `writers` and `readers`). Proposed: Humboldt's to fix, with nothing in libnfsd; libnfsd's own test of the guide stands in for an embedder to catch the next break.
 * **Low: `service.Config` and `server.ConnectionOptions` differ:** [`Config`](src/libnfsd/service.zig:28) copies `max_record`, `max_calls`, and `observer` but can't set the timeouts or `pool` that adopted connections can, and `serveUdp` takes an observer alone. Proposed: `Config.connections: server.ConnectionOptions` in their place (breaks znfsd's [daemon.zig](src/znfsd/daemon.zig) and [portmapper.zig](src/znfsd/portmapper.zig), not Humboldt).
@@ -353,7 +353,7 @@ Deferred. A `serve` started as its user registers, with `rpcbind` or `znfsd port
 
 ## Curated root
 
-Deferred until before libnfsd's first tagged release. [root.zig](src/libnfsd/root.zig) exports every module whole, so `sys`'s file-system calls, `fh`'s handle layout, `files.Files`'s resolution methods, `quota.Tally`, and every struct's working fields (`Pool.held`, `Mount.records`) are as reachable as `service.run`. Meanwhile the [guide](src/libnfsd/README.md) draws the line, and its test in [root.zig](src/libnfsd/root.zig:347) holds those names in place.
+Deferred until before libnfsd's first tagged release. [root.zig](src/libnfsd/root.zig) exports every module whole, so `sys`'s file-system calls, `fh`'s handle layout, `files.Files`'s resolution methods, `quota.Held`, and every struct's working fields (`Pool.held`, `Mount.records`) are as reachable as `service.run`. Meanwhile the [guide](src/libnfsd/README.md) draws the line, and its test in [root.zig](src/libnfsd/root.zig:362) holds those names in place.
 
 * **Root:** re-exports only what the guide names, under the paths embedders use (Humboldt's included), so no embedder's imports change.
 * **Internal:** everything else moves under `libnfsd.internal`, for znfsd, the fuzz targets, and tests; znfsd's uses of it then show what else embedders may want.
@@ -367,8 +367,6 @@ Deferred. File-system calls pass through one narrow layer, [sys.zig](src/libnfsd
 * **Procedures:** NFS's procedures and MOUNT's root lookup move behind the interface; RPC and protocol logic stay as they are.
 * **In memory:** an in-memory backend comes with it, to prove the interface and speed up tests.
 
-## Documentation
+## Findings
 
-* **With each change:** update [AGENTS.md](AGENTS.md), [README.md](README.md), this file, [ARCHITECTURE.md](ARCHITECTURE.md), and [CHANGELOG.md](CHANGELOG.md) as it touches them.
-* **Specifications:** copy each external specification the code relies on into [docs/specifications/](docs/specifications/README.md) and index it there.
-* **Findings:** a routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line; a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
+A routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line in [AGENTS.md](AGENTS.md), whose Docs line lists what else each change keeps current; a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.

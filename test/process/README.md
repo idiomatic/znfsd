@@ -20,7 +20,7 @@ zig build process-build                         # zig-out/bin/process-test
 | the defaults | with no options, the daemon's own UID gets every ACCESS bit, reads, creates, writes, and commits; UIDs 1001 to 1003 and 0 get no ACCESS bits and ACCES for LOOKUP and CREATE; the log shows `writers UID` and `readers none` |
 | a user name | `writers=nobody` lets `nobody`'s UID create, as the daemon's own UID, no longer the default, can't look up; the log shows `writers UID (nobody)` |
 | empty lists | `writers=,readers=` admits no UID, the daemon's own and 0 included, to LOOKUP or CREATE, though GETATTR answers; the log shows `writers none; readers none` |
-| `portmap` | SIGINT and SIGTERM end `znfsd portmap` (on a spare port) with exit 0 |
+| `portmap` | `znfsd portmap`, on a spare port, keeps serving after SIGHUP, and SIGINT and SIGTERM end it with exit 0 |
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
 | accepting backs off | with `RLIMIT_NOFILE` 12, descriptors run out before the cap; queued connections then neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one), and serving resumes once they close |
 | no portmapper | `serve` without `--no-portmap` warns that no portmapper answers, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`, serves a MNT, and stops with exit 0; Linux only, and only where nothing answers at `127.0.0.1:111` |
@@ -28,6 +28,7 @@ zig build process-build                         # zig-out/bin/process-test
 | AUTH_NONE | an AUTH_NONE caller gets GETATTR and ACCES for LOOKUP where the lists hold 1001 and 1002, and creates where `writers=65534` |
 | root: `serve` as root | `serve` as root without `--run-as` answers as root (every thread's UIDs 0); UID 0, the default writer (as its log shows), creates a file and gives it to 1001:1001, which the file then has; UID 1001 can't create |
 | root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; SIGTERM unregisters both programs |
+| root: `serve --run-as root` | keeps root (every thread's UIDs 0), and UID 0, the default writer, creates a file |
 | root: registration | `serve` (as `nobody`) registers NFS and MOUNT with `znfsd portmap` on port 111 at its ports, and neither NLM nor NSM, and unregisters both as SIGTERM stops it |
 | root: `portmap --run-as` | `portmap --run-as nobody` on port 111 runs as `nobody` (`/proc/PID/status`: every UID and GID, no group 0) and still answers GETPORT |
 
@@ -41,7 +42,7 @@ zig build process-build                         # zig-out/bin/process-test
 * **Spawning:** by `fork` and `execve`, as `std.process.spawn` can't lower a child's `RLIMIT_NOFILE`, which znfsd raises to its hard limit, nor change its user; the child's SIGINT, SIGTERM, and SIGHUP are reset to their defaults and unblocked, as a shell running the tests in the background ignores SIGINT, and `nohup` SIGHUP, which znfsd would inherit
 * **Cleanup:** every daemon is stopped, or killed, and reaped before its test returns; on Linux, one whose test process dies is killed with it (`PR_SET_PDEATHSIG`); on macOS, which has nothing like it, a test process killed mid-test leaves its daemon running
 * **Client:** [znfst's](../torture/README.md) [harness.zig](../torture/harness.zig) and [client.zig](../torture/client.zig), which see libnfsd only through [wire.zig](../../src/libnfsd/wire.zig); a failed call's reason is printed as its test ends
-* **In a Linux container:** `zig build -Dtarget=aarch64-linux-musl --prefix DIR install process-build`, then `container run --rm --memory 1g --cap-add ALL -v DIR/bin:/t -e ZNFSD=/t/znfsd -e ZNFSD_PROCESS_ROOT=1 alpine:latest /t/process-test` as root, root cases included, or with `-u 65534:65534` unprivileged, where they skip; `ZNFSD` names the znfsd to run in place of the one build.zig built
+* **In a Linux container:** as [DEVELOPMENT.md](../../DEVELOPMENT.md#linux-containers-on-a-mac) says, with `ZNFSD` naming the znfsd to run in place of the one [build.zig](../../build.zig) built
 
 ## Unchecked
 

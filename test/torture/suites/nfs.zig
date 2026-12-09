@@ -38,7 +38,7 @@ pub const cases = [_]h.Case{
     .{ .name = "nfs.pathconf", .spec = "RFC 1813 §3.3.20", .run = pathconf },
     .{ .name = "nfs.owner-override", .spec = "AGENTS.md Owner override", .run = ownerOverride },
     .{ .name = "nfs.owner-override-reader", .spec = "AGENTS.md Owner override (for writers only)", .run = ownerOverrideReader },
-    .{ .name = "nfs.setattr-owner", .spec = "AGENTS.md Owners (SETATTR of another owner or group goes to the OS: a user's server's EPERM is PERM)", .run = setattrOwner },
+    .{ .name = "nfs.setattr-owner", .spec = "AGENTS.md Owner changes (SETATTR of another owner or group goes to the OS: a user's server's EPERM is PERM)", .run = setattrOwner },
 };
 
 fn getattr(t: *T) !void {
