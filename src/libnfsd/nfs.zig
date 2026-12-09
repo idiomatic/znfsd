@@ -213,6 +213,13 @@ fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, self: *const Se
     return granted;
 }
 
+/// The UID and GID AUTH_NONE callers are taken as: `nobody`'s, as Linux's
+/// nfsd maps them to its anonymous user (`anonuid`, 65534 by default).
+pub const anonymous_id: u32 = 65534;
+
+/// An AUTH_NONE caller, as an AUTH_SYS one.
+const anonymous: rpc.AuthSys = .{ .stamp = 0, .machine_name = "", .uid = anonymous_id, .gid = anonymous_id };
+
 /// A write verifier for `Nfs.init` that differs at each start: the real
 /// clock's nanoseconds, big-endian, so clients resend UNSTABLE writes a
 /// restart may have lost.
@@ -288,8 +295,13 @@ pub const Nfs = struct {
         // RFC 5531 §9: a procedure the program lacks is PROC_UNAVAIL.
         const proc = std.enums.fromInt(Proc, call.proc) orelse return .proc_unavail;
         if (proc == .null) return .success;
-        if (call.cred.flavor != .sys) return .{ .auth_error = .tooweak };
-        const auth = rpc.AuthSys.decode(call.cred.body) catch return .{ .auth_error = .badcred };
+        const auth: rpc.AuthSys = switch (call.cred.flavor) {
+            .sys => rpc.AuthSys.decode(call.cred.body) catch return .{ .auth_error = .badcred },
+            // RFC 5531 §10.1: AUTH_NONE's body is empty.
+            .none => if (call.cred.body.len == 0) anonymous else return .{ .auth_error = .badcred },
+            // Nothing else can be checked.
+            else => return .{ .auth_error = .tooweak },
+        };
         var r: Request = .{
             .n = n,
             .table = @atomicLoad(*const exports.Table, &n.table, .acquire),
@@ -864,13 +876,15 @@ const Request = struct {
     }
 
     /// Checks and applies `s` to `f`'s file, as the daemon: the OS checks
-    /// its own access. Owners are never changed: one other than the file's
-    /// is PERM, and the file's own is nothing to do, so `cp -p` works
-    /// where they match.
+    /// its own access. An owner or group other than the file's goes to the
+    /// OS, which allows root any and others only a group of their own,
+    /// else PERM; the file's own is nothing to do, so `cp -p` works where
+    /// they match and clears no set-ID bit.
     fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) Io.Cancelable!Status {
         if (guard) |g| if (g.sec != f.attr.ctime.sec or g.nsec != f.attr.ctime.nsec) return .not_sync;
-        if (s.uid) |uid| if (uid != f.attr.uid) return .perm;
-        if (s.gid) |gid| if (gid != f.attr.gid) return .perm;
+        const uid: ?u32 = if (s.uid) |u| (if (u != f.attr.uid) u else null) else null;
+        const gid: ?u32 = if (s.gid) |g| (if (g != f.attr.gid) g else null) else null;
+        const owners = uid != null or gid != null;
         if (s.size != null) switch (ftype(f.attr.mode)) {
             .reg => {},
             .dir => return .isdir,
@@ -878,7 +892,7 @@ const Request = struct {
         };
 
         const kind = ftype(f.attr.mode);
-        const more = s.mode != null or s.atime != .omit or s.mtime != .omit;
+        const more = owners or s.mode != null or s.atime != .omit or s.mtime != .omit;
         // Only truncation needs the file open; the rest goes through its
         // directory, which works whatever the file's own mode.
         if (s.size) |size| {
@@ -897,6 +911,11 @@ const Request = struct {
         const pe = Request.openParent(f, &parent);
         if (pe != .ok) return pe;
         defer sys.closeFd(parent.fd);
+        // Before the mode, which a change of owner may clear set-ID bits of.
+        if (owners) {
+            const e = sys.chownIn(parent.fd, parent.name, uid, gid);
+            if (e != .SUCCESS) return .fromErrno(e);
+        }
         if (s.mode) |mode| if (kind != .lnk) {
             const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, f.handle.inode, mode & 0o7777);
             if (e != .SUCCESS) return .fromErrno(e);
@@ -1634,6 +1653,8 @@ const Fixture = struct {
     /// The client's UID and GID; by default, those running the tests.
     uid: u32 = 0,
     gid: u32 = 0,
+    /// Credentials sent instead of AUTH_SYS as `uid` and `gid`.
+    cred: ?rpc.OpaqueAuth = null,
 
     fn init(f: *Fixture) !void {
         const io = testing.io;
@@ -1691,7 +1712,7 @@ const Fixture = struct {
             .prog = p.prog,
             .vers = 3,
             .proc = proc,
-            .cred = .{ .flavor = .sys, .body = cw.buffered() },
+            .cred = f.cred orelse .{ .flavor = .sys, .body = cw.buffered() },
             .verf = .none,
             .args = args,
         };
@@ -2834,7 +2855,7 @@ test "link targets as long as the host allows, and no longer" {
     try testing.expectEqualStrings(target, try d.string(sys.max_path));
 }
 
-test "SETATTR changes no owner: another is PERM, the file's own nothing" {
+test "SETATTR's owner changes go to the OS: root's give files away, a user's only its groups, the file's own nothing" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -2862,28 +2883,54 @@ test "SETATTR changes no owner: another is PERM, the file's own nothing" {
         }
     }.args;
     var a: Args = .{};
-    // Another owner or group, root's too: PERM, and nothing changes, not
-    // even the mode asked for with it.
-    for ([_]struct { ?u32, ?u32 }{
-        .{ before.uid +% 1, null },
-        .{ null, before.gid +% 1 },
-        .{ before.uid +% 1, before.gid },
-        .{ 0, 0 },
-    }) |c| {
-        if (c[0] == before.uid and c[1] == before.gid) continue;
-        _ = try expectStatus(.perm, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, c[0], c[1])));
-        var now: sys.Attr = undefined;
-        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &now));
-        try testing.expectEqual(before.mode, now.mode);
-    }
+    var after: sys.Attr = undefined;
     // The file's own, as `cp -p` sends it: the mode changes, the owner
     // stays.
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, before.uid, before.gid)));
-    var after: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &after));
     try testing.expectEqual(0o600, after.mode & 0o7777);
     try testing.expectEqual(before.uid, after.uid);
     try testing.expectEqual(before.gid, after.gid);
+
+    if (std.c.geteuid() == 0) {
+        // Root gives the file away, as the OS allows it.
+        _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, 4242, 4243)));
+        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &after));
+        try testing.expectEqual(4242, after.uid);
+        try testing.expectEqual(4243, after.gid);
+    } else {
+        // Another owner, or a group the daemon isn't in: the OS's EPERM,
+        // and nothing changes, not even the mode asked for with it.
+        var held: [64]u32 = undefined;
+        const n: usize = @intCast(@max(0, getgroups(held.len, &held)));
+        var outsider: u32 = 3999999999;
+        while (outsider == std.c.getegid() or std.mem.indexOfScalar(u32, held[0..n], outsider) != null) outsider -= 1;
+        // A mode other than the 0600 each call asks for, which must stay.
+        try testing.expectEqual(0, std.c.chmod(hal_path, 0o644));
+        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &after));
+        for ([_]struct { ?u32, ?u32 }{
+            .{ before.uid +% 1, null },
+            .{ null, outsider },
+            .{ before.uid +% 1, before.gid },
+            .{ 0, 0 },
+        }) |c| {
+            _ = try expectStatus(.perm, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, c[0], c[1])));
+            var now: sys.Attr = undefined;
+            try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &now));
+            try testing.expectEqual(after.mode, now.mode);
+            try testing.expectEqual(before.gid, now.gid);
+        }
+        // A group of its own: changed.
+        const own = for (held[0..n]) |g| {
+            if (g != before.gid) break g;
+        } else null;
+        if (own) |g| {
+            _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, null, g)));
+            try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &after));
+            try testing.expectEqual(g, after.gid);
+            try testing.expectEqual(before.uid, after.uid);
+        }
+    }
 
     // New files belong to the daemon, whatever owner CREATE asks for.
     const e = a.start(root);
@@ -2972,6 +3019,55 @@ test "WRITE replies carry post-op attributes but no pre-op ones, written or refu
         try testing.expectEqual(@backingInt(c[2]), try d.u32_());
         _ = try d.fixedOpaque(80);
         if (c[1] == .ok) try testing.expectEqual(1, try d.u32_());
+    }
+}
+
+test "AUTH_NONE is nobody (65534): admitted as the lists admit it; other flavors too weak" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    f.cred = .none;
+    // Any admitted caller: GETATTR, whatever the lists.
+    f.rules[0].options = .{};
+    _ = a.start(root);
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.getattr), a.bytes()));
+    // A reader where readers hold 65534, or `*`; else ACCES.
+    for ([_]struct { exports.Uids, Status }{
+        .{ .{ .list = &.{anonymous_id} }, .ok },
+        .{ .all, .ok },
+        .{ .{ .list = &.{ 0, 4242 } }, .acces },
+    }) |c| {
+        f.rules[0].options = .{ .readers = c[0] };
+        const e = a.start(root);
+        try e.string("hal");
+        _ = try expectStatus(c[1], try f.call(f.nfs.program(), @backingInt(Proc.lookup), a.bytes()));
+    }
+    // A writer only where writers hold it.
+    f.rules[0].options = .{ .readers = .all, .writers = .{ .list = &.{anonymous_id} } };
+    {
+        const e = a.start(root);
+        try e.string("by-nobody");
+        try e.u32_(0); // UNCHECKED
+        for (0..6) |_| try e.boolean(false); // no attributes
+        _ = try createdHandle(try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
+    }
+
+    // AUTH_NONE's body is empty, else AUTH_BADCRED; other flavors are
+    // AUTH_TOOWEAK, AUTH_DH and RPCSEC_GSS included.
+    for ([_]struct { rpc.OpaqueAuth, rpc.AuthStat }{
+        .{ .{ .flavor = .none, .body = "skynet\x00\x00" }, .badcred },
+        .{ .{ .flavor = .dh, .body = "" }, .tooweak },
+        .{ .{ .flavor = .rpcsec_gss, .body = "" }, .tooweak },
+        .{ .{ .flavor = @fromBackingInt(4242), .body = "" }, .tooweak },
+    }) |c| {
+        f.cred = c[0];
+        _ = a.start(root);
+        const reply = try f.callWhole(f.nfs.program(), @backingInt(Proc.getattr), a.bytes());
+        try testing.expectEqual(1, std.mem.readInt(u32, reply[8..12], .big)); // MSG_DENIED
+        try testing.expectEqual(1, std.mem.readInt(u32, reply[12..16], .big)); // AUTH_ERROR
+        try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, reply[16..20], .big));
     }
 }
 

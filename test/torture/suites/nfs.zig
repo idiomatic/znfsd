@@ -38,7 +38,7 @@ pub const cases = [_]h.Case{
     .{ .name = "nfs.pathconf", .spec = "RFC 1813 §3.3.20", .run = pathconf },
     .{ .name = "nfs.owner-override", .spec = "AGENTS.md Owner override", .run = ownerOverride },
     .{ .name = "nfs.owner-override-reader", .spec = "AGENTS.md Owner override (for writers only)", .run = ownerOverrideReader },
-    .{ .name = "nfs.setattr-owner", .spec = "AGENTS.md Owners (SETATTR of another owner or group answers PERM)", .run = setattrOwner },
+    .{ .name = "nfs.setattr-owner", .spec = "AGENTS.md Owners (SETATTR of another owner or group goes to the OS: a user's server's EPERM is PERM)", .run = setattrOwner },
 };
 
 fn getattr(t: *T) !void {
@@ -470,14 +470,18 @@ fn ownerOverrideReader(t: *T) !void {
 
 /// Owners stay the daemon's: setting the one a file has changes nothing,
 /// any other answers PERM, as `cp -p` and `rsync -a` need.
+/// Judged against a server that isn't root, as znfst's own and interop's
+/// are, so the OS refuses it another owner or a group it isn't in.
 fn setattrOwner(t: *T) !void {
     try t.only(.znfsd);
     const d = try t.scratch();
     const f = try d.file("f", "");
     const a = try d.n.attr(f);
+    if (a.uid == 0) return t.skip("the server runs as root, which may give files away");
     try t.expectStatus(.ok, (try d.n.setattr(f, .{ .uid = a.uid, .gid = a.gid })).status);
     try t.expectStatus(.perm, (try d.n.setattr(f, .{ .uid = a.uid +% 1 })).status);
-    try t.expectStatus(.perm, (try d.n.setattr(f, .{ .gid = a.gid +% 1 })).status);
+    // A group no server's user is in.
+    try t.expectStatus(.perm, (try d.n.setattr(f, .{ .gid = 3999999999 })).status);
     try t.expectStatus(.perm, (try d.n.setattr(f, .{ .uid = a.uid +% 1, .mode = 0o600 })).status);
     const after = try d.n.attr(f);
     try t.expectEq(a.uid, after.uid, "owner after refused changes");

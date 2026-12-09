@@ -12,7 +12,7 @@ pub const cases = [_]h.Case{
     .{ .name = "rpc.prog-unavail", .spec = "RFC 5531 §9 (PROG_UNAVAIL)", .run = progUnavail },
     .{ .name = "rpc.proc-unavail", .spec = "RFC 5531 §9 (PROC_UNAVAIL)", .run = procUnavail },
     .{ .name = "rpc.rpc-mismatch", .spec = "RFC 5531 §9 (RPC_MISMATCH)", .run = rpcMismatch },
-    .{ .name = "rpc.auth-none", .spec = "AGENTS.md Exports (AUTH_SYS); RFC 5531 §9 (AUTH_TOOWEAK)", .run = authNone },
+    .{ .name = "rpc.auth-none", .spec = "AGENTS.md AUTH_NONE (UID 65534; a non-empty body AUTH_BADCRED; other flavors AUTH_TOOWEAK); RFC 5531 §9, §10.1", .run = authNone },
     .{ .name = "rpc.auth-badcred", .spec = "SECURITY.md AUTH_SYS (16 groups, 255-byte names); RFC 5531 appendix A", .run = authBadcred },
     .{ .name = "rpc.garbage-args", .spec = "RFC 5531 §9 (GARBAGE_ARGS)", .run = garbageArgs },
     .{ .name = "record.fragments", .spec = "RFC 5531 §11 (record marking)", .run = fragments },
@@ -111,6 +111,8 @@ fn rpcMismatch(t: *T) !void {
     }
 }
 
+/// AUTH_NONE is UID 65534, which no export of the harness lists: any
+/// admitted caller's procedures answer it, readers' don't.
 fn authNone(t: *T) !void {
     try t.only(.znfsd);
     const root = try t.root(t.env.exports.rw);
@@ -119,7 +121,32 @@ fn authNone(t: *T) !void {
     try a.opaque_(root.slice());
     const r = try c.callAs(.nfs, 3, @backingInt(cl.NfsProc.getattr), null, a.bytes());
     defer r.deinit();
-    try t.expect(std.meta.eql(r.outcome, cl.Reply.Outcome{ .auth_error = 5 }), "GETATTR with AUTH_NONE: {any}, not AUTH_TOOWEAK", .{r.outcome});
+    try t.expect(r.outcome == .success, "GETATTR with AUTH_NONE: {any}", .{r.outcome});
+    var dec = r.decoder();
+    try t.expectStatus(.ok, @fromBackingInt(try dec.u32_()));
+    if (t.env.exports.lists) |lists| {
+        var l: cl.Args = .init(t.a());
+        try l.opaque_((try t.root(lists)).slice());
+        try l.string("f");
+        const lr = try c.callAs(.nfs, 3, @backingInt(cl.NfsProc.lookup), null, l.bytes());
+        defer lr.deinit();
+        try t.expect(lr.outcome == .success, "LOOKUP with AUTH_NONE: {any}", .{lr.outcome});
+        var ld = lr.decoder();
+        try t.expectStatus(.acces, @fromBackingInt(try ld.u32_()));
+    }
+
+    // A body AUTH_NONE doesn't have; flavors that can't be checked.
+    for ([_]struct { u32, []const u8, u32 }{
+        .{ 0, "skynet\x00\x00", 1 }, // AUTH_BADCRED
+        .{ 3, "", 5 }, // AUTH_DH: AUTH_TOOWEAK
+        .{ 6, "", 5 }, // RPCSEC_GSS
+        .{ 4242, "", 5 },
+    }, 90..) |x, xid| {
+        try c.sendRecord(try rawCall(t, @intCast(xid), 2, 100003, @backingInt(cl.NfsProc.getattr), x[0], x[1], a.bytes()));
+        const d = try c.awaitReply(@intCast(xid));
+        defer d.deinit();
+        try t.expect(std.meta.eql(d.outcome, cl.Reply.Outcome{ .auth_error = x[2] }), "GETATTR with flavor {d}: {any}, not auth error {d}", .{ x[0], d.outcome, x[2] });
+    }
 }
 
 fn authBadcred(t: *T) !void {

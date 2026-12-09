@@ -686,8 +686,9 @@ test "UID lists: writers=* admits every UID, and UID 0 only as listed" {
 // AGENTS.md, Identity and access, Owner override: "the daemon opens a
 // file it owns whatever its mode, ... for writers only, so a writer keeps
 // writing a file it made read-only"; and Owners: "SETATTR of an owner or
-// group other than the file's answers PERM".
-test "a writer writes a file made read-only, a reader can't, and owners can't change" {
+// group other than the file's goes to the OS ..., answering what it
+// returns (`EPERM` as PERM)", here a user's.
+test "a writer writes a file made read-only, a reader can't, and a user's daemon can't give it away" {
     const r = try Run.init();
     defer r.deinit();
     const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
@@ -702,9 +703,9 @@ test "a writer writes a file made read-only, a reader can't, and owners can't ch
     try testing.expectEqual(cl.Status.ok, (try n.write(file, 0, "still")).status);
     try testing.expectEqual(cl.Status.ok, (try n.commit(file)).status);
     try testing.expectEqual(cl.Status.ok, try n.read(file, 5));
-    // The owner and group stay the daemon's.
+    // The owner and group stay the daemon's: it's in no group 3999999999.
     try testing.expectEqual(cl.Status.perm, try n.setattr(file, .{ .uid = writer.uid }));
-    try testing.expectEqual(cl.Status.perm, try n.setattr(file, .{ .gid = 4242 }));
+    try testing.expectEqual(cl.Status.perm, try n.setattr(file, .{ .gid = 3999999999 }));
     const other: Nfs = try .open(&d, reader);
     defer other.close();
     try testing.expectEqual(cl.Status.acces, (try other.write(file, 0, "skynet")).status);
@@ -1054,6 +1055,33 @@ test "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-po
     for ([_][]const u8{ "rpcbind", "znfsd portmap", "--no-portmap" }) |word| {
         try testing.expect(std.mem.indexOf(u8, text, word) != null);
     }
+}
+
+// AGENTS.md, Identity and access, AUTH_NONE: "served as UID 65534 and GID
+// 65534 (`nobody`) ..., so admitted where a list holds 65534 or `*`".
+test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" {
+    const r = try Run.init();
+    defer r.deinit();
+    const open_dir = try r.path("open");
+    try Io.Dir.cwd().createDir(r.io, open_dir, .default_dir);
+    if (isRoot()) {
+        if (std.c.chmod(try r.arena.allocator().dupeSentinel(u8, open_dir, 0), 0o777) != 0) return error.ChmodFailed;
+    }
+    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:writers=65534:127.0.0.1", .{open_dir});
+    // Lists without 65534, which is the daemon's own UID where it runs as
+    // `nobody`, and so would be the default writer.
+    var d = try Daemon.start(r, .{ .args = &.{ try r.exportWith("writers=1001,readers=1002"), open_export } });
+    defer d.deinit();
+    errdefer d.showLog();
+    const share = (try mnt(&d, r.share, stranger)).?;
+    const open = (try mnt(&d, open_dir, stranger)).?;
+    const c = try d.connect(.nfs, null, reply_timeout_ms);
+    const n: Nfs = .{ .c = c };
+    defer n.close();
+    try testing.expectEqual(cl.Status.ok, try n.getattr(share));
+    try testing.expectEqual(cl.Status.acces, statusOf(try n.lookup(share, "seed")));
+    _ = try handle(try n.create(open, "by-nobody"));
+    try d.stop();
 }
 
 // ---------------------------------------------------------------- root cases

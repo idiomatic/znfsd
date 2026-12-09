@@ -424,6 +424,8 @@ pub fn setTimesFd(fd: Fd, atime: SetTime, mtime: SetTime) E {
     return check(c.futimens(fd, &times));
 }
 
+/// Changes the owner, the group, or both (null leaves one as it is) of
+/// `dir`'s entry `name`, or of a link itself, never following one.
 pub fn chownIn(dir: Fd, name: [*:0]const u8, uid: ?u32, gid: ?u32) E {
     return check(c.fchownat(dir, name, uid orelse std.math.maxInt(u32), gid orelse std.math.maxInt(u32), c.AT.SYMLINK_NOFOLLOW));
 }

@@ -231,7 +231,7 @@ const Fixture = struct {
     root: []const u8,
     rules: [1]exports.Rule,
     /// The rule's UID lists.
-    uids: [2]u32,
+    uids: [3]u32,
     table: exports.Table,
     files: Files,
     nfs: nfs.Nfs,
@@ -264,7 +264,8 @@ const Fixture = struct {
         var buf: [sys.max_path]u8 = undefined;
         const n = try f.tmp.dir.realPath(io, &buf);
         f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
-        f.uids = .{ std.c.getuid(), 1000 };
+        // AUTH_NONE's nobody among them.
+        f.uids = .{ std.c.getuid(), 1000, nfs.anonymous_id };
         f.rules = .{.{ .path = f.root, .client = .any, .options = .{
             .writers = pickUids(f, smith, .{ .list = &.{} }),
             .readers = pickUids(f, smith, .all),
