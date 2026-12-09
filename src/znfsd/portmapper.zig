@@ -13,13 +13,15 @@ const daemon = @import("daemon.zig");
 pub fn run(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Writer) !u8 {
     var table: libnfsd.portmap.Server = .init(gpa);
     defer table.deinit();
+    // Blocked before binding, as `serve` does, so a signal sent once the
+    // port listens finds it blocked, not its default action.
+    const signals = daemon.blockSignals();
     var pmap = switch (try start(io, gpa, arena, invocation, &table, stderr)) {
         .exit => |status| return status,
         .bound => |p| p,
     };
     defer pmap.deinit(io);
 
-    const signals = daemon.blockSignals();
     var failure: ?anyerror = null;
     var task = try io.concurrent(serve, .{ &pmap, io, gpa, &failure });
     daemon.waitToStop(signals);
