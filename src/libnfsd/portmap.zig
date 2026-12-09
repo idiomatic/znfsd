@@ -89,7 +89,6 @@ pub const ReservedPorts = enum {
 
 /// Ports below this are reserved.
 const reserved_ports_end = 1024;
-
 /// The portmapper's table and RPC program; `service.Portmapper` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -263,15 +262,13 @@ pub const Client = struct {
 
     pub const Error = net.IpAddress.BindError || net.Socket.SendError || error{ NoPortmapper, BadReply };
 
-    /// Opens a client of the portmapper at `address`, usually the local one.
+    /// Opens a client of the portmapper at `address`, usually the local one,
+    /// bound to loopback if `address` is, so no other host's datagrams
+    /// reach it.
     pub fn init(io: Io, address: net.IpAddress, timeout: Io.Clock.Duration) net.IpAddress.BindError!Client {
-        const local: net.IpAddress = switch (address) {
-            .ip4 => .{ .ip4 = .unspecified(0) },
-            .ip6 => .{ .ip6 = .unspecified(0) },
-        };
         return .{
             .io = io,
-            .socket = try local.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+            .socket = try localFor(address, 0).bind(io, .{ .mode = .dgram, .protocol = .udp }),
             .address = address,
             .timeout = timeout,
         };
@@ -288,17 +285,27 @@ pub const Client = struct {
         io.random(std.mem.asBytes(&start));
         for (0..count) |i| {
             const local_port: u16 = @intCast(low + (start + i) % count);
-            const local: net.IpAddress = switch (address) {
-                .ip4 => .{ .ip4 = .unspecified(local_port) },
-                .ip6 => .{ .ip6 = .unspecified(local_port) },
-            };
-            const socket = local.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| switch (err) {
+            const socket = localFor(address, local_port).bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| switch (err) {
                 error.AddressInUse => continue,
                 else => |e| return e,
             };
             return .{ .io = io, .socket = socket, .address = address, .timeout = timeout };
         }
         return error.AddressInUse;
+    }
+
+    /// Where a client of `address` binds: loopback, of `address`'s family,
+    /// if it's local; else the unspecified address.
+    fn localFor(address: net.IpAddress, local_port: u16) net.IpAddress {
+        return switch (address) {
+            .ip4 => .{ .ip4 = if (isLocal(address)) .loopback(local_port) else .unspecified(local_port) },
+            .ip6 => |a| .{ .ip6 = if (a.isLoopBack())
+                .loopback(local_port)
+            else if (isLocal(address))
+                .fromIp4(.loopback(local_port))
+            else
+                .unspecified(local_port) },
+        };
     }
 
     pub fn deinit(c: *Client) void {
@@ -355,8 +362,10 @@ pub const Client = struct {
 
         for (0..2) |_| {
             try c.socket.send(c.io, &c.address, call_w.buffered());
+            // One deadline per attempt, so stray datagrams can't extend it.
+            const deadline: Io.Timeout = .{ .deadline = .fromNow(c.io, c.timeout) };
             while (true) {
-                const in = c.socket.receiveTimeout(c.io, reply_buf, .{ .duration = c.timeout }) catch |err| switch (err) {
+                const in = c.socket.receiveTimeout(c.io, reply_buf, deadline) catch |err| switch (err) {
                     error.Timeout => break,
                     error.Canceled => return error.Canceled,
                     else => return error.NoPortmapper,
@@ -601,4 +610,61 @@ test "GETPORT replies count only from the portmapper" {
     var client: Client = try .init(io, pmap.address, .{ .raw = .fromSeconds(2), .clock = .awake });
     defer client.deinit();
     try testing.expectEqual(2049, try client.getport(100021, 4, .udp));
+}
+
+test "stray datagrams don't hold a call past its timeout" {
+    const io = testing.io;
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const silent = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent.close(io);
+    const stray = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer stray.close(io);
+    var client: Client = try .init(io, silent.address, .{ .raw = .fromMilliseconds(200), .clock = .awake });
+    defer client.deinit();
+    const Stray = struct {
+        /// A datagram every 30 ms for 3 s, each of which used to restart
+        /// the call's timeout.
+        fn run(io_: Io, s: net.Socket, to: net.IpAddress) void {
+            for (0..100) |_| {
+                s.send(io_, &to, "skynet") catch return;
+                io_.sleep(.fromMilliseconds(30), .awake) catch return;
+            }
+        }
+    };
+    var to: net.IpAddress = loopback;
+    to.setPort(client.socket.address.getPort());
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Stray.run, .{ io, stray, to });
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    try testing.expectError(error.NoPortmapper, client.ping());
+    // Two attempts of 200 ms each, with room for a slow host.
+    try testing.expect(start.durationTo(.now(io, .awake)).raw.toMilliseconds() < 1500);
+}
+
+test "a client of a local portmapper binds loopback, of its family" {
+    const io = testing.io;
+    var v4: Client = try .init(io, .{ .ip4 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake });
+    defer v4.deinit();
+    try testing.expect(v4.socket.address.ip4.eql(.loopback(v4.socket.address.getPort())));
+    var v6: Client = Client.init(io, .{ .ip6 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake }) catch |err| switch (err) {
+        // A host without IPv6.
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return,
+        else => |e| return e,
+    };
+    defer v6.deinit();
+    try testing.expect(v6.socket.address.ip6.isLoopBack());
+    try testing.expectEqual(Client.localFor(.{ .ip6 = .fromIp4(.loopback(111)) }, 0).ip6, net.Ip6Address.fromIp4(.loopback(0)));
+    try testing.expectEqual(Client.localFor(try .parse("192.168.64.4", 111), 0).ip4, net.Ip4Address.unspecified(0));
+}
+
+test "a reserved client binds loopback" {
+    const io = testing.io;
+    // Only root binds one on loopback, macOS's users only on a wildcard.
+    if (std.c.geteuid() != 0) return error.SkipZigTest;
+    var client: Client = try .initReserved(io, .{ .ip4 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake });
+    defer client.deinit();
+    const local = client.socket.address;
+    try testing.expect(local.getPort() >= 512 and local.getPort() < reserved_ports_end);
+    try testing.expect(local.ip4.eql(.loopback(local.getPort())));
 }

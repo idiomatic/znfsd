@@ -46,7 +46,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Registering as root:** `serve` started as root registers from a reserved port (before dropping root, with `--run-as`), so on Linux its registrations are the superuser's and can't be undone
 * **Limit:** `serve` started as its user registers as `unknown`, as under `rpcbind`, where non-root registrations are `unknown`'s too (FreeBSD's takes none over loopback IP without `-L`), so it's only as safe as the host's local users: any can undo its registrations, or register NFS's programs before it starts, which then exits finding them registered; peer credentials over a Unix socket would fix this ([DEVELOPMENT.md](DEVELOPMENT.md#portmapper-peer-credentials))
 * **Limit:** a restarted `znfsd portmap` has forgotten `serve`'s registrations, so restart `serve` after it; `rpcbind` keeps them only with `-w`
-* **Outgoing calls** (to the portmapper): random XIDs; replies count only from the address called
+* **Outgoing calls** (to the portmapper): from loopback when the portmapper is on it, as `serve`'s always is, so no other host's datagrams reach the client; random XIDs; replies count only from the address called; each attempt waits until one deadline (1 s for registrations, 300 ms for probes), however many stray datagrams arrive, and is sent twice
 
 ### Identity and access
 * **One user:** `serve` runs as the user who starts it, or as `--run-as`'s USER, and every file access is that user's; it never acts as a caller; prior art: Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership"
