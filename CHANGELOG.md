@@ -9,9 +9,8 @@ The first release.
 ### Added
 
 * `znfsd serve`: an NFS v3 server with MOUNT v3 built in, over TCP and UDP on ports 2049 and 20048 at each `--bind` (default every address, IPv4 and IPv6), for macOS 15.8+, Linux 6.12+, and Windows 10+ clients mounting with local locks; all 22 NFS procedures
-* One user: `serve` runs as whoever starts it, reading and writing every file as that user, so it needs no privilege, and new files are that user's; started as root, every writer acts as root within the exports
-* `--run-as USER`: `serve` binds and registers as root, from a reserved port on loopback that skips those host services are assigned (`/etc/bindresvport.blacklist`, as `bindresvport` does), then takes USER's UID, GID, and groups for good, keeping no capability, before serving; without root, naming oneself changes nothing
-* `--run-as USER`: `serve` binds and registers as root, then takes USER's UID, GID (0 included), and groups for good, keeping no capability, before serving; without root, naming oneself changes nothing
+* One user: `serve` runs as whoever starts it, reading and writing every file as that user, so it needs no privilege, and new files are that user's; it never serves as root, exiting 2 started as root without `--run-as`, as writers could make set-ID root programs and device nodes and read past file modes
+* `--run-as USER`: `serve` binds and registers as root, from a reserved port on loopback that skips those host services are assigned (`/etc/bindresvport.blacklist`, as `bindresvport` does), then takes USER's UID, GID (0 included), and groups for good, keeping no capability, before serving, refusing a USER whose UID is 0; without root, naming oneself changes nothing
 * Exports on `serve`'s command line, `PATH[:OPTIONS[:CLIENTS]]`, with clients as CIDRs, addresses, or `*`, the most specific winning whole; nothing is stored, and a bad export exits 2, naming it; with no exports, `serve` runs, refusing every mount
 * UID lists: each rule's `writers=` and `readers=` name the AUTH_SYS UIDs, or user names, looked up once at start, that may change and read files, `*` for all (among other IDs too), or nothing for none, a list given twice adding to the first; by default the daemon's user writes and no one else reads, so an export is private until shared; other admitted callers get attributes and mounts only, and ACCESS answers by the lists, within the daemon's own access
 * AUTH_NONE calls count as UID 65534 (`nobody`), as with Linux's server; other credential flavors are refused as too weak
@@ -20,7 +19,7 @@ The first release.
 * Durability: directory changes, new files, and SETATTR reach storage before their replies, as RFC 1813 asks, a failed sync answering IO; UNSTABLE writes by COMMIT, under a write verifier that changes at each start
 * File handles that survive renames and restarts, name file systems by UUID so they survive reboots and device renumbering, and go stale when their file is removed, even if its inode number is reused; found by the kernel when their last-known path fails (on Linux with only `CAP_DAC_READ_SEARCH` granted, as systemd's `AmbientCapabilities=` does; on macOS with no privilege)
 * Owner override: a writer keeps writing a file it made read-only, as with Linux's server
-* Owner changes: SETATTR of an owner or group goes to the OS, so a root daemon gives files away and a user's changes a group to one of its own, and setting the ones a file has changes nothing, so `cp -p` and `rsync -a` work where owners match
+* Owner changes: SETATTR of an owner or group goes to the OS, so the daemon changes a group to one of its own, and setting the ones a file has changes nothing, so `cp -p` and `rsync -a` work where owners match
 * FSINFO offers 1 MiB transfers but prefers 64 KiB writes, sparing macOS clients their stall on larger ones
 * Bounds on every client: TCP connections (1024 in all, 128 per address), calls (16 at once per connection), buffers (256 MiB, 64 MiB per address), mount records, timeouts, and throttled logs, IPv6 addresses counted by /64
 * Registration of NFS and MOUNT with the host's portmapper, waking macOS's on-demand `rpcbind`, or with none answering, a warning and serving unregistered, from loopback, so stray datagrams from other hosts can't reach it, and none can stretch a call's timeout, unregistering at exit included; `--no-portmap` to run without one, unwarned, and `--nfs-port` and `--mount-port` for further instances
@@ -35,7 +34,7 @@ The first release.
 
 For those who ran an earlier, untagged build:
 
-* `serve` runs as one user, whoever starts it or `--run-as USER`, and acts as no caller: list clients' UIDs in `writers=` and `readers=`, and run it as the exports' owner (systemd's `User=`, launchd's `UserName`, or `--run-as`)
+* `serve` runs as one user, whoever starts it or `--run-as USER`, and acts as no caller: list clients' UIDs in `writers=` and `readers=`, and run it as the exports' owner (systemd's `User=`, launchd's `UserName`, or `--run-as`), as it won't serve as root
 * Exports default to the daemon's user as their only writer and no readers, not every reader: give `readers=*` for the earlier default
 * Exports are given only on `serve`'s command line; changing them means a restart
 * Clients mount without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)

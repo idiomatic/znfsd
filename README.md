@@ -89,9 +89,9 @@ ID       UID | user name
 
 znfsd never acts as its clients' users. The host's permissions apply as they do for the user it runs as, and new files and directories belong to that user, with the mode the client asked for. Run znfsd as the owner of what it exports.
 
-**`--run-as USER`:** started as root, znfsd binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything; a USER whose UID is 0 keeps root. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
+**`--run-as USER`:** started as root, znfsd binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything; a USER whose UID is 0 (root, or another name for it) exits 2. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
 
-**Serving as root:** znfsd also runs as root without `--run-as`, and then every writer acts with root's access to the exported files: it can read and change any of them whatever its mode, give files away, and create files as root. It still can't reach outside its exports. Run it as the exports' owner, or with `--run-as`, unless that's what you want.
+**Never as root:** started as root without `--run-as`, `serve` exits 2, saying to run it as the exports' owner or give `--run-as`. Serving as root, it would let writers make set-ID root programs and device nodes and read files whatever their modes, so a client could take over the server; Linux's server likewise squashes root by default (`root_squash`).
 
 Each export rule says what a client may do, by the UID the client sends (AUTH_SYS):
 
@@ -105,7 +105,7 @@ Each export rule says what a client may do, by the UID the client sends (AUTH_SY
 
 Any client the host rule admits may get attributes and file-system information, as clients mount as root. ACCESS tells a client what it may do: readers may read, look up, and execute, and writers may also modify, extend, and delete. Either is limited to what the host's permissions allow znfsd. Other requests answer "Permission denied" (ACCES).
 
-* **Owners:** files show the owners stored on the host. A writer may change a file's owner or group as far as the host lets znfsd's user: as root, to anyone; otherwise, only the group, to one that user is in. Setting the owner or group a file already has changes nothing, so `cp -p` and `rsync -a` work where owners match, and otherwise fail with "Operation not permitted" unless znfsd runs as root.
+* **Owners:** files show the owners stored on the host. A writer may change a file's group to one znfsd's user is in, and no owner otherwise ("Operation not permitted"). Setting the owner or group a file already has changes nothing, so `cp -p` and `rsync -a` work where owners match.
 * **Read-only files:** a writer can keep writing a file it made read-only, as Linux's server allows an owner. znfsd opens a file it owns whatever its mode, by briefly granting itself read and write.
 
 This is the model of Samba's `force user` with `write list` and `read list`, and of macOS File Sharing's "Ignore ownership". It suits a directory shared among a few people or machines. Any writer can change or remove any file in the export, sticky directories included, and quotas and permissions between client users aren't enforced.
@@ -168,7 +168,7 @@ mount -o anon,nolock \\hal\home\art\projects P:
 
 ## Running as a service
 
-znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`. It runs as root without `--run-as` too, but then every writer acts as root on the exported files ([Access](#access)).
+znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`; it won't serve as root ([Access](#access)).
 
 systemd, as `/etc/systemd/system/znfsd.service`:
 
