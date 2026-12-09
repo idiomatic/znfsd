@@ -11,22 +11,23 @@ This document covers how it works: processes and tasks, each module's job, the d
 | Goal | Consequence for the design |
 | --- | --- |
 | Few options, sensible defaults | Every export is sync, crossmnt, no subtree check, and AUTH_SYS; ports are fixed; a rule has two options, `writers` and `readers`. |
-| One user | `serve` runs as the exports' owner, never as root, and never acts as a caller; client UIDs only select what a call may do (§9). |
-| Nothing stored | Exports come from the command line; mount records and handles' paths live in memory; changing exports is a restart, which clients ride out, as handles survive it (§7, §10). |
+| One user | `serve` runs as the exports' owner, never as root, and never acts as a caller; client UIDs only select what a call may do (§5, §8). |
+| Nothing stored | Exports come from the command line; mount records and handles' paths live in memory; changing exports is a restart, which clients ride out, as handles survive it (§7, §9). |
 | Embeddable | libnfsd has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, an export table, and, if it likes, connections it accepted itself. |
 | Untrusted networks | Every parser is bounded and fuzzed ([SECURITY.md](SECURITY.md)); everything a host can grow is capped per address and in all (§4, §5); strangers learn nothing (§5). |
 | Confinement | Files are reached through descriptors that follow no symbolic link in any component, and handles resolve only within their export (§5, §7). |
-| Linux and macOS hosts | File-system calls go through one thin layer, [sys.zig](src/libnfsd/sys.zig), with per-OS branches (§14). |
+| Linux and macOS hosts | File-system calls go through one thin layer, [sys.zig](src/libnfsd/sys.zig), with per-OS branches (§13). |
 
 ### Non-goals
 
 Left out to keep the server small; each is a decision in [AGENTS.md](AGENTS.md).
 
 - **NFS v4.** Deferred, supported by design; its locking is in the protocol.
-- **Network locking (NLM and NSM).** Clients mount with local locks (§8).
-- **Acting as each client user.** Every access is the daemon's user's; UID lists decide what each caller may do (§9).
+- **Network locking (NLM and NSM).** Clients mount with locks kept local (Linux's `nolock` or `local_lock=all`, macOS's `locallocks`, Windows's `-o nolock`), so a lock coordinates programs on one client, not across clients or with the server's own. A client mounting without them asks the portmapper for NLM at its first lock, finds none, and fails or hangs (inferred), which znfsd can't change.
+- **Acting as each client user.** Every access is the daemon's user's; UID lists decide what each caller may do (§5, §8).
+- **Several users' trees.** Every file is the daemon's user's to read and write, so trees owned by several users (home directories) aren't served as their owners would see them, and permissions between client users aren't enforced (§8).
 - **Kerberos (RPCSEC_GSS).** AUTH_SYS only; export rules decide which hosts' claims to trust.
-- **Stored configuration or state.** No config file, state file, or control socket, so no commands to a running daemon (§10, §11).
+- **Stored configuration or state.** No config file, state file, or control socket, so no commands to a running daemon (§9, §10).
 - **A portmapper inside `serve`.** `znfsd portmap` is a process apart (§4).
 
 ---
@@ -87,6 +88,7 @@ tools/
 docs/
   specifications/    the specifications followed
   images/            figures for this document
+  traceability.md    each AGENTS.md claim's code and checks
 .github/
   workflows/ci.yml   CI and releases
   dist.sh, zig.sh    archives; a pinned Zig
@@ -94,7 +96,7 @@ docs/
 
 ### Module dependencies
 
-Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving, then the programs (MOUNT, NFS, NSM, NLM), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees; `build_options`, the version from [build.zig](build.zig), imports nothing and isn't listed. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
+Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving and the portmapper, then the programs (MOUNT, NFS), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees; `build_options`, the version from [build.zig](build.zig), imports nothing and isn't listed. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
 
 <!-- layering: one line per file, `COMPONENT/FILE: IMPORTS`, each import above it -->
 ```text
@@ -150,7 +152,7 @@ Calls the server makes (portmapper queries and registrations) carry random XIDs,
 
 1. A record arrives: a datagram, or a record-marked TCP fragment sequence. A TCP connection's reader takes one of 16 slots per record and answers it in a task of its own, so a slow call doesn't hold up the rest; each reply is written whole, under a lock, as its call finishes, so replies may go out of order, matched by XID. With every slot busy, the reader waits.
 2. XDR decodes the RPC call header; the program, version, and procedure select a handler.
-3. The handler resolves file handles (§7), finds the export rule for the caller's host, checks the caller's AUTH_SYS UID against the rule's `writers` and `readers` as the procedure's class needs (§9), performs the operation as the daemon's user, and encodes the reply.
+3. The handler resolves file handles (§7), finds the export rule for the caller's host, checks the caller's AUTH_SYS UID against the rule's `writers` and `readers` as the procedure's class needs (§8), performs the operation as the daemon's user, and encodes the reply.
 
 Every attribute in a reply goes through one function that folds the file system into the fileid (§7); the encoders accept nothing else. Owners are shown as stored.
 
@@ -170,7 +172,7 @@ Per-address limits count IPv6 by /64 and IPv4-mapped addresses as IPv4. Many add
 
 ### Export rules
 
-A rule is (path, client, options), the options two UID lists: `writers` (default none) and `readers` (default all), each `exports.Uids`, either all UIDs or a list. They come from `serve`'s arguments ([arguments.zig](src/znfsd/arguments.zig)) and are checked as `exports.Table.check` checks any table: a second rule for one path and client, an unknown `@GROUP`, or a group in a group refuses the start, naming the arguments (§10). For each request, the most specific matching client wins, among the rules of the longest exported path holding the file. CLIENT keys are canonical, as `Client.format` writes them, CIDRs with their host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or group member.
+A rule is (path, client, options), the options two UID lists: `writers` (default none) and `readers` (default all), each `exports.Uids`, either all UIDs or a list. They come from `serve`'s arguments ([arguments.zig](src/znfsd/arguments.zig)) and are checked as `exports.Table.check` checks any table: a second rule for one path and client, an unknown `@GROUP`, or a group in a group refuses the start, naming the arguments (§9). For each request, the most specific matching client wins, among the rules of the longest exported path holding the file. CLIENT keys are canonical, as `Client.format` writes them, CIDRs with their host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or group member.
 
 Paths in the cache spell export roots as their rules do: wherever a path is built from a name (MNT, LOOKUP, READDIRPLUS, creation), an entry whose device and inode are an export root's, statted fresh, takes the rule's path, so a case-insensitive file system's other spellings can't put a nested export under its parent's rules. Names filter first (a root's name must equal the entry's ignoring ASCII case, unless either isn't ASCII), so the stats are rare. Since paths decide exports, clients can't move or remove an export root, or a directory holding one, or put a file in a root's place.
 
@@ -210,7 +212,7 @@ Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, an
 
 ### Attribute changes
 
-SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; truncation alone syncs only the file. A file is opened as for COMMIT (owner override included, §9); a directory for reading; links, devices, FIFOs, and what neither can open, through their file system: `syncfs` on Linux, their directory's sync on macOS, which has none, as a directory left unchanged carries nothing with its own sync on Linux. `syncfs` refuses a directory opened for lookups only, so it takes the directory opened for reading, else, lacking read permission, its nearest readable ancestor on the same file system. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), opened for lookups only (`O_PATH`, `O_SEARCH`), so they need its search permission, not read, nor the file open at all; LINK opens the file's directory so too. An owner or group other than the file's answers PERM before anything changes, one equal to it changes nothing, so `cp -p` and `rsync -a` succeed where owners already match.
+SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; truncation alone syncs only the file. A file is opened as for COMMIT (owner override included, §8); a directory for reading; links, devices, FIFOs, and what neither can open, through their file system: `syncfs` on Linux, their directory's sync on macOS, which has none, as a directory left unchanged carries nothing with its own sync on Linux. `syncfs` refuses a directory opened for lookups only, so it takes the directory opened for reading, else, lacking read permission, its nearest readable ancestor on the same file system. Mode, owner, and time changes go through the file's directory (`fchmodat2` on Linux, `fchmodat` on macOS, neither following links), opened for lookups only (`O_PATH`, `O_SEARCH`), so they need its search permission, not read, nor the file open at all; LINK opens the file's directory so too. An owner or group other than the file's answers PERM before anything changes, one equal to it changes nothing, so `cp -p` and `rsync -a` succeed where owners already match.
 
 ---
 
@@ -222,7 +224,7 @@ SETATTR syncs what it changed, as Linux's server's `commit_metadata` does; trunc
 version │ kernel handle's type, flags, length │ export ID │ filesystem ID │ inode │ generation │ kernel handle
 ```
 
-Handles name a file without its path, so they survive renames; they're 64 bytes, NFS v3's most, zero-padded, the last 36 for the kernel's own handle. The format version is 2; version 1's handles went stale once. Nothing about handles is stored, so nothing about them must reach the disk before a reply.
+Handles name a file without its path, so they survive renames; they're 64 bytes, NFS v3's most, zero-padded, the last 36 for the kernel's own handle. The format version is 2; a handle of another version or length, or with a kernel handle past 36 bytes, is answered BADHANDLE (`fh.Handle.decode`). Nothing about handles is stored, so nothing about them must reach the disk before a reply.
 
 ### Filesystem IDs and fileids
 
@@ -246,17 +248,11 @@ The kernel's handles are connectable (`AT_HANDLE_CONNECTABLE`, Linux 6.13+: ext4
 
 ---
 
-## 8. Locking
-
-znfsd serves no NLM or NSM. Clients mount with locks kept local (Linux's `nolock` or `local_lock=all`, macOS's `locallocks`, Windows's `-o nolock`), so a `flock` or `fcntl` lock coordinates programs on one client, not across clients or with the server's own. Without those options, a Linux or macOS client's first lock asks the server's portmapper for NLM, finds none, and fails or hangs (inferred); that's the client's behavior, which znfsd can't change. The previous design's lock manager, monitor list, and grace period, with their limits and state file, were removed with it (see [CHANGELOG.md](CHANGELOG.md)); NFS v4, deferred, has locking in its protocol.
-
----
-
-## 9. Identity and access: [nfs.zig](src/libnfsd/nfs.zig), [sys.zig](src/libnfsd/sys.zig), [daemon.zig](src/znfsd/daemon.zig)
+## 8. Identity and access: [nfs.zig](src/libnfsd/nfs.zig), [sys.zig](src/libnfsd/sys.zig), [daemon.zig](src/znfsd/daemon.zig)
 
 ### One user
 
-`serve` runs as the user who starts it and accesses every file as that user: it never changes its credentials, per thread or process, so the OS checks every access against the daemon's user, new files are that user's, and no task's identity depends on which thread it's on (§12). As root (`sys.isRoot`) it exits 2 before binding anything, telling the user to run it as the exports' owner (systemd's `User=`, launchd's `UserName`): a root server reading and writing as root would make every writer root on the host. This follows Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership".
+`serve` runs as the user who starts it and accesses every file as that user: it never changes its credentials, per thread or process, so the OS checks every access against the daemon's user, new files are that user's, and no task's identity depends on which thread it's on (§11). As root (`sys.isRoot`) it exits 2 before binding anything, telling the user to run it as the exports' owner (systemd's `User=`, launchd's `UserName`): a root server reading and writing as root would make every writer root on the host. This follows Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership".
 
 The UID lists (§5) then sort callers into writers, readers, and others. Owners are shown as stored, not mapped; creation ignores any owner asked for (§6), and SETATTR refuses an owner or group other than the file's with PERM, as the daemon couldn't give a file away and a silent no-op would mislead `cp -p`. Every file belongs to one user, so writers share everything: any can change or remove any file, sticky directories included (a `Limit:` in [AGENTS.md](AGENTS.md)).
 
@@ -266,27 +262,27 @@ znfsd opens files whose mode denies their owner, as Linux's kernel server's owne
 
 ---
 
-## 10. Exports on the command line: [arguments.zig](src/znfsd/arguments.zig), [daemon.zig](src/znfsd/daemon.zig)
+## 9. Exports on the command line: [arguments.zig](src/znfsd/arguments.zig), [daemon.zig](src/znfsd/daemon.zig)
 
-`serve`'s arguments are its whole configuration: each export `PATH[:OPTIONS[:CLIENTS]]`, split at unescaped colons (so IPv6 clients, last, need no escaping), and `--group GROUP:CLIENT,...`, repeated groups merging by name. Paths are made canonical with `realpath` once, at start, so a missing path exits 2, naming the argument. The table is checked whole before anything is bound: a repeated rule (path and canonical client), an unknown group, or a group in a group exits 2, naming the argument and, for a repeat, the earlier one. Nothing is written anywhere: there's no config file, state file, lock file, or socket, so no stored state can disagree with a running daemon, and two `serve`s on one host differ only in their ports.
+`serve`'s arguments are its whole configuration: each export `PATH[:OPTIONS[:CLIENTS]]`, split at unescaped colons (so IPv6 clients, last, need no escaping), and `--group GROUP:CLIENT,...`, repeated groups merging by name. Paths are made canonical with `realpath` once, at start, so a missing path exits 2, naming the argument. The table is checked whole before anything is bound: a repeated rule (path and canonical client), an unknown group, or a group in a group exits 2, naming the argument and, for a repeat, the earlier one. Nothing is written anywhere: there's no config file, state file, lock file, or socket, so no stored state can disagree with a running daemon, and several `serve`s on one host, each its user's, keep apart by their ports alone (§4).
 
 Changing exports means restarting `serve`. Clients see the server go and come back, retrying in the meantime (hard mounts, the default, wait; soft ones fail calls after their timeout); handles survive (§7), as does data written UNSTABLE, which the new write verifier makes clients resend (§6). Mount records start empty, as RFC 1813 §5.2.2 allows. A service manager restarts it in a second or two; registering again with the portmapper is part of that.
 
 ---
 
-## 11. Stopping
+## 10. Stopping
 
-SIGINT and SIGTERM end `serve`: `sigwait` in the main task wakes, the service's group is canceled, connections close, and NFS and MOUNT are unregistered before it exits 0. `znfsd portmap` stops the same way. SIGHUP is ignored, rather than ending the daemon as by default, as nothing needs a reload. A process started with SIGINT ignored, as a non-interactive shell starts a `&` job, keeps it ignored, as POSIX intends for background jobs, so only SIGTERM stops it (a `Limit:` in [AGENTS.md](AGENTS.md)). With no control socket there's no `stop` command, no live view, and no second-`serve` check but the ports, which a second `serve` on the same ones finds taken, exiting 1.
+SIGINT and SIGTERM end `serve`: `sigwait` in the main task wakes, the service's group is canceled, connections close, and NFS and MOUNT are unregistered before it exits 0. `serve` takes SIGHUP in the same `sigwait` and goes on, rather than ending as by default, as there's nothing to reload. `znfsd portmap` waits for SIGINT and SIGTERM alike, canceling its listeners and exiting 0. A process started with SIGINT ignored, as a non-interactive shell starts a `&` job, keeps it ignored, as POSIX intends for background jobs, so only SIGTERM stops it (a `Limit:` in [AGENTS.md](AGENTS.md)). A signal is the only way to stop either; a second `serve` on the same ports finds them taken and exits 1.
 
 ---
 
-## 12. Concurrency and I/O
+## 11. Concurrency and I/O
 
 | Shared thing | Protection | Notes |
 | --- | --- | --- |
 | The export table | none needed | Built once at start, read-only after. |
 | Last-known paths | the path cache's lock | |
-| A file's mode during an owner override | its stripe of the override locks | Held only for calls that don't wait, but a hung file system's open (§9). |
+| A file's mode during an owner override | its stripe of the override locks | Held only for calls that don't wait, but a hung file system's open (§8). |
 | Mount records | MOUNT's lock | Bounded per address and in all (§5). |
 | A TCP connection's replies | a per-connection write lock | Replies written whole, in any order. |
 | Call buffers | the process-wide budget | Calls wait only on calls not waiting (§4). |
@@ -301,7 +297,7 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 
 ---
 
-## 13. Error handling
+## 12. Error handling
 
 - **Parsing never trusts lengths:** [xdr.zig](src/libnfsd/xdr.zig)'s `Decoder` checks each length before taking it, failing with `Truncated` or `TooLong`, which a program answers GARBAGE_ARGS; another RPC version is RPC_MISMATCH, bad credentials AUTH_BADCRED, a flavor other than AUTH_SYS AUTH_TOOWEAK, an unserved version PROG_MISMATCH.
 - **Server-side failures:** a reply that can't be encoded, or memory that runs out, answers SYSTEM_ERR for that call.
@@ -312,7 +308,7 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 
 ---
 
-## 14. Platform notes
+## 13. Platform notes
 
 | Concern | Linux | macOS |
 | --- | --- | --- |
@@ -332,14 +328,14 @@ Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
 
 ---
 
-## 15. Build and test
+## 14. Build and test
 
 The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) has the commands and test tiers.
 
 - **Version:** from [build.zig.zon](build.zig.zon) alone; [build.zig](build.zig) passes it as `build_options.version`, which `znfsd --version` and `znfst --version` print.
 - **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests, the process tests, and the guest tools ([`perf-server` and `perf-client`](tools/perf/README.md), [`interop`](test/interop/README.md)), for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
 - **Unit tests:** `zig build test` runs libnfsd's and znfsd's tests, loopback tests running libnfsd in-process, the fuzz targets' fixed inputs, [layering.zig](src/layering.zig), `znfst`'s self-tests: every case against libnfsd in-process, and the guest tools' parsing and arithmetic.
-- **Process tests:** [test/process/](test/process/README.md), in `zig build test` and alone as `zig build process`, run the built `znfsd` as processes of their own, unprivileged, for what needs a real `serve`: SIGHUP ignored, SIGINT and SIGTERM exiting 0, the write verifier across a restart, UID lists with a real client (a writer, a reader, another UID, the defaults, `writers=*`, and UID 0), the owner override, SETATTR's PERM for another owner, a bad export's exit 2, and, with `RLIMIT_NOFILE` lowered by `fork` and `setrlimit` before `execve`, the connection cap and accepting's back-off. Each daemon gets loopback ports the OS reports free (retried if another process takes one first) and `--no-portmap`, so test binaries run at once; each is stopped or killed and reaped before its test returns, and on Linux dies with its test process. Root cases run only on Linux as root with `ZNFSD_PROCESS_ROOT=1` (CI's containers set it) and nothing at `127.0.0.1:111`: `serve` refusing root, `serve` registering NFS and MOUNT only, and `znfsd portmap --run-as` on port 111.
+- **Process tests:** [test/process/](test/process/README.md), in `zig build test` and alone as `zig build process`, run the built `znfsd` as processes of their own, unprivileged, for what needs a real `serve`: SIGHUP ignored, SIGINT and SIGTERM exiting 0, the write verifier across a restart, UID lists with a real client (a writer, a reader, another UID, the defaults, `writers=*`, and UID 0), the owner override, SETATTR's PERM for another owner, a bad export's exit 2, `serve` failing without a portmapper, `znfsd portmap` exiting 0 on SIGINT and SIGTERM, and, with `RLIMIT_NOFILE` lowered by `fork` and `setrlimit` before `execve`, the connection cap and accepting's back-off. Each daemon gets loopback ports the OS reports free (retried if another process takes one first) and `--no-portmap`, so test binaries run at once; each is stopped or killed and reaped before its test returns, and on Linux dies with its test process. Root cases run only on Linux as root with `ZNFSD_PROCESS_ROOT=1` (CI's containers set it) and nothing at `127.0.0.1:111`: `serve` refusing root, `serve` registering NFS and MOUNT only, and `znfsd portmap --run-as` on port 111.
 - **Guest tools:** what runs in a test VM is a static Zig binary built on the host, not a script: the [performance](tools/perf/README.md) and [interoperability](test/interop/README.md) tools, which share [guest.zig](tools/guest.zig) (system commands with timeouts that kill the command's process group, timing, the Fedora guests' network fix, and dropping to the test user) and import nothing else of the project.
 - **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
 - **`znfst`:** `zig build torture` makes it ([test/torture/](test/torture/README.md)), an NFS and MOUNT client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes. `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap`; `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd). Judging znfsd, cases of open findings ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run.
@@ -350,18 +346,18 @@ The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) 
 
 ---
 
-## 16. Status
+## 15. Status
 
-Everything in sections 2 to 14 is built, except matching clients by host name ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)). Deferred work (NFS v4 and file-system backends) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Results before the simplification (`0f1ba9f`, `e9c4ce7`) were of the earlier, root-run design with locking; those still bearing on what remains are kept, marked so.
+Everything in sections 2 to 13 is built, except matching clients by host name ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)). Deferred work (NFS v4 and file-system backends) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was taken at; those before `60fb088` ran a root daemon acting as each caller, with network locking, and are kept where they still bear on serving, until rerun.
 
 | Check | Result |
 | --- | --- |
 | Unit tests, fuzz targets' fixed inputs, `znfst` self-tests, process tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
 | `znfst` | Against znfsd in CI; open findings in [DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings) |
 | Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `9ce5d1f` in a Fedora 45 VM, all 16 tests passed |
-| Connectathon, by hand | Before the simplification, at `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, and special, as root and as a user; macOS 27.2 basic and special; not rerun since |
-| Handles across restarts, by hand | At `9ce5d1f`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. Before the simplification, at `e9c4ce7`: Linux kept handles across a restart and server-side renames, a remade file's old handle going stale |
-| Windows 11, by hand | Before the simplification, at `0f1ba9f`: mounted, wrote, copied, renamed, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole; not rerun since |
-| Crash consistency | Audited at `84486ca`, findings fixed; its tool was removed with locking, to be rebuilt for data alone ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
+| Connectathon, by hand | At `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, and special, as root and as a user; macOS 27.2 basic and special |
+| Handles across restarts, by hand | At `9ce5d1f`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. At `e9c4ce7`: a remade file's old handle went stale |
+| Windows 11, by hand | At `0f1ba9f`: mounted, wrote, copied, renamed, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole |
+| Crash consistency | Audited at `84486ca`, findings fixed; its tool is to be rebuilt ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
-| Spec traceability | At `9ce5d1f`: 134 claims, each with its code and checks ([docs/traceability.md](docs/traceability.md)); [findings](DEVELOPMENT.md#traceability-findings) open |
+| Spec traceability | At `9ce5d1f`: each claim with its code and checks ([docs/traceability.md](docs/traceability.md)); [findings](DEVELOPMENT.md#traceability-findings) open |
