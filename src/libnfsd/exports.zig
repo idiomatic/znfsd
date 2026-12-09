@@ -73,19 +73,35 @@ pub const Uids = union(enum) {
 pub const Options = struct {
     writers: Uids = .none,
     readers: Uids = .none,
+    /// Which lists an `apply` has given: the first replaces the list's
+    /// default, and a repeat adds to it, as repeating a list lifts more
+    /// restrictions rather than undoing the earlier.
+    given: struct { writers: bool = false, readers: bool = false } = .{},
 
     pub const ParseError = error{UnknownOption} || Uids.ParseError;
 
     /// Applies one `OPTION` word (`writers=...`, `readers=...`), lists in
-    /// `arena`, names looked up in `names` (`Uids.parse`).
+    /// `arena`, names looked up in `names` (`Uids.parse`); a list given
+    /// before is added to (`*` making it all, nothing adding nothing).
     pub fn apply(o: *Options, arena: std.mem.Allocator, word: []const u8, names: ?Uids.Names) (ParseError || std.mem.Allocator.Error)!void {
         if (std.mem.startsWith(u8, word, "writers=")) {
-            o.writers = try .parse(arena, word["writers=".len..], names);
+            try give(arena, &o.writers, &o.given.writers, try .parse(arena, word["writers=".len..], names));
         } else if (std.mem.startsWith(u8, word, "readers=")) {
-            o.readers = try .parse(arena, word["readers=".len..], names);
+            try give(arena, &o.readers, &o.given.readers, try .parse(arena, word["readers=".len..], names));
         } else {
             return error.UnknownOption;
         }
+    }
+
+    fn give(arena: std.mem.Allocator, list: *Uids, given: *bool, parsed: Uids) std.mem.Allocator.Error!void {
+        list.* = if (!given.*) parsed else switch (list.*) {
+            .all => .all,
+            .list => |earlier| switch (parsed) {
+                .all => .all,
+                .list => |more| .{ .list = try std.mem.concat(arena, u32, &.{ earlier, more }) },
+            },
+        };
+        given.* = true;
     }
 
     /// Whether the client UID `uid` may read: a reader or a writer.
@@ -586,11 +602,17 @@ test "options: UID lists" {
     try testing.expect(o.mayRead(501) and o.mayRead(2001));
     try testing.expect(!o.mayRead(0) and !o.mayRead(4242));
 
-    try o.apply(arena, "writers=*", null);
-    try testing.expect(o.mayWrite(0) and o.mayWrite(4242) and o.mayRead(4242));
+    // A repeat adds to the list, `*` making it all, and nothing adds
+    // nothing.
     try o.apply(arena, "readers=0", null);
-    try testing.expect(o.readers.has(0) and !o.readers.has(1));
+    try o.apply(arena, "readers=", null);
+    try testing.expect(o.readers.has(0) and o.readers.has(2001) and !o.readers.has(1));
+    try o.apply(arena, "writers=*", null);
+    try o.apply(arena, "writers=", null);
+    try o.apply(arena, "writers=7", null);
+    try testing.expect(o.mayWrite(0) and o.mayWrite(4242) and o.mayRead(4242));
     // Nothing is none.
+    o = .{};
     try o.apply(arena, "writers=", null);
     try o.apply(arena, "readers=", null);
     try testing.expect(!o.mayWrite(0) and !o.mayRead(0));
@@ -609,6 +631,23 @@ test "options: UID lists" {
     }
     try testing.expectEqualSlices(u32, &.{ 501, 1000, 4294967295 }, (try Uids.parse(arena, "501+1000+4294967295", null)).list);
     try testing.expectEqual(0, (try Uids.parse(arena, "", null)).list.len);
+}
+
+test "a repeated list adds to the first, which replaces a default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A default, as znfsd's (the daemon's user), replaced by the first.
+    var o: Options = .{ .writers = .{ .list = &.{1000} } };
+    try o.apply(arena, "writers=501", null);
+    try o.apply(arena, "writers=502", null);
+    try testing.expect(o.mayWrite(501) and o.mayWrite(502) and !o.mayWrite(1000));
+    // An empty first replaces the default with none; a later list adds.
+    o = .{ .writers = .{ .list = &.{1000} } };
+    try o.apply(arena, "writers=", null);
+    try testing.expect(!o.mayWrite(1000));
+    try o.apply(arena, "writers=501", null);
+    try testing.expect(o.mayWrite(501) and !o.mayWrite(1000));
 }
 
 test "options: names, looked up in the embedder's database; digits a UID" {

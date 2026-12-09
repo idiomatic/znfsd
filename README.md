@@ -97,7 +97,7 @@ Each export rule says what a client may do, by the UID the client sends (AUTH_SY
 
 * **`writers=`:** who may create, write, rename, link, remove, and change attributes, and read. The default is the user znfsd runs as (USER, with `--run-as`).
 * **`readers=`:** who may look up names, list directories, and read files and links. The default is no one besides the writers.
-* **Values:** IDs joined by `+`, `*` for every UID (alone or among IDs: `*+501` is every UID too), or nothing for no one, so `writers=,readers=*` makes an export read-only to all.
+* **Values:** IDs joined by `+`, `*` for every UID (alone or among IDs: `*+501` is every UID too), or nothing for no one, so `writers=,readers=*` makes an export read-only to all. Given twice, a list adds the second to the first: `writers=501,writers=502` lets both write.
 * **IDs:** an ID of digits only is a UID; anything else is a user name, looked up once, at start, in the server's user database (macOS's Directory Services, Linux's NSS) and taken as that user's UID. A name no user has exits 2, naming it. A name means the same user on clients only where they share the server's UIDs.
 * **UID 0:** an ordinary UID. List it to let a client's root in.
 * **GIDs:** ignored.

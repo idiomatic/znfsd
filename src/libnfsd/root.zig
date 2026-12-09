@@ -213,6 +213,7 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Options.apply", "exports.Options.apply" },
     .{ "Options.mayRead", "exports.Options.mayRead" },
     .{ "Options.mayWrite", "exports.Options.mayWrite" },
+    .{ "Options.given", "exports.Options.given" },
     .{ "writers", "exports.Options.writers" },
     .{ "readers", "exports.Options.readers" },
     .{ "exports.Uids", "exports.Uids" },
