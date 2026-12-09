@@ -68,7 +68,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | No portmapper: fails, naming `rpcbind`, `znfsd portmap`, `--no-portmap` | [service] `run`; [daemon] `serve` | [service] "no portmapper fails, as root too, unless off" | partial: the daemon's message unchecked |
 | `serve` never serves a portmapper | [daemon] `serve` | | tested by construction: no portmap program registered |
 | As root, registers from a reserved port (512–1023) kept until unregistering | [service] `openRegistrar`; [portmap] `Client.initReserved` | [service] "register with an existing portmapper…" (owner, as root in CI) | tested |
-| `--no-portmap`: no registration; NLM and NSM off | [daemon] `serve` (`locking`) | [daemon] tests run `--no-portmap` | partial: NLM and NSM being off unasserted |
+| `--no-portmap`: no registration; NLM and NSM off; monitored hosts kept for the next start with them | [daemon] `serve` (`locking`) | [daemon] tests run `--no-portmap`; hosts kept checked by hand (2026-12-08, a real `serve` and `stop`) | partial: NLM and NSM being off, and hosts kept, unasserted by a test |
 | `portmap`: v2 on UDP and TCP at each `--bind`, port 111 unless `--port` | [portmapper] `start`; [service] `Portmapper.bind`; [cli] `parsePortmap` | [cli] "portmap takes global binds and --run-as, and --port"; [service] "a portmapper of its own serves UDP and TCP" | tested |
 | `portmap` until SIGINT or SIGTERM, exit 0 | [portmapper] `run` | interop (stops it) | routine |
 | `portmap --run-as` drops root once bound, gives nothing | [portmapper] `start`; [daemon] `become` | | untested: needs root and a user |

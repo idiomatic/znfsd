@@ -66,6 +66,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 
 ### Fixed
 
+* `serve --no-portmap` no longer forgets the hosts that held locks before, so the next start with locking tells them of the restart
 * CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK need only write and search permission on their directory, as with Linux's server, not read: they no longer fail in a directory its users may change but not list (0300)
 * A client's SM_NOTIFY or FREE_ALL makes NLM forget the ports its lock manager had, so callbacks after a client restart ask its portmapper afresh rather than going to an old port for up to 30 s
 * A MOUNT call over TCP holds a reply buffer as large as its results can be (a few bytes, DUMP's and EXPORT's those of the mount records and export rules), not a whole 1 MiB record, so a peer that stops reading replies holds far less of the buffer budget; EXPORT sends as many exports as fit, as DUMP does, should the rules grow before it runs

@@ -168,20 +168,6 @@ pub const State = struct {
         return out.items;
     }
 
-    /// Drops every host, durably, as when locking is off.
-    pub fn clear(s: *State, diag: *durable.Diagnostic) !void {
-        s.writing.lockUncancelable(s.io);
-        defer s.writing.unlock(s.io);
-        {
-            s.mutex.lockUncancelable(s.io);
-            defer s.mutex.unlock(s.io);
-            if (s.hosts.count() == 0) return;
-            for (s.hosts.keys()) |k| s.gpa.free(k);
-            s.hosts.clearRetainingCapacity();
-        }
-        try s.writeHeld(diag);
-    }
-
     /// Writes what changed since the last write, if anything did.
     pub fn flush(s: *State) void {
         s.writing.lockUncancelable(s.io);

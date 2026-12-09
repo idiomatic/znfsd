@@ -184,14 +184,9 @@ pub fn serve(
     var nlm: libnfsd.nlm.Nlm = .init(gpa, &nfs, &locks, &status);
     defer nlm.deinit(io);
     status.rebooted = nlm.rebooted();
+    // Without locking, monitored hosts are kept, unnotified, so the next
+    // start with locking tells them their locks are gone.
     const locking = !options.no_portmap;
-    if (!locking) state.clear(&why) catch |err| switch (err) {
-        error.Failed => {
-            try stderr.print("znfsd: {s}\n", .{why.message()});
-            return 1;
-        },
-        else => return err,
-    };
     var started: Started = .{ .io = io, .recovering = if (locking and previous.len > 0) &nlm else null };
 
     d.mount = &mount;
