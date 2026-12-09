@@ -324,13 +324,6 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line.
 
-* **Low: tests missing:**
-  * that a root `serve --run-as`'s registrations are the superuser's (UNSET from an unreserved port answering false) ([process.zig:1143](test/process/process.zig:1143));
-  * `portmap --run-as` keeping no capability, in every thread ([process.zig:1173](test/process/process.zig:1173));
-  * `serve` and `portmap` exiting 1 on a taken port
-* **Low: dead or misplaced code:**
-  * `describe(error.UnknownUser)` is never shown ([arguments.zig:27](src/znfsd/arguments.zig:27));
-  * `cli.parse` serves tests alone without saying so ([cli.zig:38](src/znfsd/cli.zig:38))
 * **Known, from the tidy:** `znfst --server` refuses root, a reason gone since `serve` runs as root
 
 ### For the next security audit

@@ -34,7 +34,8 @@ pub const Error = error{
 };
 
 /// Parses `args`, excluding the program name. Slices point into `args`;
-/// `binds` is allocated with `arena`.
+/// `binds` is allocated with `arena`. For tests, which show no usage
+/// error; `main` calls `parseNoting`.
 pub fn parse(arena: std.mem.Allocator, args: []const []const u8) Error!Invocation {
     var noun: ?Noun = null;
     return parseNoting(arena, args, &noun);

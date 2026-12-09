@@ -166,6 +166,8 @@ const StartOptions = struct {
     /// Starts it with SIGINT ignored, as a non-interactive shell starts a
     /// `&` job.
     ignore_sigint: bool = false,
+    /// Its NFS port, else a spare one.
+    nfs_port: ?u16 = null,
 };
 
 /// A `znfsd serve` started by `start` (or a `znfsd portmap`) and ended by
@@ -205,7 +207,7 @@ const Daemon = struct {
             .gpa = testing.allocator,
             .io = r.io,
             .v4 = .{ .ip4 = .loopback(0) },
-            .ports = try sparePorts(r.io),
+            .ports = if (o.nfs_port) |nfs| .{ .nfs = nfs, .mount = try sparePort(r.io, &.{nfs}) } else try sparePorts(r.io),
             .exports = .{ .rw = r.share },
             .profile = .znfsd,
             .cred = stranger,
@@ -1041,6 +1043,41 @@ test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" 
     try d.stop();
 }
 
+// AGENTS.md, Daemon, Exit status: "1 on failure (a port taken, ...)".
+test "serve exits 1 on a taken port, naming it" {
+    const r = try Run.init();
+    defer r.deinit();
+    const port = try sparePort(r.io, &.{});
+    const at: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const taken = try at.bind(r.io, .{ .mode = .dgram, .protocol = .udp });
+    defer taken.close(r.io);
+    var d = try Daemon.spawnOnly(r, .{ .nfs_port = port, .args = &.{try r.exportWith("")} });
+    defer d.deinit();
+    errdefer d.showLog();
+    try testing.expectEqual(@as(?u8, 1), (try d.wait(10_000)).code);
+    const want = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: nfs: 127.0.0.1:{d} is in use\n", .{port});
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), want) != null);
+}
+
+// AGENTS.md, Network and portmapper, `portmap` exits 1: "if a port is
+// taken".
+test "portmap exits 1 on a taken port, naming it" {
+    const r = try Run.init();
+    defer r.deinit();
+    // Taken for UDP alone, by a socket that answers nothing, so the probe
+    // finds no portmapper there.
+    const port = try sparePort(r.io, &.{});
+    const at: net.IpAddress = .{ .ip4 = .loopback(port) };
+    const taken = try at.bind(r.io, .{ .mode = .dgram, .protocol = .udp });
+    defer taken.close(r.io);
+    var d = try spawnPortmap(r, port, &.{}, .{});
+    defer d.deinit();
+    errdefer d.showLog();
+    try testing.expectEqual(@as(?u8, 1), (try d.wait(10_000)).code);
+    const want = try std.fmt.allocPrint(r.arena.allocator(), "127.0.0.1:{d} is in use\n", .{port});
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), want) != null);
+}
+
 // ---------------------------------------------------------------- root cases
 //
 // Cases needing root, run only where root can't reach anything shared:
@@ -1093,6 +1130,22 @@ fn getport(r: *Run, prog: u32, vers: u32) !u32 {
     if (reply.outcome != .success) return error.RpcFailed;
     var dec = reply.decoder();
     return dec.u32_();
+}
+
+/// UNSET of `prog` `vers` over TCP at the portmapper at 127.0.0.1:111,
+/// from a port the kernel picks, which isn't reserved (Linux's ephemeral
+/// range starts above 1024); whether it answered true.
+fn unset(r: *Run, prog: u32, vers: u32) !bool {
+    const c = try cl.Conn.connect(testing.allocator, r.io, .{ .ip4 = .loopback(111) }, .nfs, null, reply_timeout_ms, "process test");
+    defer c.deinit();
+    var args: cl.Args = .init(testing.allocator);
+    defer args.deinit();
+    for ([_]u32{ prog, vers, 6, 0 }) |w| try args.u32_(w);
+    const reply = try c.callRaw(100000, 2, 2, null, args.bytes());
+    defer reply.deinit();
+    if (reply.outcome != .success) return error.RpcFailed;
+    var dec = reply.decoder();
+    return try dec.u32_() != 0;
 }
 
 // AGENTS.md, Identity and access, Privilege: "`serve` runs as whoever
@@ -1200,7 +1253,10 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
         try testing.expectEqual(user.uid, st.uid);
     }
 
-    // Registered as root, from a reserved port, and unregistered after.
+    // Registered as root, from a reserved port, so an UNSET from an
+    // unreserved one is refused and changes nothing; unregistered after.
+    try testing.expect(!try unset(r, 100003, 3));
+    try testing.expectEqual(@as(u32, d.env.ports.nfs), try getport(r, 100003, 3));
     try d.stop();
     try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
     try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));
@@ -1256,7 +1312,9 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
 }
 
 // AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
-// root once bound, giving USER nothing".
+// root once bound, giving USER nothing"; and Identity and access,
+// `--run-as USER`: "keeping no capability", "`portmap --run-as`
+// likewise".
 test "root: portmap --run-as drops root once bound, and still serves" {
     const r = try Run.init();
     defer r.deinit();
@@ -1272,9 +1330,15 @@ test "root: portmap --run-as drops root once bound, and still serves" {
         try r.io.sleep(.fromMilliseconds(50), .awake);
         ids = try Ids.of(r, pm.pid);
     }
-    try testing.expectEqual(@as([4]u32, @splat(user.uid)), ids.uids);
-    try testing.expectEqual(@as([4]u32, @splat(user.gid)), ids.gids);
-    for (ids.groups) |g| try testing.expect(g != 0);
+    try testing.expect(ids.all(user));
+    // In every thread, with no capability.
+    for (try Ids.tasks(r, pm.pid)) |task| {
+        try testing.expectEqual(@as([4]u32, @splat(user.uid)), task.uids);
+        try testing.expectEqual(@as([4]u32, @splat(user.gid)), task.gids);
+        for (task.groups) |g| try testing.expect(g != 0);
+        try testing.expectEqual(@as(u64, 0), task.cap_prm);
+        try testing.expectEqual(@as(u64, 0), task.cap_eff);
+    }
 
     // It still answers on port 111, which it bound as root, and maps
     // itself.

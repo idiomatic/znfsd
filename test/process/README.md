@@ -25,14 +25,15 @@ zig build process-build                         # zig-out/bin/process-test
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
 | accepting backs off | with `RLIMIT_NOFILE` 12, descriptors run out before the cap; queued connections then neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one), and serving resumes once they close |
 | no portmapper | `serve` without `--no-portmap` warns that no portmapper answers, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`, serves a MNT, and stops with exit 0; Linux only, and only where nothing answers at `127.0.0.1:111` |
+| a taken port | `serve` whose NFS port is taken for UDP exits 1, logging `nfs: 127.0.0.1:PORT is in use`; `portmap` on a port taken for UDP (by a socket answering nothing, so its probe finds no portmapper) exits 1, naming it the same way |
 | no exports | `serve` with none starts, refuses MNT of its share and of `/`, and logs that it exports nothing |
 | AUTH_NONE | an AUTH_NONE caller gets GETATTR and ACCES for LOOKUP where the lists hold 1001 and 1002, and creates where `writers=65534` |
 | root: `serve` as root | `serve` as root without `--run-as` answers as root (every thread's UIDs 0); UID 0, the default writer (as its log shows), creates a file and gives it to 1001:1001, which the file then has; UID 1001 can't create |
-| root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; SIGTERM unregisters both programs |
+| root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; an UNSET of NFS from an unreserved loopback port answers false, as the registrations are the superuser's, and GETPORT still finds it; SIGTERM unregisters both programs |
 | root: `serve --run-as root` | keeps root (every thread's UIDs 0), and UID 0, the default writer, creates a file |
 | root: `--run-as` a GID-0 user | `serve --run-as sync` (UID 5, GID 0; skipped where `sync` is missing or otherwise) starts, every thread's UIDs 5 and GIDs 0, with no permitted or effective capability, and `sync`, the default writer, creates a file |
 | root: registration | `serve` (as `nobody`) registers NFS and MOUNT with `znfsd portmap` on port 111 at its ports, and neither NLM nor NSM, and unregisters both as SIGTERM stops it |
-| root: `portmap --run-as` | `portmap --run-as nobody` on port 111 runs as `nobody` (`/proc/PID/status`: every UID and GID, no group 0) and still answers GETPORT |
+| root: `portmap --run-as` | `portmap --run-as nobody` on port 111 runs as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability) and still answers GETPORT |
 
 ## How it runs
 

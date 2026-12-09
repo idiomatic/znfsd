@@ -18,16 +18,19 @@ const Error = error{
     OutOfMemory,
 };
 
-/// What's wrong with an argument, for its error message.
-fn describe(err: Error) []const u8 {
-    return switch (err) {
-        error.NoPath => "no PATH before the first `:` (escape a `:` in PATH as `\\:`)",
-        error.UnknownOption => "an option isn't writers=[ID[+ID ...]|*] or readers=[ID[+ID ...]|*]",
-        error.BadUids => "a UID list isn't IDs (UIDs or user names) joined by `+`, `*`, or nothing",
-        error.UnknownUser => "no user has a name it lists",
-        error.BadClient => "a client isn't a CIDR, an address, or *",
-        error.OutOfMemory => "out of memory",
+/// Reports what's wrong with the argument `text` to `w`, as `znfsd:
+/// ARGUMENT: why`; a user name no user has is `context.missing`.
+fn report(w: *Io.Writer, text: []const u8, err: Error, context: *const Context) Io.Writer.Error!void {
+    try w.print("znfsd: {s}: ", .{text});
+    try switch (err) {
+        error.NoPath => w.writeAll("no PATH before the first `:` (escape a `:` in PATH as `\\:`)"),
+        error.UnknownOption => w.writeAll("an option isn't writers=[ID[+ID ...]|*] or readers=[ID[+ID ...]|*]"),
+        error.BadUids => w.writeAll("a UID list isn't IDs (UIDs or user names) joined by `+`, `*`, or nothing"),
+        error.UnknownUser => w.print("no user is named {s}", .{context.missing}),
+        error.BadClient => w.writeAll("a client isn't a CIDR, an address, or *"),
+        error.OutOfMemory => w.writeAll("out of memory"),
     };
+    try w.writeByte('\n');
 }
 
 /// A client as written, and its canonical key: two rules for one path
@@ -128,11 +131,7 @@ pub fn table(
     var firsts: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (export_args) |text| {
         const parsed = parseExport(arena, text, context) catch |e| {
-            if (e == error.UnknownUser) {
-                try err.print("znfsd: {s}: no user is named {s}\n", .{ text, context.missing });
-            } else {
-                try err.print("znfsd: {s}: {s}\n", .{ text, describe(e) });
-            }
+            try report(err, text, e, context);
             ok = false;
             continue;
         };
