@@ -12,9 +12,9 @@
 //!
 //! Root cases (named `root: ...`, below) run only on Linux as root with
 //! ZNFSD_PROCESS_ROOT=1 and nothing at 127.0.0.1:111, as in a throwaway
-//! container: `serve` as root without `--run-as`, `serve --run-as`, and
-//! `znfsd portmap` on port 111, with `--run-as` and with `serve`
-//! registering. Elsewhere they skip.
+//! container: `serve` refusing root (without `--run-as`, and with a UID 0
+//! user), `serve --run-as`, and `znfsd portmap` on port 111, with
+//! `--run-as` and with `serve` registering. Elsewhere they skip.
 //!
 //! Each test names the AGENTS.md line it checks.
 
@@ -161,7 +161,8 @@ const StartOptions = struct {
     args: []const []const u8 = &.{},
     /// Lowers RLIMIT_NOFILE, soft and hard, so znfsd can't raise it.
     nofile: ?u64 = null,
-    /// Runs it as root; else as root, it runs as `nobody`.
+    /// Starts it as root, for `--run-as` or to be refused; else as root,
+    /// it runs as `nobody`.
     as_root: bool = false,
     /// Starts it with SIGINT ignored, as a non-interactive shell starts a
     /// `&` job.
@@ -1148,39 +1149,27 @@ fn unset(r: *Run, prog: u32, vers: u32) !bool {
     return try dec.u32_() != 0;
 }
 
-// AGENTS.md, Identity and access, Privilege: "`serve` runs as whoever
-// starts it, root included, whose UID is then the default writer"; and
-// Owner changes: "SETATTR of an owner or group other than the file's goes to the
-// OS ..., so a root daemon gives files away".
-test "root: serve as root without --run-as serves as root, UID 0 its writer, and gives files away" {
+// AGENTS.md, Identity and access, Not root: "started as root without
+// `--run-as USER`, it exits 2 before binding anything, saying to run it as
+// the exports' owner ... or give `--run-as`"; and `--run-as USER`: "a USER
+// whose UID is 0 (root, or another name for it) exits 2, naming the
+// argument".
+test "root: serve refuses root, without --run-as and with --run-as root, exiting 2 before binding" {
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
-    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share})} });
-    defer d.deinit();
-    errdefer d.showLog();
-    var t = d.case();
-    defer end(&t);
-    for (try Ids.tasks(r, d.pid)) |ids| try testing.expectEqual(@as([4]u32, @splat(0)), ids.uids);
-    const root = try t.root(r.share);
-    {
-        const n = try t.nfsAs(.{ .uid = 0, .gid = 0 });
-        const file = try make(n, root, "made");
-        try testing.expectEqual(cl.Status.ok, (try n.setattr(file, .{ .uid = writer.uid, .gid = writer.gid })).status);
+    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share});
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{share}, "znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n" },
+        .{ &.{ "--run-as", "root", share }, "znfsd: --run-as root: that user is root\n" },
+    };
+    for (cases) |c| {
+        var d = try Daemon.spawnOnly(r, .{ .as_root = true, .args = c[0] });
+        defer d.deinit();
+        try testing.expectEqual(@as(?u8, 2), (try d.wait(10_000)).code);
+        // Refused before any rule is logged or any port bound.
+        try testing.expectEqualStrings(c[1], try d.logText());
     }
-    {
-        // No other UID writes.
-        const n = try t.nfsAs(writer);
-        try testing.expectEqual(cl.Status.acces, (try create(n, root, "skynet")).status);
-    }
-    try d.stop();
-    const linux = std.os.linux;
-    var st: linux.Statx = undefined;
-    const made = try std.fmt.allocPrintSentinel(r.arena.allocator(), "{s}/made", .{r.share}, 0);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, made, 0, .{ .UID = true, .GID = true }, &st)));
-    try testing.expectEqual(writer.uid, st.uid);
-    try testing.expectEqual(writer.gid, st.gid);
-    try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers 0 (root); readers none\n") != null);
 }
 
 // AGENTS.md, Network and portmapper, Registration: "`serve` registers NFS
@@ -1263,25 +1252,6 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     const line = try std.fmt.allocPrint(r.arena.allocator(), ": writers {d} (nobody); readers none\n", .{user.uid});
     try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
     try pm.stop();
-}
-
-// AGENTS.md, Identity and access, `--run-as USER`: "a USER whose UID is 0
-// takes its groups and GID and keeps root".
-test "root: serve --run-as root keeps root and serves" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{ "--run-as", "root", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
-    defer d.deinit();
-    errdefer d.showLog();
-    var t = d.case();
-    defer end(&t);
-    for (try Ids.tasks(r, d.pid)) |ids| try testing.expectEqual(@as([4]u32, @splat(0)), ids.uids);
-    // The default writer is root's UID.
-    const root = try t.root(r.share);
-    const n = try t.nfsAs(.{ .uid = 0, .gid = 0 });
-    _ = try make(n, root, "made");
-    try d.stop();
 }
 
 // AGENTS.md, Identity and access, `--run-as USER`: "takes USER's UID,

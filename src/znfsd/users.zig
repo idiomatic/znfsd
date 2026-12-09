@@ -88,8 +88,9 @@ pub const System = struct {
 /// Drops root for `user`, for good: its supplementary groups, then its
 /// GID and UID, real, effective, and saved; then checks that root can't be
 /// taken back and, on Linux, that no capability is left. A `user` whose
-/// UID is 0 is root by another name: it takes the groups and GID and keeps
-/// root, so there's nothing to check; one whose GID is 0 keeps that group,
+/// UID is 0 is root by another name (`portmap --run-as` takes one, as
+/// `serve` refuses it): it takes the groups and GID and keeps root, so
+/// there's nothing to check; one whose GID is 0 keeps that group,
 /// which root's UID doesn't come with. False, with `diag` set, if any step
 /// fails.
 pub fn become(user: User, diag: *libnfsd.service.Diagnostic) bool {
