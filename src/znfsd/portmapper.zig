@@ -61,17 +61,11 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         },
     };
     const binds = try daemon.parseBinds(arena, invocation.globals, stderr) orelse return .{ .exit = 2 };
-    var user: ?users.User = null;
-    if (options.run_as) |name| {
-        if (!libnfsd.sys.isRoot()) {
-            try stderr.writeAll("znfsd: --run-as needs root\n");
-            return .{ .exit = 2 };
-        }
-        user = try users.lookup(arena, name) orelse {
-            try stderr.print("znfsd: --run-as {s}: no such user\n", .{name});
-            return .{ .exit = 2 };
-        };
-    }
+    const user: ?users.User = switch (try users.runAs(arena, options.run_as, stderr)) {
+        .stay => null,
+        .become => |u| u,
+        .refused => return .{ .exit = 2 },
+    };
 
     var diag: service.Diagnostic = .{};
     var pmap = service.Portmapper.bind(io, gpa, table, .{ .binds = binds, .port = options.port }, &diag) catch |err| {
@@ -125,12 +119,22 @@ test "portmap's usage errors print its synopsis" {
     err.end = 0;
     try testing.expectEqual(2, try startTest(&.{ "--bind", "hal", "portmap" }, &err));
     try testing.expectEqualStrings("znfsd: --bind hal: not an IP address\n", err.buffered());
-    // --run-as: only root can drop to a user, and only to one that exists.
-    err.end = 0;
-    const user = if (libnfsd.sys.isRoot()) "znfsd-no-such-user" else "nobody";
-    try testing.expectEqual(2, try startTest(&.{ "portmap", "--port", "0", "--run-as", user }, &err));
-    try testing.expectStringStartsWith(err.buffered(), "znfsd: --run-as ");
-    try testing.expect(std.mem.indexOf(u8, err.buffered(), "usage") == null);
+    // --run-as: only to a user who exists, and only root to another.
+    for ([_][]const u8{ "znfsd-no-such-user", if (libnfsd.sys.isRoot()) "znfsd-no-such-user" else "root" }) |user| {
+        err.end = 0;
+        try testing.expectEqual(2, try startTest(&.{ "portmap", "--port", "0", "--run-as", user }, &err));
+        try testing.expectStringStartsWith(err.buffered(), "znfsd: --run-as ");
+        try testing.expect(std.mem.indexOf(u8, err.buffered(), "usage") == null);
+    }
+}
+
+test "portmap --run-as of its own user, without root, changes nothing" {
+    if (libnfsd.sys.isRoot()) return error.SkipZigTest;
+    var buf: [512]u8 = undefined;
+    var err: Io.Writer = .fixed(&buf);
+    const own = std.mem.span(std.c.getpwuid(std.c.geteuid()).?.name.?);
+    try testing.expectEqual(0, try startTest(&.{ "--bind", "127.0.0.1", "portmap", "--port", "0", "--run-as", own }, &err));
+    try testing.expectEqualStrings("", err.buffered());
 }
 
 test "portmap refuses to start where a portmapper answers" {

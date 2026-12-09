@@ -7,12 +7,13 @@
 //! `/tmp`, so test binaries can run at once. Every daemon started is
 //! stopped and reaped before its test returns; on Linux, one whose test
 //! process dies is killed with it. As root (only on Linux, in a throwaway
-//! container), `serve` is started as `nobody`, as it refuses root.
+//! container), `serve` is started as `nobody`, so it runs unprivileged as
+//! elsewhere.
 //!
 //! Root cases (named `root: ...`, below) run only on Linux as root with
 //! ZNFSD_PROCESS_ROOT=1 and nothing at 127.0.0.1:111, as in a throwaway
-//! container: `serve` refusing root without `--run-as`, `serve --run-as`,
-//! and `znfsd portmap` on port 111, with `--run-as` and with `serve`
+//! container: `serve` as root without `--run-as`, `serve --run-as`, and
+//! `znfsd portmap` on port 111, with `--run-as` and with `serve`
 //! registering. Elsewhere they skip.
 //!
 //! Each test names the AGENTS.md line it checks.
@@ -164,8 +165,7 @@ const StartOptions = struct {
     args: []const []const u8 = &.{},
     /// Lowers RLIMIT_NOFILE, soft and hard, so znfsd can't raise it.
     nofile: ?u64 = null,
-    /// Runs it as root, which it refuses; else as root, it runs as
-    /// `nobody`.
+    /// Runs it as root; else as root, it runs as `nobody`.
     as_root: bool = false,
 };
 
@@ -313,8 +313,8 @@ fn nobody() !User {
     return .{ .uid = pw.uid, .gid = pw.gid };
 }
 
-/// Whom `serve` runs as, when the tests run as root, which it refuses:
-/// `nobody`, on Linux; elsewhere, as root, the test skips.
+/// Whom `serve` runs as, when the tests run as root, so it's unprivileged
+/// as elsewhere: `nobody`, on Linux; elsewhere, as root, the test skips.
 fn serveUser() !User {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     return nobody();
@@ -1037,9 +1037,10 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     try testing.expect(d.exit.?.cpu_us < 1_000_000);
 }
 
-// AGENTS.md, Network and portmapper, Registration: "else fails, naming
-// the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`".
-test "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-portmap" {
+// AGENTS.md, Network and portmapper, Registration: "finding none, it
+// warns, naming the system's `rpcbind`, `znfsd portmap`, and
+// `--no-portmap`, and serves unregistered".
+test "serve with no portmapper warns, naming rpcbind, znfsd portmap, and --no-portmap, and serves" {
     // Only where nothing answers at 127.0.0.1:111: never on macOS, whose
     // rpcbind starts on demand and no test may register with; and not
     // where a portmapper runs, which serve would register with.
@@ -1047,14 +1048,28 @@ test "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-po
     const r = try Run.init();
     defer r.deinit();
     if (listening(r.io, 111)) return error.SkipZigTest;
-    var d = try Daemon.spawnOnly(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
+    var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
     defer d.deinit();
-    const e = try d.wait(10_000);
+    errdefer d.showLog();
+    try testing.expect(try mnt(&d, r.share, stranger) != null);
+    try d.stop();
     const text = try d.logText();
-    try testing.expectEqual(@as(?u8, 1), e.code);
-    for ([_][]const u8{ "rpcbind", "znfsd portmap", "--no-portmap" }) |word| {
+    for ([_][]const u8{ "no portmapper answers at 127.0.0.1:111", "unregistered", "rpcbind", "znfsd portmap", "--no-portmap" }) |word| {
         try testing.expect(std.mem.indexOf(u8, text, word) != null);
     }
+}
+
+// AGENTS.md, Exports, No exports: "`serve` given none runs, logging that
+// it exports nothing, and answers every MNT ACCES".
+test "serve with no exports runs, refusing every MNT, as its log says" {
+    const r = try Run.init();
+    defer r.deinit();
+    var d = try Daemon.start(r, .{});
+    defer d.deinit();
+    errdefer d.showLog();
+    for ([_][]const u8{ r.share, "/" }) |path| try testing.expect(try mnt(&d, path, stranger) == null);
+    try d.stop();
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), "znfsd: exporting nothing, so every MNT is refused\n") != null);
 }
 
 // AGENTS.md, Identity and access, AUTH_NONE: "served as UID 65534 and GID
@@ -1149,24 +1164,39 @@ fn getport(r: *Run, prog: u32, vers: u32) !u32 {
     return dec.u32_();
 }
 
-// AGENTS.md, Identity and access, Not root: "`serve` as root exits 2
-// unless given `--run-as USER`, saying to run it as the exports' owner
-// (systemd's `User=`, launchd's `UserName`) or with `--run-as`".
-test "root: serve refuses root without --run-as, exit 2, saying whom to run it as" {
+// AGENTS.md, Identity and access, Privilege: "`serve` runs as whoever
+// starts it, root included, whose UID is then the default writer"; and
+// Owners: "SETATTR of an owner or group other than the file's goes to the
+// OS ..., so a root daemon gives files away".
+test "root: serve as root without --run-as serves as root, UID 0 its writer, and gives files away" {
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
-    var d = try Daemon.spawnOnly(r, .{ .as_root = true, .args = &.{try r.exportWith("readers=*")} });
+    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share})} });
     defer d.deinit();
-    const e = try d.wait(10_000);
-    const text = try d.logText();
-    try testing.expectEqual(@as(?u8, 2), e.code);
-    for ([_][]const u8{ "root", "User=", "UserName", "--run-as" }) |word| {
-        try testing.expect(std.mem.indexOf(u8, text, word) != null);
+    errdefer d.showLog();
+    for (try Ids.tasks(r, d.pid)) |ids| try testing.expectEqual(@as([4]u32, @splat(0)), ids.uids);
+    const root = (try mnt(&d, r.share, stranger)).?;
+    {
+        const n: Nfs = try .open(&d, .{ .uid = 0, .gid = 0 });
+        defer n.close();
+        const file = try handle(try n.create(root, "made"));
+        try testing.expectEqual(cl.Status.ok, try n.setattr(file, .{ .uid = writer.uid, .gid = writer.gid }));
     }
-    try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
-    // It bound nothing.
-    try testing.expect(!listening(r.io, d.ports.nfs));
+    {
+        // No other UID writes.
+        const n: Nfs = try .open(&d, writer);
+        defer n.close();
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    try d.stop();
+    const linux = std.os.linux;
+    var st: linux.Statx = undefined;
+    const made = try std.fmt.allocPrintSentinel(r.arena.allocator(), "{s}/made", .{r.share}, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, made, 0, .{ .UID = true, .GID = true }, &st)));
+    try testing.expectEqual(writer.uid, st.uid);
+    try testing.expectEqual(writer.gid, st.gid);
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers 0 (root); readers none\n") != null);
 }
 
 // AGENTS.md, Network and portmapper, Registration: "`serve` registers NFS

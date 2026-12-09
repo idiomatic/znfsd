@@ -21,6 +21,32 @@ pub fn lookup(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Erro
     return .{ .name = z, .uid = pw.uid, .gid = pw.gid };
 }
 
+/// What `--run-as` asks of a process.
+pub const RunAs = union(enum) {
+    /// Run as it is: no `--run-as`, or one naming its own user.
+    stay,
+    /// Drop root for this user, once bound (`become`).
+    become: User,
+    /// Not possible, as reported: a user no one is, or another user
+    /// without root, as switching users needs root.
+    refused,
+};
+
+/// What `--run-as NAME` (null: none given) asks of this process, reporting
+/// a refusal to `stderr`. Without root, naming the process's own user
+/// changes nothing.
+pub fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *std.Io.Writer) (std.mem.Allocator.Error || std.Io.Writer.Error)!RunAs {
+    const n = name orelse return .stay;
+    const user = try lookup(arena, n) orelse {
+        try stderr.print("znfsd: --run-as {s}: no such user\n", .{n});
+        return .refused;
+    };
+    if (libnfsd.sys.isRoot()) return .{ .become = user };
+    if (user.uid == std.c.geteuid()) return .stay;
+    try stderr.print("znfsd: --run-as {s}: switching users needs root\n", .{n});
+    return .refused;
+}
+
 /// A user database: names to UIDs, for UID lists, and UIDs to names, for
 /// showing them. The system's, or a test's.
 pub const Database = struct {
@@ -108,6 +134,29 @@ fn hasCapabilities() bool {
 }
 
 const testing = std.testing;
+
+test "--run-as: none or one's own user stays; another needs root; no user is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&buf);
+    try testing.expectEqual(RunAs.stay, try runAs(arena, null, &err));
+    const own = std.mem.span(std.c.getpwuid(std.c.geteuid()).?.name.?);
+    const other = if (libnfsd.sys.isRoot()) "nobody" else "root";
+    if (libnfsd.sys.isRoot()) {
+        // Root becomes whomever it's told, itself included.
+        try testing.expectEqual(0, (try runAs(arena, own, &err)).become.uid);
+        try testing.expect(try runAs(arena, other, &err) == .become);
+    } else {
+        try testing.expectEqual(RunAs.stay, try runAs(arena, own, &err));
+        try testing.expectEqual(RunAs.refused, try runAs(arena, other, &err));
+        try testing.expectEqualStrings("znfsd: --run-as root: switching users needs root\n", err.buffered());
+    }
+    err.end = 0;
+    try testing.expectEqual(RunAs.refused, try runAs(arena, "znfsd-no-such-user", &err));
+    try testing.expectEqualStrings("znfsd: --run-as znfsd-no-such-user: no such user\n", err.buffered());
+}
 
 test "the system's database: root by name, and back" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

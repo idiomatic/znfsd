@@ -30,8 +30,12 @@ pub const Config = struct {
     binds: []const net.IpAddress,
     ports: Ports = .{},
     /// `.auto` registers with the portmapper at `portmap_address`, failing
-    /// with `error.NoPortmapper` if none answers; `.off` doesn't register.
-    portmap: enum { auto, off } = .auto,
+    /// with `error.NoPortmapper` if none answers; `.optional` registers
+    /// with it if one answers, else tells `unregistered` and serves
+    /// unregistered; `.off` doesn't register.
+    portmap: enum { auto, optional, off } = .auto,
+    /// Told why, when `.optional` finds no portmapper, before serving.
+    unregistered: ?Notice = null,
     /// Where to find the portmapper.
     portmap_address: net.IpAddress = .{ .ip4 = .loopback(portmap.port) },
     /// Largest TCP record accepted.
@@ -43,6 +47,12 @@ pub const Config = struct {
     after_bind: ?AfterBind = null,
     /// Told of every call answered.
     observer: ?*const server.Observer = null,
+};
+
+/// `Config.unregistered`: `call` is told why `run` serves unregistered.
+pub const Notice = struct {
+    ptr: *anyopaque,
+    call: *const fn (ptr: *anyopaque, why: []const u8) void,
 };
 
 /// `Config.after_bind`: `call` returns false, having set `diag`, to stop
@@ -123,10 +133,16 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
     defer if (registrar) |*client| client.deinit();
     var registered = false;
     defer if (registered) unregister(&registrar.?, registrations);
-    if (config.portmap == .auto) {
+    if (config.portmap != .off) register: {
         if (!try probe(io, config.portmap_address)) {
-            diag.set("no portmapper answers at {f}", .{config.portmap_address});
-            return error.NoPortmapper;
+            if (config.portmap == .auto) {
+                diag.set("no portmapper answers at {f}", .{config.portmap_address});
+                return error.NoPortmapper;
+            }
+            var why: Diagnostic = .{};
+            why.set("no portmapper answers at {f}", .{config.portmap_address});
+            if (config.unregistered) |n| n.call(n.ptr, why.message());
+            break :register;
         }
         registrar = openRegistrar(io, config.portmap_address) catch |err| {
             diag.set("can't open a socket to register with the portmapper: {t}", .{err});
@@ -548,7 +564,7 @@ test "both unspecified addresses become one dual-stack address" {
     try testing.expectEqual(1, (try effectiveBinds(arena.allocator(), &.{any4})).len);
 }
 
-test "no portmapper fails, as root too, unless off" {
+test "no portmapper fails, as root too, unless optional, which says so, or off" {
     const io = testing.io;
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
     const silent = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
@@ -572,6 +588,38 @@ test "no portmapper fails, as root too, unless off" {
     var service = try io.concurrent(run, .{ io, testing.allocator, off, &registrations, &diag });
     try io.sleep(.fromMilliseconds(20), .awake);
     _ = service.cancel(io) catch {};
+
+    // Optional: told why, it serves on, unregistered, as `after_bind` shows.
+    const Seen = struct {
+        why: [64]u8 = undefined,
+        len: usize = 0,
+        bound: bool = false,
+
+        fn told(ptr: *anyopaque, why: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.len = @min(why.len, s.why.len);
+            @memcpy(s.why[0..s.len], why[0..s.len]);
+        }
+
+        fn after(ptr: *anyopaque, _: *Diagnostic) bool {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            @atomicStore(bool, &s.bound, true, .release);
+            return true;
+        }
+    };
+    var seen: Seen = .{};
+    var optional = config;
+    optional.portmap = .optional;
+    optional.unregistered = .{ .ptr = &seen, .call = Seen.told };
+    optional.after_bind = .{ .ptr = &seen, .call = Seen.after };
+    var served = try io.concurrent(run, .{ io, testing.allocator, optional, &registrations, &diag });
+    for (0..200) |_| {
+        if (@atomicLoad(bool, &seen.bound, .acquire)) break;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    _ = served.cancel(io) catch {};
+    try testing.expect(seen.bound);
+    try testing.expectStringStartsWith(seen.why[0..seen.len], "no portmapper answers at 127.0.0.1:");
 }
 
 test "a port taken, over UDP or TCP, fails the start, naming it" {

@@ -578,13 +578,6 @@ const Ctx = struct {
         }, .{ .cwd = x.w });
     }
 
-    /// `serve` refuses root without `--run-as`, exiting 2, before binding
-    /// anything.
-    fn serveRefusesRoot(x: *Ctx) !bool {
-        const r = try x.run(&.{ x.bin, "serve", "--no-portmap", "--nfs-port", "12049", "--mount-port", "12048", try x.path("exp") }, .{ .timeout = 30 });
-        return x.check(r.outcome == .exited and r.outcome.exited == 2, "serve as root didn't exit 2", .{});
-    }
-
     /// The portmapper holds NFS and MOUNT, and neither NLM nor NSM.
     fn registersNfsAndMountOnly(x: *Ctx) !bool {
         const r = try x.run(&.{ "rpcinfo", "-p", x.srv }, .{ .timeout = 30 });
@@ -825,7 +818,6 @@ const Ctx = struct {
         try x.startServer();
 
         x.say("== exports on the command line", .{});
-        try x.t("serve-refuses-root", serveRefusesRoot);
         try x.t("registers-nfs-and-mount-only", registersNfsAndMountOnly);
 
         x.say("== znfst against the running server", .{});

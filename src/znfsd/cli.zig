@@ -82,7 +82,7 @@ pub const Serve = struct {
 /// `serve` options that take a value.
 const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as", group };
 
-pub const ServeError = error{ MissingValue, UnknownOption, BadPort, NoExport, OutOfMemory };
+pub const ServeError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
 
 pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError!Serve {
     var s: Serve = .{};
@@ -110,7 +110,6 @@ pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError
             .group => try groups.append(arena, value),
         }
     }
-    if (exports.items.len == 0) return error.NoExport;
     s.groups = groups.items;
     s.exports = exports.items;
     return s;
@@ -166,7 +165,6 @@ pub fn writeCommandError(w: *std.Io.Writer, noun: Noun, err: ServeError) std.Io.
         error.UnknownOption => "unknown option",
         error.MissingValue => "an option needs a value",
         error.BadPort => "port not a number from 0 to 65535",
-        error.NoExport => "give at least one export",
         error.OutOfMemory => "out of memory",
     } });
     try writeSynopsis(w, noun);
@@ -245,7 +243,8 @@ test "serve options, repeated groups, and exports" {
     for ([_][]const u8{ "--stat-port", "--lock-port", "--map", "--skynet" }) |option| {
         try testing.expectError(error.UnknownOption, parseServe(arena.allocator(), &.{ option, "1", "/srv" }));
     }
-    try testing.expectError(error.NoExport, parseServe(arena.allocator(), &.{"--no-portmap"}));
+    // No exports at all.
+    try testing.expectEqual(0, (try parseServe(arena.allocator(), &.{"--no-portmap"})).exports.len);
 }
 
 test "portmap takes global binds, --port, and --run-as" {
@@ -298,13 +297,13 @@ test "usage errors show the command's synopsis, or the global options'" {
     try testing.expectEqualStrings("znfsd: this command takes no arguments\nusage: znfsd help\n", w.buffered());
 
     w = .fixed(&buf);
-    try writeCommandError(&w, .serve, error.NoExport);
+    try writeCommandError(&w, .serve, error.MissingValue);
     try testing.expectEqualStrings(
-        \\znfsd: serve: give at least one export
+        \\znfsd: serve: an option needs a value
         \\usage: znfsd serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
         \\                   [--run-as USER]
         \\                   [--group GROUP:CLIENT[,CLIENT ...] ...]
-        \\                   PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
+        \\                   [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
         \\
     , w.buffered());
 
