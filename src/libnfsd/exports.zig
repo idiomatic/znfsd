@@ -237,6 +237,13 @@ pub const Ids = struct {
 pub const MapEntry = struct {
     local: Ids,
     remote: ?Ids,
+
+    /// Whether the entry maps an ID: the anon, one local has; else a UID
+    /// to a UID, or a GID to a GID.
+    pub fn mapsSomething(e: MapEntry) bool {
+        const r = e.remote orelse return e.local.uid != null or e.local.gid != null;
+        return (r.uid != null and e.local.uid != null) or (r.gid != null and e.local.gid != null);
+    }
 };
 
 /// Translates client IDs to host IDs, UIDs and GIDs independently.
@@ -420,7 +427,151 @@ pub const Table = struct {
         if (len == 0) return "/";
         return out[0..len];
     }
+
+    /// What's wrong with the table, as libnfsd assumes a table holds (see
+    /// `Problem.What`); empty if nothing is. Rules come first, in order,
+    /// then groups and maps. Messages, and scratch, in `arena`. A rule's
+    /// path is canonicalized to check it, so this stats each one that
+    /// exists.
+    pub fn check(t: *const Table, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Problem {
+        var problems: std.ArrayList(Problem) = .empty;
+        const RuleKey = struct { path: []const u8, client: []const u8 };
+        var firsts: std.HashMapUnmanaged(RuleKey, usize, struct {
+            pub fn hash(_: @This(), k: RuleKey) u64 {
+                var h: std.hash.Wyhash = .init(0);
+                h.update(k.path);
+                h.update("\x00");
+                h.update(k.client);
+                return h.final();
+            }
+            pub fn eql(_: @This(), a: RuleKey, b: RuleKey) bool {
+                return std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.client, b.client);
+            }
+        }, std.hash_map.default_max_load_percentage) = .empty;
+        try firsts.ensureTotalCapacity(arena, @intCast(t.rules.len));
+        for (t.rules, 0..) |r, i| {
+            const at: Problem.Place = .{ .rule = i };
+            const key = try clientKey(arena, r.client);
+            if (r.path.len == 0 or r.path[0] != '/') {
+                try problems.append(arena, try .init(arena, .relative_path, at, null, "export {s} {s}: not an absolute path", .{ r.path, key }));
+            } else if (!isCanonical(r.path)) {
+                try problems.append(arena, try .init(arena, .noncanonical_path, at, null, "export {s} {s}: not canonical, as it reaches a link, `.`, or `..`", .{ r.path, key }));
+            }
+            if (r.client.needsName()) {
+                try problems.append(arena, try .init(arena, .needs_name, at, null, "export {s} {s}: host names aren't matched yet", .{ r.path, key }));
+            }
+            const first = firsts.getOrPutAssumeCapacity(.{ .path = r.path, .client = key });
+            if (first.found_existing) {
+                try problems.append(arena, try .init(arena, .repeated_rule, at, .{ .rule = first.value_ptr.* }, "export {s} {s}: a second rule for it", .{ r.path, key }));
+            } else first.value_ptr.* = i;
+            if (r.options.map) |m| if (!t.maps.contains(m)) {
+                try problems.append(arena, try .init(arena, .unknown_map, at, null, "export {s} {s}: map={s} names no map", .{ r.path, key, m }));
+            };
+        }
+        var groups = t.groups.iterator();
+        while (groups.next()) |g| for (g.value_ptr.*, 0..) |c, i| {
+            const at: Problem.Place = .{ .member = .{ .group = g.key_ptr.*, .index = i } };
+            const key = try clientKey(arena, c);
+            if (c == .group) {
+                try problems.append(arena, try .init(arena, .nested_group, at, null, "group {s} {s}: groups can't contain groups", .{ g.key_ptr.*, key }));
+            } else if (c.needsName()) {
+                try problems.append(arena, try .init(arena, .needs_name, at, null, "group {s} {s}: host names aren't matched yet", .{ g.key_ptr.*, key }));
+            }
+        };
+        // Each map's first entry for each remote ID, null the anon's.
+        var remotes: std.AutoHashMapUnmanaged(?Ids, usize) = .empty;
+        var maps = t.maps.iterator();
+        while (maps.next()) |m| for (m.value_ptr.entries, 0..) |e, i| {
+            if (i == 0) {
+                remotes.clearRetainingCapacity();
+                try remotes.ensureTotalCapacity(arena, @intCast(m.value_ptr.entries.len));
+            }
+            const at: Problem.Place = .{ .entry = .{ .map = m.key_ptr.*, .index = i } };
+            if (!e.mapsSomething()) if (e.remote) |r| {
+                try problems.append(arena, try .init(arena, .maps_nothing, at, null, "map {s} {f} {f}: maps nothing; pair UIDs with UIDs and GIDs with GIDs", .{ m.key_ptr.*, e.local, r }));
+            } else {
+                try problems.append(arena, try .init(arena, .maps_nothing, at, null, "map {s}: an anon with no local ID", .{m.key_ptr.*}));
+            };
+            const earlier = remotes.getOrPutAssumeCapacity(e.remote);
+            if (!earlier.found_existing) {
+                earlier.value_ptr.* = i;
+                continue;
+            }
+            const first: Problem.Place = .{ .entry = .{ .map = m.key_ptr.*, .index = earlier.value_ptr.* } };
+            if (e.remote) |r| {
+                try problems.append(arena, try .init(arena, .repeated_remote, at, first, "map {s}: maps {f} a second time", .{ m.key_ptr.*, r }));
+            } else {
+                try problems.append(arena, try .init(arena, .repeated_anon, at, first, "map {s}: a second anon", .{m.key_ptr.*}));
+            }
+        };
+        return problems.items;
+    }
 };
+
+/// Something `Table.check` found wrong with a table.
+pub const Problem = struct {
+    what: What,
+    /// The rule, group member, or map entry at fault.
+    at: Place,
+    /// For a repeat, the first of its kind.
+    first: ?Place,
+    /// What's wrong, naming `at` as the config file would write it.
+    message: []const u8,
+
+    pub const What = enum {
+        /// A rule's path isn't absolute.
+        relative_path,
+        /// A rule's path exists, but isn't as `sys.canonical` spells it,
+        /// so requests, which are canonical, never reach it.
+        noncanonical_path,
+        /// A rule's client, or a group's member, is a host name or
+        /// `*.domain`, which nothing matches until names are resolved.
+        needs_name,
+        /// A rule names a map the table lacks, so IDs would pass through.
+        unknown_map,
+        /// A group's member is a group, which matching skips.
+        nested_group,
+        /// A second rule for one path and client (by `Client.format`'s
+        /// form), of which matching takes only the first.
+        repeated_rule,
+        /// A map's second anon, which the first hides.
+        repeated_anon,
+        /// A map's second entry for one remote ID, which the first hides.
+        repeated_remote,
+        /// A map entry that maps no ID: local has none, or the remote has
+        /// no UID where local has one, nor GID likewise.
+        maps_nothing,
+    };
+
+    pub const Place = union(enum) {
+        /// An index into `Table.rules`.
+        rule: usize,
+        member: struct { group: []const u8, index: usize },
+        entry: struct { map: []const u8, index: usize },
+    };
+
+    fn init(arena: std.mem.Allocator, what: What, at: Place, first: ?Place, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!Problem {
+        return .{ .what = what, .at = at, .first = first, .message = try std.fmt.allocPrint(arena, fmt, args) };
+    }
+};
+
+/// A client as a key, one however it was written: `Client.format`'s form,
+/// a CIDR's host bits cleared.
+fn clientKey(arena: std.mem.Allocator, c: Client) std.mem.Allocator.Error![]const u8 {
+    const canonical: Client = switch (c) {
+        .cidr => |r| .{ .cidr = Cidr.of(r.address, r.prefix) catch r },
+        else => c,
+    };
+    return std.fmt.allocPrint(arena, "{f}", .{canonical});
+}
+
+/// Whether `path` is as `sys.canonical` spells it, or doesn't resolve.
+fn isCanonical(path: []const u8) bool {
+    var buf: [sys.max_path]u8 = undefined;
+    var resolved: []const u8 = undefined;
+    if (sys.canonical(path, &buf, &resolved) != .SUCCESS) return true;
+    return std.mem.eql(u8, resolved, path);
+}
 
 /// Whether `path`, reached without following links, is the file `attr`
 /// describes.
@@ -462,6 +613,80 @@ const testing = std.testing;
 
 fn ip(text: []const u8) net.IpAddress {
     return net.IpAddress.parse(text, 0) catch unreachable;
+}
+
+test "check finds what libnfsd assumes a table doesn't hold" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "alias", .{});
+    var buf: [sys.max_path]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const real = try std.fmt.allocPrint(arena, "{s}/real", .{root});
+    const alias = try std.fmt.allocPrint(arena, "{s}/alias", .{root});
+
+    var table: Table = .{
+        .rules = &.{
+            .{ .path = real, .client = try .parse("10.0.0.0/8"), .options = .{ .map = "ops" } },
+            .{ .path = "srv", .client = .any, .options = .{} },
+            .{ .path = alias, .client = .any, .options = .{} },
+            .{ .path = real, .client = .{ .host = "hal" }, .options = .{} },
+            .{ .path = real, .client = .any, .options = .{ .map = "skynet" } },
+            // 10.1.2.3/8 is 10.0.0.0/8, written otherwise.
+            .{ .path = real, .client = .{ .cidr = .{ .address = ip("10.1.2.3"), .prefix = 8 } }, .options = .{} },
+            // Missing paths can't be canonicalized, so aren't held to it.
+            .{ .path = "/nonexistent/hal9000", .client = .any, .options = .{} },
+        },
+    };
+    try table.groups.put(arena, "lab", &.{ try .parse("10.0.0.1"), try .parse("@ops"), try .parse("*.example.com") });
+    try table.maps.put(arena, "ops", .{ .entries = &.{
+        .{ .local = .{ .uid = 501 }, .remote = .{ .uid = 1000 } },
+        .{ .local = .{ .uid = 502 }, .remote = .{ .uid = 1000 } },
+        .{ .local = .{ .uid = 65534 }, .remote = null },
+        .{ .local = .{ .uid = 65533 }, .remote = null },
+        .{ .local = .{ .uid = 503 }, .remote = .{ .gid = 100 } },
+    } });
+    const problems = try table.check(arena);
+    const want = [_]struct { Problem.What, Problem.Place, ?Problem.Place }{
+        .{ .relative_path, .{ .rule = 1 }, null },
+        .{ .noncanonical_path, .{ .rule = 2 }, null },
+        .{ .needs_name, .{ .rule = 3 }, null },
+        .{ .unknown_map, .{ .rule = 4 }, null },
+        .{ .repeated_rule, .{ .rule = 5 }, .{ .rule = 0 } },
+        .{ .nested_group, .{ .member = .{ .group = "lab", .index = 1 } }, null },
+        .{ .needs_name, .{ .member = .{ .group = "lab", .index = 2 } }, null },
+        .{ .repeated_remote, .{ .entry = .{ .map = "ops", .index = 1 } }, .{ .entry = .{ .map = "ops", .index = 0 } } },
+        .{ .repeated_anon, .{ .entry = .{ .map = "ops", .index = 3 } }, .{ .entry = .{ .map = "ops", .index = 2 } } },
+        .{ .maps_nothing, .{ .entry = .{ .map = "ops", .index = 4 } }, null },
+    };
+    try testing.expectEqual(want.len, problems.len);
+    for (want, problems) |w, p| {
+        try testing.expectEqual(w[0], p.what);
+        try testing.expect(placeEql(w[1], p.at));
+        try testing.expectEqual(w[2] == null, p.first == null);
+        if (w[2]) |f| try testing.expect(placeEql(f, p.first.?));
+    }
+    try testing.expectEqualStrings("map ops: maps 1000 a second time", problems[7].message);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "export {s} 10.0.0.0/8: a second rule for it", .{real}),
+        problems[4].message,
+    );
+
+    // A table keeping to them has none.
+    const good: Table = .{ .rules = &.{.{ .path = real, .client = .any, .options = .{} }} };
+    try testing.expectEqual(0, (try good.check(arena)).len);
+}
+
+fn placeEql(a: Problem.Place, b: Problem.Place) bool {
+    return switch (a) {
+        .rule => |i| b == .rule and b.rule == i,
+        .member => |m| b == .member and std.mem.eql(u8, m.group, b.member.group) and m.index == b.member.index,
+        .entry => |e| b == .entry and std.mem.eql(u8, e.map, b.entry.map) and e.index == b.entry.index,
+    };
 }
 
 test "parse clients" {

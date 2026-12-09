@@ -661,115 +661,101 @@ fn member(why: *Why, text: []const u8) error{ Bad, OutOfMemory }!Member {
     return .{ .client = client, .key = try clientKey(arena, text) };
 }
 
-/// Checks what single lines can't show: rules and map entries given twice,
-/// and rules naming maps the file lacks. Each line is checked against the
-/// first line holding each of its keys, kept in hash maps, so a file's
-/// lines aren't compared pairwise.
+/// Checks what single lines can't show, through `exports.Table.check`:
+/// rules and map entries given twice, and rules naming maps the file lacks
+/// (a file only, as arguments may name stored maps). Its problems are
+/// reported at the lines that gave what they name, in this file's words.
 fn check(arena: std.mem.Allocator, c: *const Config, problems: *std.ArrayList(Problem), origin: Origin) !void {
-    // The first line of each rule's path and client, map's anon, and map
-    // entry's name and REMOTE, and the maps' names; sized first, as the
-    // arena keeps what a growing map leaves behind.
-    var rules: std.HashMapUnmanaged(RuleKey, usize, RuleKey.Context, std.hash_map.default_max_load_percentage) = .empty;
-    var anons: std.StringHashMapUnmanaged(usize) = .empty;
-    var remotes: std.HashMapUnmanaged(RemoteKey, usize, RemoteKey.Context, std.hash_map.default_max_load_percentage) = .empty;
-    var maps: std.StringHashMapUnmanaged(void) = .empty;
-    var counts: struct { rules: u32 = 0, maps: u32 = 0, remotes: u32 = 0 } = .{};
-    for (c.lines.items) |l| if (l.entry) |e| switch (e) {
-        .@"export" => counts.rules += 1,
-        .map => |m| {
-            counts.maps += 1;
-            counts.remotes += @intCast(m.remotes.items.len);
+    // The table, and the line of each rule, group member, and map entry.
+    var table: exports.Table = .{};
+    var rules: std.ArrayList(exports.Rule) = .empty;
+    var rule_lines: std.ArrayList(*const Line) = .empty;
+    var member_lines: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    var groups: std.StringHashMapUnmanaged(std.ArrayList(exports.Client)) = .empty;
+    var entry_lines: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    var maps: std.StringHashMapUnmanaged(std.ArrayList(exports.MapEntry)) = .empty;
+    for (c.lines.items) |*l| if (l.entry) |e| switch (e) {
+        .@"export" => |r| {
+            try rules.append(arena, .{ .path = r.path, .client = r.client.client, .options = r.options });
+            try rule_lines.append(arena, l);
         },
-        .group => {},
+        .group => |g| {
+            const members = try groups.getOrPutValue(arena, g.name, .empty);
+            const numbers = try member_lines.getOrPutValue(arena, g.name, .empty);
+            for (g.members.items) |m| {
+                try members.value_ptr.append(arena, m.client);
+                try numbers.value_ptr.append(arena, l.number);
+            }
+        },
+        .map => |m| {
+            const entries = try maps.getOrPutValue(arena, m.name, .empty);
+            const numbers = try entry_lines.getOrPutValue(arena, m.name, .empty);
+            if (m.remotes.items.len == 0) {
+                try entries.value_ptr.append(arena, .{ .local = m.local, .remote = null });
+                try numbers.value_ptr.append(arena, l.number);
+            }
+            for (m.remotes.items) |r| {
+                try entries.value_ptr.append(arena, .{ .local = m.local, .remote = r });
+                try numbers.value_ptr.append(arena, l.number);
+            }
+        },
     };
-    try rules.ensureTotalCapacity(arena, counts.rules);
-    try anons.ensureTotalCapacity(arena, counts.maps);
-    try remotes.ensureTotalCapacity(arena, counts.remotes);
-    try maps.ensureTotalCapacity(arena, counts.maps);
-    for (c.lines.items) |l| if (l.entry) |e| if (e == .map) maps.putAssumeCapacity(e.map.name, {});
+    table.rules = rules.items;
+    var gi = groups.iterator();
+    while (gi.next()) |g| try table.groups.put(arena, g.key_ptr.*, g.value_ptr.items);
+    var mi = maps.iterator();
+    while (mi.next()) |m| try table.maps.put(arena, m.key_ptr.*, .{ .entries = m.value_ptr.items });
 
-    for (c.lines.items) |l| {
-        const e = l.entry orelse continue;
-        switch (e) {
-            .@"export" => |r| {
-                const first = rules.getOrPutAssumeCapacity(.{ .path = r.path, .client = r.client.key });
-                if (first.found_existing) {
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is {s}", .{ r.path, r.client.key, try origin.first(arena, first.value_ptr.*) }) });
-                } else first.value_ptr.* = l.number;
-            },
-            .map => |m| if (m.remotes.items.len == 0) {
-                const first = anons.getOrPutAssumeCapacity(m.name);
-                if (first.found_existing) {
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is {s}", .{ m.name, try origin.first(arena, first.value_ptr.*) }) });
-                } else first.value_ptr.* = l.number;
-            } else {
-                // The first earlier line sharing a REMOTE, and the first of
-                // this line's REMOTEs it holds: that line's number is the
-                // least of theirs, as each REMOTE's is its first line's.
-                var twice: ?struct { remote: exports.Ids, line: usize } = null;
-                for (m.remotes.items) |r| if (remotes.get(.{ .name = m.name, .ids = r })) |n| {
-                    if (twice == null or n < twice.?.line) twice = .{ .remote = r, .line = n };
-                };
-                if (twice) |t| {
-                    var buf: [32]u8 = undefined;
-                    var w: Io.Writer = .fixed(&buf);
-                    t.remote.format(&w) catch {};
-                    try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is {s}", .{ m.name, w.buffered(), try origin.first(arena, t.line) }) });
-                }
-                // Recorded after checking, so only earlier lines count.
-                for (m.remotes.items) |r| {
-                    const first = remotes.getOrPutAssumeCapacity(.{ .name = m.name, .ids = r });
-                    if (!first.found_existing) first.value_ptr.* = l.number;
-                }
-            },
-            .group => {},
-        }
-        // A stored rule may name only a stored map: one naming a running
-        // daemon's `--map` would keep the next start without it from
-        // serving, and treating it as unmapped would pass IDs through.
-        if (origin == .file and e == .@"export") if (e.@"export".options.map) |m| if (!maps.contains(m)) {
-            try problems.append(arena, .{ .line = l.number, .message = try std.fmt.allocPrint(arena, "map={s}: no map {s} in this file", .{ m, m }) });
+    // A line sharing REMOTEs with earlier ones names the first such line,
+    // and the first of its REMOTEs that line holds: one problem a line.
+    var twice: std.AutoArrayHashMapUnmanaged(usize, struct { map: []const u8, remote: exports.Ids, first: usize }) = .empty;
+    for (try table.check(arena)) |p| {
+        const line = switch (p.at) {
+            .rule => |i| rule_lines.items[i].number,
+            .member => |m| member_lines.get(m.group).?.items[m.index],
+            .entry => |e| entry_lines.get(e.map).?.items[e.index],
         };
+        const first: usize = if (p.first) |f| switch (f) {
+            .rule => |i| rule_lines.items[i].number,
+            .member => |m| member_lines.get(m.group).?.items[m.index],
+            .entry => |e| entry_lines.get(e.map).?.items[e.index],
+        } else 0;
+        const message = switch (p.what) {
+            .repeated_rule => message: {
+                const r = rule_lines.items[p.at.rule].entry.?.@"export";
+                break :message try std.fmt.allocPrint(arena, "a second rule for {s} {s}; the first is {s}", .{ r.path, r.client.key, try origin.first(arena, first) });
+            },
+            .repeated_anon => try std.fmt.allocPrint(arena, "a second anon for map {s}; the first is {s}", .{ p.at.entry.map, try origin.first(arena, first) }),
+            .repeated_remote => {
+                // A REMOTE a line gives twice is no repeat.
+                if (first == line) continue;
+                const ids = table.maps.get(p.at.entry.map).?.entries[p.at.entry.index].remote.?;
+                const seen = try twice.getOrPut(arena, line);
+                if (!seen.found_existing or first < seen.value_ptr.first) seen.value_ptr.* = .{ .map = p.at.entry.map, .remote = ids, .first = first };
+                continue;
+            },
+            // A stored rule may name only a stored map: one naming a
+            // running daemon's `--map` would keep the next start without it
+            // from serving, and treating it as unmapped would pass IDs
+            // through.
+            .unknown_map => if (origin == .file) message: {
+                const name = rule_lines.items[p.at.rule].entry.?.@"export".options.map.?;
+                break :message try std.fmt.allocPrint(arena, "map={s}: no map {s} in this file", .{ name, name });
+            } else continue,
+            // The line's own checks refuse the rest, but should one get
+            // by (a path made a link since it was read), report it.
+            else => p.message,
+        };
+        try problems.append(arena, .{ .line = line, .message = message });
+    }
+    var it = twice.iterator();
+    while (it.next()) |t| {
+        var buf: [32]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        t.value_ptr.remote.format(&w) catch {};
+        try problems.append(arena, .{ .line = t.key_ptr.*, .message = try std.fmt.allocPrint(arena, "map {s} maps {s} a second time; the first is {s}", .{ t.value_ptr.map, w.buffered(), try origin.first(arena, t.value_ptr.first) }) });
     }
 }
-
-/// A rule's path and client key, for `check`.
-const RuleKey = struct {
-    path: []const u8,
-    client: []const u8,
-
-    const Context = struct {
-        pub fn hash(_: Context, k: RuleKey) u64 {
-            var h: std.hash.Wyhash = .init(0);
-            h.update(k.path);
-            h.update(k.client);
-            return h.final();
-        }
-
-        pub fn eql(_: Context, a: RuleKey, b: RuleKey) bool {
-            return std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.client, b.client);
-        }
-    };
-};
-
-/// A map's name and one of its REMOTEs, for `check`.
-const RemoteKey = struct {
-    name: []const u8,
-    ids: exports.Ids,
-
-    const Context = struct {
-        pub fn hash(_: Context, k: RemoteKey) u64 {
-            var h: std.hash.Wyhash = .init(0);
-            h.update(k.name);
-            std.hash.autoHash(&h, k.ids);
-            return h.final();
-        }
-
-        pub fn eql(_: Context, a: RemoteKey, b: RemoteKey) bool {
-            return std.mem.eql(u8, a.name, b.name) and std.meta.eql(a.ids, b.ids);
-        }
-    };
-};
 
 // Words.
 
@@ -931,7 +917,7 @@ pub fn resolveLocal(text: []const u8) error{BadId}!exports.Ids {
 /// `local` has.
 pub fn remote(local: exports.Ids, text: []const u8) error{ BadId, Unpaired }!exports.Ids {
     const r = try exports.Ids.parse(text);
-    if ((r.uid == null or local.uid == null) and (r.gid == null or local.gid == null)) return error.Unpaired;
+    if (!(exports.MapEntry{ .local = local, .remote = r }).mapsSomething()) return error.Unpaired;
     return r;
 }
 
