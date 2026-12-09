@@ -26,18 +26,23 @@ pub const Uids = union(enum) {
         lookup: *const fn (ptr: *anyopaque, name: []const u8) ?u32,
     };
 
-    /// Parses `*` (all), nothing (none), or `ID[+ID ...]`, the list in
-    /// `arena`. An ID of digits only is a UID; any other is a user name,
-    /// looked up in `names`, and with none given, refused.
+    /// Parses nothing (none) or `ID[+ID ...]`, the list in `arena`, where
+    /// an ID is `*` (all, whatever else is listed), a UID (digits only),
+    /// or any other word a user name, looked up in `names`, and with none
+    /// given, refused. Every ID is checked, `*` or not.
     pub fn parse(arena: std.mem.Allocator, text: []const u8, names: ?Names) (ParseError || std.mem.Allocator.Error)!Uids {
-        if (std.mem.eql(u8, text, "*")) return .all;
         if (text.len == 0) return none;
         const list = try arena.alloc(u32, std.mem.countScalar(u8, text, '+') + 1);
+        var all = false;
         var it = std.mem.splitScalar(u8, text, '+');
         for (list) |*u| {
             const word = it.next().?;
-            // `*` only alone, as it would hide the others.
-            if (word.len == 0 or std.mem.eql(u8, word, "*")) return error.BadUids;
+            if (word.len == 0) return error.BadUids;
+            if (std.mem.eql(u8, word, "*")) {
+                all = true;
+                u.* = 0;
+                continue;
+            }
             u.* = if (isUid(word))
                 // Digits only: no sign, no `_`, no base prefix.
                 std.fmt.parseInt(u32, word, 10) catch return error.BadUids
@@ -46,7 +51,7 @@ pub const Uids = union(enum) {
             else
                 return error.BadUids;
         }
-        return .{ .list = list };
+        return if (all) .all else .{ .list = list };
     }
 
     fn isUid(word: []const u8) bool {
@@ -163,17 +168,27 @@ pub const Client = union(enum) {
     }
 
     /// Whether `peer`, whose name is `name` when known, matches. Groups match
-    /// through `groups`; group members can't be groups.
+    /// through `groups`, and through the groups they hold.
     fn matches(c: Client, peer: net.IpAddress, name: ?[]const u8, groups: *const Groups) bool {
         return switch (c) {
             .any => true,
             .cidr => |r| r.contains(peer),
             .host => |h| if (name) |n| std.ascii.eqlIgnoreCase(trimDot(n), trimDot(h)) else false,
             .domain => |d| if (name) |n| std.ascii.endsWithIgnoreCase(trimDot(n), d) else false,
-            .group => |g| for (groups.get(g) orelse &.{}) |member| {
-                if (member != .group and member.matches(peer, name, groups)) break true;
-            } else false,
+            .group => |g| groupMatches(g, peer, name, groups, groups.count()),
         };
+    }
+
+    /// Whether `peer` matches a member of group `g`, or of a group it
+    /// holds, at most `depth` groups further down: a chain longer than
+    /// there are groups repeats one, so this ends even where groups hold
+    /// one another in a cycle, which `Table.check` reports.
+    fn groupMatches(g: []const u8, peer: net.IpAddress, name: ?[]const u8, groups: *const Groups, depth: usize) bool {
+        for (groups.get(g) orelse &.{}) |member| switch (member) {
+            .group => |inner| if (depth > 0 and groupMatches(inner, peer, name, groups, depth - 1)) return true,
+            else => if (member.matches(peer, name, groups)) return true,
+        };
+        return false;
     }
 };
 
@@ -277,7 +292,8 @@ pub const Rule = struct {
     options: Options,
 };
 
-/// Groups by name (without `@`); members can't be groups.
+/// Groups by name (without `@`); members may be groups, which matching
+/// goes through.
 pub const Groups = std.StringHashMapUnmanaged([]const Client);
 
 /// Export rules and the groups they name.
@@ -451,6 +467,8 @@ pub const Table = struct {
             }
             if (r.client.needsName()) {
                 try problems.append(arena, try .init(arena, .needs_name, at, null, "export {s} {s}: host names aren't matched yet", .{ r.path, key }));
+            } else if (r.client == .group and !t.groups.contains(r.client.group)) {
+                try problems.append(arena, try .init(arena, .unknown_group, at, null, "export {s} {s}: names no group", .{ r.path, key }));
             }
             const first = firsts.getOrPutAssumeCapacity(.{ .path = r.path, .client = key });
             if (first.found_existing) {
@@ -461,14 +479,63 @@ pub const Table = struct {
         while (groups.next()) |g| for (g.value_ptr.*, 0..) |c, i| {
             const at: Problem.Place = .{ .member = .{ .group = g.key_ptr.*, .index = i } };
             const key = try clientKey(arena, c);
-            if (c == .group) {
-                try problems.append(arena, try .init(arena, .nested_group, at, null, "group {s} {s}: groups can't contain groups", .{ g.key_ptr.*, key }));
+            if (c == .group and !t.groups.contains(c.group)) {
+                try problems.append(arena, try .init(arena, .unknown_group, at, null, "group {s} {s}: names no group", .{ g.key_ptr.*, key }));
             } else if (c.needsName()) {
                 try problems.append(arena, try .init(arena, .needs_name, at, null, "group {s} {s}: host names aren't matched yet", .{ g.key_ptr.*, key }));
             }
         };
+        var cycles: Cycles = .{ .table = t, .arena = arena, .problems = &problems };
+        groups = t.groups.iterator();
+        while (groups.next()) |g| try cycles.visit(g.key_ptr.*);
         return problems.items;
     }
+
+    /// Finds groups holding one another in a cycle, depth first, each
+    /// group visited once.
+    const Cycles = struct {
+        table: *const Table,
+        arena: std.mem.Allocator,
+        problems: *std.ArrayList(Problem),
+        /// Groups visited, and whether their visit is done.
+        seen: std.StringHashMapUnmanaged(bool) = .empty,
+        /// The groups being visited, each holding the next.
+        path: std.ArrayList([]const u8) = .empty,
+
+        fn visit(c: *Cycles, name: []const u8) std.mem.Allocator.Error!void {
+            if (c.seen.contains(name)) return;
+            try c.seen.put(c.arena, name, false);
+            try c.path.append(c.arena, name);
+            for (c.table.groups.get(name).?, 0..) |member, i| {
+                if (member != .group or !c.table.groups.contains(member.group)) continue;
+                const inner = member.group;
+                if (c.seen.get(inner)) |done| {
+                    if (!done) try c.report(name, i, inner);
+                    continue;
+                }
+                try c.visit(inner);
+            }
+            _ = c.path.pop();
+            try c.seen.put(c.arena, name, true);
+        }
+
+        /// Reports `group`'s member `index`, `@inner`, closing a cycle
+        /// from `inner`, on the path, to `group`.
+        fn report(c: *Cycles, group: []const u8, index: usize, inner: []const u8) std.mem.Allocator.Error!void {
+            var start: usize = 0;
+            while (!std.mem.eql(u8, c.path.items[start], inner)) start += 1;
+            var w: std.Io.Writer.Allocating = .init(c.arena);
+            w.writer.print("group {s} @{s}: groups hold one another in a cycle: ", .{ group, inner }) catch return error.OutOfMemory;
+            for (c.path.items[start..]) |g| w.writer.print("@{s} holds ", .{g}) catch return error.OutOfMemory;
+            w.writer.print("@{s}", .{inner}) catch return error.OutOfMemory;
+            try c.problems.append(c.arena, .{
+                .what = .group_cycle,
+                .at = .{ .member = .{ .group = group, .index = index } },
+                .first = null,
+                .message = w.written(),
+            });
+        }
+    };
 };
 
 /// Something `Table.check` found wrong with a table.
@@ -491,8 +558,13 @@ pub const Problem = struct {
         /// A rule's client, or a group's member, is a host name or
         /// `*.domain`, which nothing matches until names are resolved.
         needs_name,
-        /// A group's member is a group, which matching skips.
-        nested_group,
+        /// A rule's client, or a group's member, names a group the table
+        /// lacks, which matches no one.
+        unknown_group,
+        /// A group's member is a group holding it, directly or through
+        /// others, which matching goes around only as deep as there are
+        /// groups.
+        group_cycle,
         /// A second rule for one path and client (by `Client.format`'s
         /// form), of which matching takes only the first.
         repeated_rule,
@@ -602,7 +674,7 @@ test "check finds what libnfsd assumes a table doesn't hold" {
         .{ .noncanonical_path, .{ .rule = 2 }, null },
         .{ .needs_name, .{ .rule = 3 }, null },
         .{ .repeated_rule, .{ .rule = 4 }, .{ .rule = 0 } },
-        .{ .nested_group, .{ .member = .{ .group = "lab", .index = 1 } }, null },
+        .{ .unknown_group, .{ .member = .{ .group = "lab", .index = 1 } }, null },
         .{ .needs_name, .{ .member = .{ .group = "lab", .index = 2 } }, null },
     };
     try testing.expectEqual(want.len, problems.len);
@@ -620,6 +692,70 @@ test "check finds what libnfsd assumes a table doesn't hold" {
     // A table keeping to them has none.
     const good: Table = .{ .rules = &.{.{ .path = real, .client = .any, .options = .{} }} };
     try testing.expectEqual(0, (try good.check(arena)).len);
+
+    // A rule naming a group the table lacks.
+    const no_group: Table = .{ .rules = &.{.{ .path = real, .client = try .parse("@ops"), .options = .{} }} };
+    const missing = try no_group.check(arena);
+    try testing.expectEqual(1, missing.len);
+    try testing.expectEqual(.unknown_group, missing[0].what);
+}
+
+test "check allows groups in groups, and names the groups of each cycle" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // lab holds ops, which holds dev: nested, no cycle.
+    var nested: Table = .{};
+    try nested.groups.put(arena, "lab", &.{ try .parse("10.0.0.1"), try .parse("@ops") });
+    try nested.groups.put(arena, "ops", &.{try .parse("@dev")});
+    try nested.groups.put(arena, "dev", &.{try .parse("10.2.0.0/16")});
+    try testing.expectEqual(0, (try nested.check(arena)).len);
+
+    // a holds b holds c holds a; and d holds itself.
+    var cyclic: Table = .{};
+    try cyclic.groups.put(arena, "a", &.{try .parse("@b")});
+    try cyclic.groups.put(arena, "b", &.{ try .parse("10.0.0.1"), try .parse("@c") });
+    try cyclic.groups.put(arena, "c", &.{try .parse("@a")});
+    try cyclic.groups.put(arena, "d", &.{try .parse("@d")});
+    const problems = try cyclic.check(arena);
+    try testing.expectEqual(2, problems.len);
+    var seen_abc = false;
+    var seen_d = false;
+    for (problems) |p| {
+        try testing.expectEqual(.group_cycle, p.what);
+        if (std.mem.eql(u8, p.at.member.group, "d")) {
+            try testing.expectEqualStrings("group d @d: groups hold one another in a cycle: @d holds @d", p.message);
+            seen_d = true;
+        } else {
+            // Whichever group the search began at, the cycle names all three.
+            for ([_][]const u8{ "@a", "@b", "@c" }) |g| try testing.expect(std.mem.indexOf(u8, p.message, g) != null);
+            seen_abc = true;
+        }
+    }
+    try testing.expect(seen_abc and seen_d);
+}
+
+test "groups match through the groups they hold, and cycles end" {
+    var groups: Groups = .empty;
+    defer groups.deinit(testing.allocator);
+    try groups.put(testing.allocator, "lab", &.{ try Client.parse("10.1.0.0/16"), try Client.parse("@ops") });
+    try groups.put(testing.allocator, "ops", &.{try Client.parse("@dev")});
+    try groups.put(testing.allocator, "dev", &.{try Client.parse("10.3.0.0/16")});
+    // A cycle, which check refuses, still ends.
+    try groups.put(testing.allocator, "loop", &.{ try Client.parse("@loop2"), try Client.parse("10.9.0.1") });
+    try groups.put(testing.allocator, "loop2", &.{try Client.parse("@loop")});
+    const rules = [_]Rule{
+        .{ .path = "/srv", .client = try .parse("@lab"), .options = .{ .readers = .{ .list = &.{2} } } },
+        .{ .path = "/srv", .client = try .parse("@loop2"), .options = .{ .readers = .{ .list = &.{3} } } },
+        .{ .path = "/srv", .client = .any, .options = .{ .readers = .{ .list = &.{1} } } },
+    };
+    const t: Table = .{ .rules = &rules, .groups = groups };
+    // Through ops to dev, two groups down, `@GROUP` outranking `*`.
+    try testing.expectEqual(2, t.match("/srv", ip("10.3.4.5"), null).?.rule.options.readers.list[0]);
+    try testing.expectEqual(2, t.match("/srv", ip("10.1.4.5"), null).?.rule.options.readers.list[0]);
+    try testing.expectEqual(3, t.match("/srv", ip("10.9.0.1"), null).?.rule.options.readers.list[0]);
+    try testing.expectEqual(1, t.match("/srv", ip("10.4.0.1"), null).?.rule.options.readers.list[0]);
 }
 
 fn placeEql(a: Problem.Place, b: Problem.Place) bool {
@@ -688,8 +824,13 @@ test "options: UID lists" {
     try testing.expect(!o.mayWrite(0) and !o.mayRead(0));
 
     // Names are the embedder's: without a database, refused.
-    for ([_][]const u8{ "readers=+1", "writers=1+", "writers=1++2", "writers=hal", "writers=-1", "writers=4294967296", "writers=0x10", "readers=1_0", "readers=*+1", "readers=1+*" }) |bad| {
+    for ([_][]const u8{ "readers=+1", "writers=1+", "writers=1++2", "writers=hal", "writers=-1", "writers=4294967296", "writers=0x10", "readers=1_0", "readers=*+", "readers=*+hal" }) |bad| {
         try testing.expectError(error.BadUids, o.apply(arena, bad, null));
+    }
+    // `*` among IDs is all, whatever else is listed.
+    for ([_][]const u8{ "readers=*+1", "readers=1+*", "readers=*+*" }) |all| {
+        try o.apply(arena, all, null);
+        try testing.expectEqual(Uids.all, o.readers);
     }
     for ([_][]const u8{ "rw", "ro", "squash=all", "map=art", "async" }) |gone| {
         try testing.expectError(error.UnknownOption, o.apply(arena, gone, null));

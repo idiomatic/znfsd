@@ -19,7 +19,6 @@ pub const Error = error{
     /// A host name or `*.domain`, which nothing matches yet.
     NeedsName,
     BadGroup,
-    NestedGroup,
     OutOfMemory,
 };
 
@@ -33,7 +32,6 @@ pub fn describe(err: Error) []const u8 {
         error.BadClient => "a client isn't a CIDR, @GROUP, or *",
         error.NeedsName => "host names and *.domain clients aren't matched yet; give a CIDR",
         error.BadGroup => "not GROUP:CLIENT[,CLIENT ...]",
-        error.NestedGroup => "a group can't hold a group",
         error.OutOfMemory => "out of memory",
     };
 }
@@ -141,19 +139,17 @@ pub fn parseGroup(arena: std.mem.Allocator, text: []const u8) Error!Group {
     if (colon == 0) return error.BadGroup;
     var members: std.ArrayList(Member) = .empty;
     var it = std.mem.tokenizeScalar(u8, text[colon + 1 ..], ',');
-    while (it.next()) |client| {
-        const m = try member(arena, client);
-        if (m.client == .group) return error.NestedGroup;
-        try members.append(arena, m);
-    }
+    while (it.next()) |client| try members.append(arena, try member(arena, client));
     if (members.items.len == 0) return error.BadGroup;
     return .{ .name = text[0..colon], .members = members.items };
 }
 
 /// The export table `serve`'s `--group` and export arguments give, each
-/// export's PATH made canonical; null, each problem reported to `err` as
-/// `znfsd: ARGUMENT: why`, if any argument is wrong. Everything is
-/// allocated with `arena`, which outlives the table.
+/// export's PATH made canonical, and each group holding the members of
+/// the groups it holds, so matching needn't go through them; null, each
+/// problem reported to `err` as `znfsd: ARGUMENT: why`, or for groups in
+/// a cycle, `znfsd: group GROUP @GROUP: why`, if any argument is wrong.
+/// Everything is allocated with `arena`, which outlives the table.
 pub fn table(
     arena: std.mem.Allocator,
     group_args: []const []const u8,
@@ -176,7 +172,20 @@ pub fn table(
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         for (g.members) |m| try entry.value_ptr.append(arena, m.client);
     }
+    // Groups named by groups, once every group is known.
+    for (group_args) |text| {
+        const g = parseGroup(arena, text) catch continue;
+        for (g.members) |m| if (m.client == .group and !groups.contains(m.client.group)) {
+            try err.print("znfsd: --group {s}: {s} names no group; give it with --group {s}:CLIENT[,CLIENT ...]\n", .{ text, m.key, m.client.group });
+            ok = false;
+        };
+    }
     for (groups.keys(), groups.values()) |name, members| try t.groups.put(arena, name, members.items);
+    for (try t.check(arena)) |problem| if (problem.what == .group_cycle) {
+        try err.print("znfsd: {s}\n", .{problem.message});
+        ok = false;
+    };
+    if (ok) t.groups = try flatten(arena, t.groups);
 
     var rules: std.ArrayList(exports.Rule) = .empty;
     // Each rule's key, `PATH CLIENT`, and the argument giving it first.
@@ -218,6 +227,35 @@ pub fn table(
     }
     t.rules = rules.items;
     return if (ok) t else null;
+}
+
+/// `groups` with each group's members those it holds through groups too,
+/// each group's taken once, so no member is a group; `groups` must name
+/// only groups it has, in no cycle.
+fn flatten(arena: std.mem.Allocator, groups: exports.Groups) std.mem.Allocator.Error!exports.Groups {
+    var flat: exports.Groups = .empty;
+    var it = groups.iterator();
+    while (it.next()) |g| {
+        var members: std.ArrayList(exports.Client) = .empty;
+        var taken: std.StringHashMapUnmanaged(void) = .empty;
+        try gather(arena, groups, g.key_ptr.*, &taken, &members);
+        try flat.put(arena, g.key_ptr.*, members.items);
+    }
+    return flat;
+}
+
+fn gather(
+    arena: std.mem.Allocator,
+    groups: exports.Groups,
+    name: []const u8,
+    taken: *std.StringHashMapUnmanaged(void),
+    members: *std.ArrayList(exports.Client),
+) std.mem.Allocator.Error!void {
+    if ((try taken.getOrPut(arena, name)).found_existing) return;
+    for (groups.get(name).?) |m| switch (m) {
+        .group => |inner| try gather(arena, groups, inner, taken, members),
+        else => try members.append(arena, m),
+    };
 }
 
 /// Writes each rule of `t` as resolved, `znfsd: PATH CLIENT: writers
@@ -321,7 +359,7 @@ test "options: writers and readers only, as IDs joined by +, *, or nothing" {
     const arena = arena_state.allocator();
     var c = TestDb.context(4242);
     try testing.expectEqualSlices(u32, &.{ 0, 4294967295 }, (try parseExport(arena, "/srv:writers=0+4294967295", &c)).options.writers.list);
-    for ([_][]const u8{ "+", "1+", "1++2", "4294967296", "*+1", "art+" }) |bad| {
+    for ([_][]const u8{ "+", "1+", "1++2", "4294967296", "*+", "art+" }) |bad| {
         try testing.expectError(error.BadUids, parseExport(arena, try std.fmt.allocPrint(arena, "/srv:readers={s}", .{bad}), &c));
     }
     // The removed options, and others, are unknown.
@@ -332,6 +370,8 @@ test "options: writers and readers only, as IDs joined by +, *, or nothing" {
     const empty = (try parseExport(arena, "/srv:writers=,readers=", &c)).options;
     try testing.expectEqual(0, empty.writers.list.len);
     try testing.expectEqual(0, empty.readers.list.len);
+    // `*` among IDs is all.
+    try testing.expectEqual(exports.Uids.all, (try parseExport(arena, "/srv:writers=*+501,readers=art+*", &c)).options.writers);
     // A later word for one list replaces an earlier one.
     const o = (try parseExport(arena, "/srv:readers=1,readers=2", &c)).options;
     try testing.expectEqualSlices(u32, &.{2}, o.readers.list);
@@ -365,7 +405,8 @@ test "groups" {
     try testing.expectError(error.BadGroup, parseGroup(arena, "lab"));
     try testing.expectError(error.BadGroup, parseGroup(arena, ":10.0.0.0/8"));
     try testing.expectError(error.BadGroup, parseGroup(arena, "lab:"));
-    try testing.expectError(error.NestedGroup, parseGroup(arena, "lab:@ops"));
+    // Groups hold groups.
+    try testing.expectEqualStrings("ops", (try parseGroup(arena, "lab:@ops")).members[0].client.group);
     try testing.expectError(error.NeedsName, parseGroup(arena, "lab:hal"));
 }
 
@@ -409,6 +450,50 @@ test "the table: canonical paths, merged groups, and every bad argument named" {
         \\znfsd: {s}: no user is named skynet
         \\
     , .{ again, dir, first, missing, missing, no_group, no_user }), out.written());
+}
+
+test "groups in groups: flattened, a member naming no group named, and cycles named" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var out: Io.Writer.Allocating = .init(arena);
+    var c = TestDb.context(4242);
+    const lab = try std.fmt.allocPrint(arena, "{s}::@lab", .{dir});
+
+    // lab holds ops twice over (directly and through dev), and dev: each
+    // member once, none a group.
+    const t = (try table(arena, &.{ "lab:10.1.0.0/16,@ops,@dev", "ops:10.2.0.0/16", "dev:@ops,10.3.0.1" }, &.{lab}, &c, &out.writer)).?;
+    try testing.expectEqualStrings("", out.written());
+    const members = t.groups.get("lab").?;
+    try testing.expectEqual(3, members.len);
+    for (members) |m| try testing.expect(m == .cidr);
+    try testing.expectEqual(0, (try t.check(arena)).len);
+    const peer = try Io.net.IpAddress.parse("10.3.0.1", 0);
+    try testing.expect(t.match(dir, peer, null) != null);
+
+    // A member naming no group, and a cycle, each exit 2 naming it.
+    try testing.expectEqual(null, try table(arena, &.{ "lab:@ops", "ops:@lab", "dev:@skynet" }, &.{lab}, &c, &out.writer));
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "znfsd: --group dev:@skynet: @skynet names no group; give it with --group skynet:CLIENT[,CLIENT ...]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "groups hold one another in a cycle: ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "@lab holds @ops") != null or std.mem.indexOf(u8, text, "@ops holds @lab") != null);
+    try testing.expectEqual(2, std.mem.count(u8, text, "\n"));
+}
+
+test "no exports: an empty table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Io.Writer.Allocating = .init(arena);
+    var c = TestDb.context(4242);
+    const t = (try table(arena, &.{}, &.{}, &c, &out.writer)).?;
+    try testing.expectEqual(0, t.rules.len);
+    try testing.expectEqualStrings("", out.written());
 }
 
 test "each rule logged as resolved: defaults, names beside UIDs, all, and none" {
