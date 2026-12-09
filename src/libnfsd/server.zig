@@ -7,7 +7,6 @@ const net = Io.net;
 const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
 const quota = @import("quota.zig");
-const sys = @import("sys.zig");
 const uncancelable = @import("uncancelable.zig");
 
 const log = std.log.scoped(.libnfsd);
@@ -159,9 +158,6 @@ pub fn dispatch(programs: []const Program, ctx: Context, message: []const u8, ou
                 const protection = ctx.io.swapCancelProtection(.blocked);
                 defer _ = ctx.io.swapCancelProtection(protection);
                 const reply = program.handle(program.ptr, ctx, call, &results);
-                // Handlers return as the server, so nothing after, nor the
-                // thread's next task, runs as a caller.
-                std.debug.assert(sys.actingAsServer());
                 if (ctx.observer) |o| o.observe(o.ptr, ctx.io, .{
                     .from = ctx.from,
                     .protocol = ctx.protocol,
@@ -436,7 +432,6 @@ pub fn serveTcp(
             }
             continue;
         };
-        std.debug.assert(sys.actingAsServer());
         uncancelable.groupConcurrent(&connections, io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
             pool.leave(io, peer);
             throttled(.warn, "tcp connection: {t}").log(io, .{err});
@@ -864,7 +859,6 @@ fn serveAdmitted(
         };
         // Without a task to spare, answer before reading on.
         _ = c.in_flight.fetchAdd(1, .monotonic);
-        std.debug.assert(sys.actingAsServer());
         uncancelable.groupConcurrent(&calls, io, Connection.answer, .{ &c, slot }) catch try c.answer(slot);
     }
     // The peer is gone or misbehaved; let calls already read finish, unless

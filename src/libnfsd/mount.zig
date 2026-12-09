@@ -181,7 +181,7 @@ pub const Mount = struct {
         const m: *Mount = @ptrCast(@alignCast(ptr));
         return m.handleCall(ctx, call, results) catch |err| switch (err) {
             error.Truncated, error.TooLong, error.Invalid => .garbage_args,
-            error.WriteFailed, error.OutOfMemory, error.Canceled, error.ResumeFailed => .system_err,
+            error.WriteFailed, error.OutOfMemory, error.Canceled => .system_err,
         };
     }
 
@@ -598,7 +598,7 @@ test "dirpaths past MNTPATHLEN are GARBAGE_ARGS" {
     try testing.expectEqual(0, m.records.items.len);
 }
 
-test "MNT keeps the path of the handle it makes, and records only what it answers" {
+test "MNT keeps the path of the handle it makes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "share/sub");
@@ -617,19 +617,6 @@ test "MNT keeps the path of the handle it makes, and records only what it answer
     var args_buf: [sys.max_path + 8]u8 = undefined;
     var out: [512]u8 = undefined;
     const from = try net.IpAddress.parse("10.0.0.1", 700);
-
-    // A failure making the handle (here, acting as the caller again)
-    // leaves no record.
-    sys.fail_next_resume = true;
-    defer sys.fail_next_resume = false;
-    const programs = [_]server.Program{m.program()};
-    var buf: [sys.max_path + 64]u8 = undefined;
-    var w: Io.Writer = .fixed(&buf);
-    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = 3, .proc = @backingInt(Proc.mnt), .cred = .none, .verf = .none, .args = pathArg(&args_buf, sub) };
-    try call.encode(.init(&w));
-    const reply = server.dispatch(&programs, .{ .io = testing.io, .from = from, .protocol = .udp }, w.buffered(), &out).?;
-    try testing.expectEqual(@backingInt(rpc.AcceptStat.system_err), std.mem.readInt(u32, reply[20..24], .big));
-    try testing.expectEqual(0, m.records.items.len);
 
     // Without the kernel (no export it could search), the handle resolves
     // by the path MNT kept, as on Linux without `CAP_DAC_READ_SEARCH`.

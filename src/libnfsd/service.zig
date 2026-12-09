@@ -13,12 +13,10 @@ const uncancelable = @import("uncancelable.zig");
 pub const Ports = struct {
     nfs: u16 = 2049,
     mount: u16 = 20048,
-    stat: u16 = 32765,
-    lock: u16 = 32803,
 };
 
 /// The services whose ports programs listen on: `Ports`' fields.
-pub const Service = enum { nfs, mount, stat, lock };
+pub const Service = enum { nfs, mount };
 
 /// A program and the service whose port it listens on.
 pub const Registration = struct {
@@ -41,7 +39,7 @@ pub const Config = struct {
     /// Calls answered at once on one TCP connection.
     max_calls: usize = 16,
     /// Runs once every port is bound and registered, before any request is
-    /// served, as for dropping root.
+    /// served, as for saying it's ready.
     after_bind: ?AfterBind = null,
     /// Told of every call answered.
     observer: ?*const server.Observer = null,
@@ -373,7 +371,7 @@ test "register with an existing portmapper, serve, and unregister" {
     }};
     const config: Config = .{
         .binds = &.{loopback},
-        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .ports = .{ .nfs = 0, .mount = 0 },
         .portmap_address = pmap_udp.address,
     };
     var diag: Diagnostic = .{};
@@ -456,7 +454,7 @@ test "a refused registration undoes the others" {
     };
     const config: Config = .{
         .binds = &.{loopback},
-        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .ports = .{ .nfs = 0, .mount = 0 },
         .portmap_address = pmap_udp.address,
     };
     var diag: Diagnostic = .{};
@@ -562,7 +560,7 @@ test "no portmapper fails, as root too, unless off" {
     }};
     const config: Config = .{
         .binds = &.{loopback},
-        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .ports = .{ .nfs = 0, .mount = 0 },
         .portmap_address = silent.address,
     };
     var diag: Diagnostic = .{};
@@ -591,7 +589,7 @@ test "a port taken, over UDP or TCP, fails the start, naming it" {
     for ([_]u16{ udp.address.getPort(), tcp.socket.address.getPort() }) |taken| {
         const config: Config = .{
             .binds = &.{loopback},
-            .ports = .{ .nfs = 0, .mount = taken, .stat = 0, .lock = 0 },
+            .ports = .{ .nfs = 0, .mount = taken },
             .portmap = .off,
         };
         var diag: Diagnostic = .{};
@@ -613,7 +611,7 @@ test "canceled while probing for a portmapper, run returns Canceled" {
     }};
     const config: Config = .{
         .binds = &.{loopback},
-        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .ports = .{ .nfs = 0, .mount = 0 },
         .portmap_address = silent.address,
     };
     var diag: Diagnostic = .{};
@@ -639,7 +637,7 @@ test "an allocator swallowing a cancelation as the service starts doesn't keep i
     }};
     const config: Config = .{
         .binds = &.{.{ .ip4 = .loopback(0) }},
-        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .ports = .{ .nfs = 0, .mount = 0 },
         .portmap = .off,
     };
     var diag: Diagnostic = .{};

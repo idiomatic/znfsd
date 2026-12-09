@@ -138,28 +138,80 @@ pub const Access = struct {
     pub const execute: u32 = 0x20;
 };
 
-/// The caller's identity, after squashing.
-pub const Creds = struct {
+/// Which callers a procedure answers, by the rule covering its file: any
+/// caller the host rule admits, readers (writers too), or writers.
+pub const Class = enum { any, reader, writer };
+
+pub fn classOf(proc: Proc) Class {
+    return switch (proc) {
+        .null, .getattr, .access, .fsinfo, .fsstat, .pathconf => .any,
+        .lookup, .read, .readlink, .readdir, .readdirplus => .reader,
+        .setattr, .write, .create, .mkdir, .symlink, .mknod, .remove, .rmdir, .rename, .link, .commit => .writer,
+    };
+}
+
+extern "c" fn getgroups(size: c_int, list: [*]u32) c_int;
+
+/// This process's own identity, as the OS checks its file access, for
+/// ACCESS's answers.
+const Self = struct {
     uid: u32,
     gid: u32,
-    gids: []const u32,
+    gids_buf: [max_self_gids]u32,
+    n: usize,
 
-    /// Whether these credentials have all of `want` (bits 4, 2, 1 for read,
+    /// Groups past these count as not held, so ACCESS may deny what the
+    /// OS would allow; the operation itself is the OS's to check.
+    const max_self_gids = 64;
+
+    fn now() Self {
+        var self: Self = .{ .uid = std.c.geteuid(), .gid = std.c.getegid(), .gids_buf = undefined, .n = 0 };
+        const n = getgroups(max_self_gids, &self.gids_buf);
+        self.n = if (n > 0) @intCast(n) else 0;
+        return self;
+    }
+
+    /// Whether this process has all of `want` (bits 4, 2, 1 for read,
     /// write, execute) on a file with `attr`.
-    pub fn allows(c: Creds, attr: sys.Attr, want: u32) bool {
-        if (c.uid == 0) {
+    fn allows(self: *const Self, attr: sys.Attr, want: u32) bool {
+        if (self.uid == 0) {
             // Root may execute only what someone may.
             return want & 1 == 0 or attr.mode & 0o111 != 0 or ftype(attr.mode) == .dir;
         }
-        const bits = if (attr.uid == c.uid)
+        const bits = if (attr.uid == self.uid)
             attr.mode >> 6
-        else if (attr.gid == c.gid or std.mem.indexOfScalar(u32, c.gids, attr.gid) != null)
+        else if (attr.gid == self.gid or std.mem.indexOfScalar(u32, self.gids_buf[0..self.n], attr.gid) != null)
             attr.mode >> 3
         else
             attr.mode;
         return bits & want == want;
     }
 };
+
+/// ACCESS's bits for the client UID `uid` under `options`, on a file with
+/// `attr`: READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and
+/// DELETE too for writers, each only as `self`'s own access allows, a
+/// writer's owner override included; nothing for other callers.
+pub fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, self: *const Self) u32 {
+    if (!options.mayRead(uid)) return 0;
+    const writer = options.mayWrite(uid);
+    // The daemon opens a regular file it owns whatever the mode, for
+    // writers, as READ and WRITE allow.
+    const overrides = writer and ftype(attr.mode) == .reg and attr.uid == self.uid;
+    const can_read = overrides or self.allows(attr, 4);
+    const can_write = writer and (overrides or self.allows(attr, 2));
+    const can_exec = self.allows(attr, 1);
+    var granted: u32 = 0;
+    if (can_read) granted |= Access.read;
+    if (ftype(attr.mode) == .dir) {
+        if (can_exec) granted |= Access.lookup;
+        if (can_write) granted |= Access.modify | Access.extend | Access.delete;
+    } else {
+        if (can_write) granted |= Access.modify | Access.extend;
+        if (can_exec) granted |= Access.execute;
+    }
+    return granted;
+}
 
 /// A write verifier for `Nfs.init` that differs at each start: the real
 /// clock's nanoseconds, big-endian, so clients resend UNSTABLE writes a
@@ -176,13 +228,12 @@ pub const Nfs = struct {
     gpa: std.mem.Allocator,
     table: *const exports.Table,
     files: *Files,
-    nobody: @TypeOf(sys.nobody()),
     /// Changes whenever the server restarts, so clients know to resend
     /// unstable writes not yet committed.
     verifier: [8]u8,
 
     pub fn init(gpa: std.mem.Allocator, table: *const exports.Table, files: *Files, verifier: [8]u8) Nfs {
-        return .{ .gpa = gpa, .table = table, .files = files, .nobody = sys.nobody(), .verifier = verifier };
+        return .{ .gpa = gpa, .table = table, .files = files, .verifier = verifier };
     }
 
     /// Replaces the export table while serving. The old table must outlive
@@ -232,55 +283,6 @@ pub const Nfs = struct {
         return small_reply + count;
     }
 
-    pub const Located = struct {
-        file: @import("locks.zig").File,
-        path_buf: [sys.max_path + 1]u8,
-        path_len: usize,
-        gid_buf: [rpc.AuthSys.max_gids]u32,
-
-        pub fn path(l: *const Located) []const u8 {
-            return l.path_buf[0..l.path_len];
-        }
-    };
-
-    /// Whether an export rule covers `from`, as NLM requires of any caller.
-    pub fn admits(n: *Nfs, from: Io.net.IpAddress) bool {
-        return @atomicLoad(*const exports.Table, &n.table, .acquire).admits(from, null);
-    }
-
-    /// What NLM asks of a file. As Linux's server opens a file to lock
-    /// it, an exclusive lock needs writing (so not a read-only export), a
-    /// shared one reading, and TEST either; owners may whatever the mode.
-    pub const LockUse = enum { shared, exclusive, @"test" };
-
-    pub const Location = enum { found, stale, refused };
-
-    /// The file a handle names, if it still exists, `from` may reach it,
-    /// and `cred` (AUTH_SYS, else anon) may lock it for `use`, as for
-    /// NLM's lock requests.
-    pub fn locate(n: *Nfs, io: Io, bytes: []const u8, from: Io.net.IpAddress, cred: rpc.OpaqueAuth, use: LockUse, out: *Located) Location {
-        const h = fh.Handle.decode(bytes) catch return .stale;
-        const table = @atomicLoad(*const exports.Table, &n.table, .acquire);
-        var attr: sys.Attr = undefined;
-        const path = n.files.resolve(io, h, table, &out.path_buf, &attr) catch return .stale;
-        const match = table.match(path, from, null) orelse return .stale;
-        if (exportId(match.path) != h.export_id) return .stale;
-        const auth: ?rpc.AuthSys = if (cred.flavor == .sys) rpc.AuthSys.decode(cred.body) catch null else null;
-        const c = credsUnder(table, n.nobody, if (auth) |*a| a else null, match.rule, &out.gid_buf);
-        const owns = ftype(attr.mode) == .reg and c.uid == attr.uid;
-        const writable = !match.rule.options.read_only and (owns or c.allows(attr, 2));
-        const readable = owns or c.allows(attr, 4);
-        const may = switch (use) {
-            .exclusive => writable,
-            .shared => readable,
-            .@"test" => readable or writable,
-        };
-        if (!may) return .refused;
-        out.file = .{ .fsid = h.fsid, .inode = h.inode, .generation = h.generation };
-        out.path_len = path.len;
-        return .found;
-    }
-
     fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
         const n: *Nfs = @ptrCast(@alignCast(ptr));
         // RFC 5531 §9: a procedure the program lacks is PROC_UNAVAIL.
@@ -296,53 +298,15 @@ pub const Nfs = struct {
             .d = .init(call.args),
             .e = .init(results),
             .results = results,
-            .as_caller = sys.isRoot(),
+            .class = classOf(proc),
         };
-        defer if (r.as_caller) sys.revert();
         r.dispatch(proc) catch |err| return switch (err) {
             error.Truncated, error.TooLong, error.Invalid => .garbage_args,
-            error.WriteFailed, error.OutOfMemory, error.Canceled, error.ResumeFailed => .system_err,
+            error.WriteFailed, error.OutOfMemory, error.Canceled => .system_err,
         };
         return .success;
     }
 };
-
-fn mapOf_(table: *const exports.Table, rule: *const exports.Rule) ?exports.Map {
-    const name = rule.options.map orelse return null;
-    return table.maps.get(name);
-}
-
-/// `auth`'s credentials under `rule`'s squashing and map, keeping groups
-/// in `gid_buf`: squashed callers, and those without AUTH_SYS (null), act
-/// as the map's anon, else the host's `nobody`.
-fn credsUnder(table: *const exports.Table, nobody: @TypeOf(sys.nobody()), auth: ?*const rpc.AuthSys, rule: *const exports.Rule, gid_buf: *[rpc.AuthSys.max_gids]u32) Creds {
-    const m = mapOf_(table, rule);
-    const anon: Creds = .{
-        .uid = if (m) |x| x.anonUid() orelse nobody.uid else nobody.uid,
-        .gid = if (m) |x| x.anonGid() orelse nobody.gid else nobody.gid,
-        .gids = &.{},
-    };
-    const a = auth orelse return anon;
-    switch (rule.options.squash) {
-        .all => return anon,
-        .root => if (a.uid == 0) return anon,
-        .none => {},
-    }
-    // Squashing root squashes group 0 too: as the primary group it
-    // becomes the anon's, and from the supplementary groups it goes.
-    const squash_group = rule.options.squash == .root;
-    var n: usize = 0;
-    for (a.gids()) |g| {
-        if (squash_group and g == 0) continue;
-        gid_buf[n] = if (m) |x| x.localGid(g) else g;
-        n += 1;
-    }
-    const gid = if (squash_group and a.gid == 0)
-        anon.gid
-    else if (m) |x| x.localGid(a.gid) else a.gid;
-    const uid = if (m) |x| x.localUid(a.uid) else a.uid;
-    return .{ .uid = uid, .gid = gid, .gids = gid_buf[0..n] };
-}
 
 /// A file found from a handle: where it is, what it is, and the rule
 /// covering it.
@@ -355,30 +319,23 @@ const Found = struct {
     match: exports.Table.Match,
 };
 
-const Error = xdr.DecodeError || Io.Writer.Error || std.mem.Allocator.Error || Io.Cancelable || sys.ResumeError;
+const Error = xdr.DecodeError || Io.Writer.Error || std.mem.Allocator.Error || Io.Cancelable;
 
 const Request = struct {
     n: *Nfs,
     /// The export table when the request arrived.
     table: *const exports.Table,
-    /// The map of the rule covering the last file found, if any.
-    map: ?exports.Map = null,
     /// The device of the export root covering the last file found, if
     /// it could be read.
     root_dev: ?u64 = null,
-    /// Supplementary GIDs after mapping.
-    gid_buf: [rpc.AuthSys.max_gids]u32 = undefined,
     ctx: server.Context,
     auth: rpc.AuthSys,
     d: xdr.Decoder,
     e: xdr.Encoder,
     results: *Io.Writer,
     path_buf: [sys.max_path + 1]u8 = undefined,
-    /// Whether it acts as its caller: as root, so the OS checks access with
-    /// the caller's own credentials. Read as it arrives, as the server, so
-    /// a process that drops root needn't say so; on macOS, acting changes
-    /// the thread's effective UID.
-    as_caller: bool,
+    /// Which callers its procedure answers; `find` checks each file's rule.
+    class: Class,
 
     fn dispatch(r: *Request, proc: Proc) Error!void {
         switch (proc) {
@@ -407,15 +364,11 @@ const Request = struct {
         }
     }
 
-    /// Attributes as the client sees them: owners mapped back to its IDs,
-    /// and the fileid made unique across file systems.
+    /// Attributes as the client sees them: owners as stored, and the
+    /// fileid made unique across file systems.
     fn outward(r: *Request, a: sys.Attr) Error!Outward {
         var out = a;
         out.ino = try r.fileid(a.dev, a.ino);
-        if (r.map) |m| {
-            out.uid = m.remoteUid(a.uid);
-            out.gid = m.remoteGid(a.gid);
-        }
         return .{ .attr = out };
     }
 
@@ -443,13 +396,6 @@ const Request = struct {
         try wcc(r.e, pre, if (post) |x| try r.outward(x) else null);
     }
 
-    /// Owners a client asks to set, as host IDs.
-    fn inward(r: *const Request, s: *Sattr) void {
-        const m = r.map orelse return;
-        if (s.uid) |u| s.uid = m.localUid(u);
-        if (s.gid) |g| s.gid = m.localGid(g);
-    }
-
     fn status(r: *Request, s: Status) Error!void {
         try r.e.enumeration(s);
     }
@@ -459,13 +405,9 @@ const Request = struct {
         try r.e.boolean(false);
     }
 
-    /// The caller's credentials under `rule`'s squashing and map.
-    fn creds(r: *Request, rule: *const exports.Rule) Creds {
-        return credsUnder(r.table, r.n.nobody, &r.auth, rule, &r.gid_buf);
-    }
-
-    fn mapOf(r: *const Request, rule: *const exports.Rule) ?exports.Map {
-        return mapOf_(r.table, rule);
+    /// Whether the caller may write under `rule`: a writer.
+    fn writer(r: *const Request, rule: *const exports.Rule) bool {
+        return rule.options.mayWrite(r.auth.uid);
     }
 
     /// Decodes a handle and finds its file, keeping its path in `buf`, or
@@ -476,27 +418,22 @@ const Request = struct {
         if (!r.table.admits(r.ctx.from, null)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         var attr: sys.Attr = undefined;
-        // As the server, as the first handle was, even after acting as the
-        // caller for it (RENAME's and LINK's second): whether a file exists
-        // isn't the caller's to decide, but whether they may reach it is,
-        // when it's used.
-        const caller = sys.pause();
-        const resolved = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr);
-        try sys.@"resume"(caller);
-        const path = resolved catch |err| switch (err) {
+        const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
             error.Stale => return .{ .failed = .stale },
-            error.Canceled, error.ResumeFailed => |e| return e,
+            error.Canceled => |e| return e,
         };
         const match = r.table.match(path, r.ctx.from, null) orelse return .{ .failed = .acces };
         // A path now in another export (moved on the server) isn't where
         // the handle was given; its rules aren't the handle's.
         if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
-        r.map = r.mapOf(match.rule);
+        // The rule's UID lists, by the procedure's class.
+        const allowed = switch (r.class) {
+            .any => true,
+            .reader => match.rule.options.mayRead(r.auth.uid),
+            .writer => match.rule.options.mayWrite(r.auth.uid),
+        };
+        if (!allowed) return .{ .failed = .acces };
         r.root_dev = rootDev(match.path);
-        if (r.as_caller) {
-            const c = r.creds(match.rule);
-            if (sys.become(.{ .uid = c.uid, .gid = c.gid, .gids = c.gids }) != .SUCCESS) return .{ .failed = .serverfault };
-        }
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
     }
 
@@ -526,7 +463,6 @@ const Request = struct {
             }
         }.f;
         if (ftype(dir.attr.mode) != .dir) return fail(r, .notdir, dir.attr);
-        if (!r.creds(dir.match.rule).allows(dir.attr, 1)) return fail(r, .acces, dir.attr);
         if (name.len > max_name) return fail(r, .nametoolong, dir.attr);
         if (!validName(name) and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) return fail(r, .noent, dir.attr);
 
@@ -568,26 +504,9 @@ const Request = struct {
             },
         };
         const wanted = try r.d.u32_();
-        const c = r.creds(f.match.rule);
-        // Owners may read and write their files whatever the mode, as READ
-        // and WRITE allow, but for read-only exports, which don't override.
-        const owns_file = ftype(f.attr.mode) == .reg and c.uid == f.attr.uid and !f.match.rule.options.read_only;
-        const can_read = owns_file or c.allows(f.attr, 4);
-        const can_write = owns_file or c.allows(f.attr, 2);
-        const can_exec = c.allows(f.attr, 1);
-        var granted: u32 = 0;
-        if (can_read) granted |= Access.read;
-        if (ftype(f.attr.mode) == .dir) {
-            if (can_exec) granted |= Access.lookup;
-            if (can_write) granted |= Access.modify | Access.extend | Access.delete;
-        } else {
-            if (can_write) granted |= Access.modify | Access.extend;
-            if (can_exec) granted |= Access.execute;
-        }
-        if (f.match.rule.options.read_only) granted &= ~(Access.modify | Access.extend | Access.delete);
         try r.status(.ok);
         try r.postOp(f.attr);
-        try r.e.u32_(granted & wanted);
+        try r.e.u32_(accessFor(f.match.rule.options, r.auth.uid, f.attr, &Self.now()) & wanted);
     }
 
     fn readlink(r: *Request) Error!void {
@@ -623,10 +542,10 @@ const Request = struct {
                 return r.postOp(null);
             },
         };
-        const fail = switch (ftype(f.attr.mode)) {
-            .reg => if (r.creds(f.match.rule).allows(f.attr, 4) or r.creds(f.match.rule).uid == f.attr.uid) null else Status.acces,
-            .dir => Status.isdir,
-            else => Status.inval,
+        const fail: ?Status = switch (ftype(f.attr.mode)) {
+            .reg => null,
+            .dir => .isdir,
+            else => .inval,
         };
         if (fail) |s| {
             try r.status(s);
@@ -644,12 +563,11 @@ const Request = struct {
         var got: usize = 0;
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
-        // The owner override changes the mode, briefly: not on read-only
-        // exports.
-        var e = if (f.match.rule.options.read_only)
-            sys.openVerified(f.path, .{}, f.handle.inode, &fd, &now)
+        // The owner override changes the mode, briefly: for writers only.
+        var e = if (r.writer(f.match.rule))
+            try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &now)
         else
-            try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &now);
+            sys.openVerified(f.path, .{}, f.handle.inode, &fd, &now);
         if (e == .SUCCESS) {
             e = sys.readFd(fd, offset, data, &got);
             sys.closeFd(fd);
@@ -822,8 +740,6 @@ const Request = struct {
         std.mem.writeInt(u32, verf[4..8], dir.attr.mtime.nsec, .big);
         const fail: ?Status = if (ftype(dir.attr.mode) != .dir)
             .notdir
-        else if (!r.creds(dir.match.rule).allows(dir.attr, 4))
-            .acces
         else if (maxcount < 256)
             .toosmall
         else if (cookie != 0 and !verifierMatches(verf, sent_verf))
@@ -940,40 +856,29 @@ const Request = struct {
                 return r.emptyWcc();
             },
         };
-        var mapped = s;
-        r.inward(&mapped);
-        const st = try r.applySattr(f, mapped, guard);
+        const st = try r.applySattr(f, s, guard);
         var post: sys.Attr = undefined;
         const have_post = sys.lstatSafe(f.path, &post) == .SUCCESS;
         try r.status(st);
         try r.wccData(f.attr, if (have_post) post else null);
     }
 
-    /// Checks and applies `s` to `f`'s file.
-    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) (Io.Cancelable || sys.ResumeError)!Status {
-        if (f.match.rule.options.read_only) return .rofs;
+    /// Checks and applies `s` to `f`'s file, as the daemon: the OS checks
+    /// its own access. Owners are never changed: one other than the file's
+    /// is PERM, and the file's own is nothing to do, so `cp -p` works
+    /// where they match.
+    fn applySattr(r: *Request, f: Found, s: Sattr, guard: ?sys.Timespec) Io.Cancelable!Status {
         if (guard) |g| if (g.sec != f.attr.ctime.sec or g.nsec != f.attr.ctime.nsec) return .not_sync;
-        const c = r.creds(f.match.rule);
-        const owner = c.uid == 0 or c.uid == f.attr.uid;
-        if ((s.mode != null or s.uid != null or s.gid != null) and !owner) return .perm;
-        if (s.uid) |uid| if (uid != f.attr.uid and c.uid != 0) return .perm;
-        if (s.gid) |gid| if (gid != f.attr.gid and c.uid != 0 and gid != c.gid and std.mem.indexOfScalar(u32, c.gids, gid) == null) return .perm;
-        if (s.size != null) {
-            switch (ftype(f.attr.mode)) {
-                .reg => {},
-                .dir => return .isdir,
-                else => return .inval,
-            }
-            if (!owner and !c.allows(f.attr, 2)) return .acces;
-        }
-        if (s.atime == .at or s.mtime == .at) {
-            if (!owner) return .perm;
-        } else if (s.atime == .now or s.mtime == .now) {
-            if (!owner and !c.allows(f.attr, 2)) return .acces;
-        }
+        if (s.uid) |uid| if (uid != f.attr.uid) return .perm;
+        if (s.gid) |gid| if (gid != f.attr.gid) return .perm;
+        if (s.size != null) switch (ftype(f.attr.mode)) {
+            .reg => {},
+            .dir => return .isdir,
+            else => return .inval,
+        };
 
         const kind = ftype(f.attr.mode);
-        const more = s.mode != null or s.uid != null or s.gid != null or s.atime != .omit or s.mtime != .omit;
+        const more = s.mode != null or s.atime != .omit or s.mtime != .omit;
         // Only truncation needs the file open; the rest goes through its
         // directory, which works whatever the file's own mode.
         if (s.size) |size| {
@@ -996,10 +901,6 @@ const Request = struct {
             const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, f.handle.inode, mode & 0o7777);
             if (e != .SUCCESS) return .fromErrno(e);
         };
-        if (s.uid != null or s.gid != null) {
-            const e = sys.chownIn(parent.fd, parent.name, s.uid, s.gid);
-            if (e != .SUCCESS) return .fromErrno(e);
-        }
         if (s.atime != .omit or s.mtime != .omit) {
             const e = sys.setTimesIn(parent.fd, parent.name, s.atime, s.mtime);
             if (e != .SUCCESS) return .fromErrno(e);
@@ -1010,12 +911,11 @@ const Request = struct {
     }
 
     /// Flushes `f`'s changed attributes to stable storage. A file is opened
-    /// as COMMIT opens it, the owner override included; a directory as the
-    /// caller, else, lacking read permission, as the server, as only its
-    /// sync needs it open. What can't be opened (links, devices, and FIFOs,
-    /// unsafe to open, or what the server can't read either) is flushed
-    /// through `parent`'s file system.
-    fn syncChanged(io: Io, f: Found, kind: Ftype, parent: sys.Fd) (Io.Cancelable || sys.ResumeError)!sys.E {
+    /// as COMMIT opens it, the owner override included (SETATTR's callers
+    /// are writers). What can't be opened (links, devices, and FIFOs,
+    /// unsafe to open, or what the daemon can't read) is flushed through
+    /// `parent`'s file system.
+    fn syncChanged(io: Io, f: Found, kind: Ftype, parent: sys.Fd) Io.Cancelable!sys.E {
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
         var e: sys.E = undefined;
@@ -1025,35 +925,13 @@ const Request = struct {
                 // A program running (`TXTBSY`) can't be opened for writing.
                 if (e == .ACCES or e == .TXTBSY) e = try sys.openOwned(io, f.path, .{}, f.handle.inode, &fd, &now);
             },
-            .dir => {
-                e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
-                if (e == .ACCES) {
-                    const caller = sys.pause();
-                    e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now);
-                    sys.@"resume"(caller) catch |err| {
-                        if (e == .SUCCESS) sys.closeFd(fd);
-                        return err;
-                    };
-                }
-            },
-            else => return syncFileSystemOf(parent),
+            .dir => e = sys.openVerified(f.path, .{ .DIRECTORY = true }, f.handle.inode, &fd, &now),
+            else => return sys.syncFileSystem(parent),
         }
-        if (e == .ACCES or e == .PERM) return syncFileSystemOf(parent);
+        if (e == .ACCES or e == .PERM) return sys.syncFileSystem(parent);
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
         return sys.sync(fd);
-    }
-
-    /// Flushes the file system holding the directory `parent` as the
-    /// caller, else, lacking read permission there (Linux), as the server,
-    /// as only the flush needs it open.
-    fn syncFileSystemOf(parent: sys.Fd) sys.ResumeError!sys.E {
-        const e = sys.syncFileSystem(parent);
-        if (e != .ACCES) return e;
-        const caller = sys.pause();
-        const again = sys.syncFileSystem(parent);
-        try sys.@"resume"(caller);
-        return again;
     }
 
     const Parent = struct {
@@ -1096,13 +974,8 @@ const Request = struct {
                 return r.emptyWcc();
             },
         };
-        const c = r.creds(f.match.rule);
-        const fail: ?Status = if (f.match.rule.options.read_only)
-            .rofs
-        else switch (ftype(f.attr.mode)) {
-            // Owners may write files they made read-only, as local programs can
-            // through a descriptor opened before the change.
-            .reg => if (c.allows(f.attr, 2) or c.uid == f.attr.uid) null else .acces,
+        const fail: ?Status = switch (ftype(f.attr.mode)) {
+            .reg => null,
             .dir => .isdir,
             else => .inval,
         };
@@ -1143,19 +1016,13 @@ const Request = struct {
             },
         };
         // The whole file, whatever the range: fsync has no finer grain.
-        // Writers may lack read permission, so open for writing first; on
-        // read-only exports, only for reading, and without the owner
-        // override, which changes the mode.
+        // The daemon may lack read permission, so open for writing first.
         var e: sys.E = .SUCCESS;
         if (ftype(f.attr.mode) == .reg) {
             var fd: sys.Fd = undefined;
             var post: sys.Attr = undefined;
-            if (f.match.rule.options.read_only) {
-                e = sys.openVerified(f.path, .{}, f.handle.inode, &fd, &post);
-            } else {
-                e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
-                if (e == .ACCES or e == .TXTBSY) e = try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &post);
-            }
+            e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
+            if (e == .ACCES or e == .TXTBSY) e = try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &post);
             if (e == .SUCCESS) {
                 e = sys.sync(fd);
                 sys.closeFd(fd);
@@ -1192,17 +1059,11 @@ const Request = struct {
         }
 
         /// Flushes the directory's entries to stable storage, as RFC 1813
-        /// asks of every change before its reply: as the caller, else,
-        /// lacking read permission (Linux), as the server, as only the
-        /// sync needs it, and failing that through its file system.
-        fn sync(w: *const Where) sys.ResumeError!sys.E {
+        /// asks of every change before its reply, else, lacking read
+        /// permission there (Linux), through its file system.
+        fn sync(w: *const Where) sys.E {
             const e = sys.syncDir(w.fd);
-            if (e != .ACCES) return e;
-            const caller = sys.pause();
-            var again = sys.syncDir(w.fd);
-            if (again == .ACCES) again = sys.syncFileSystem(w.fd);
-            try sys.@"resume"(caller);
-            return again;
+            return if (e == .ACCES) sys.syncFileSystem(w.fd) else e;
         }
     };
 
@@ -1226,13 +1087,11 @@ const Request = struct {
             }
         }.f;
         if (ftype(dir.attr.mode) != .dir) return fail(.notdir, dir.attr);
-        if (dir.match.rule.options.read_only) return fail(.rofs, dir.attr);
-        if (!r.creds(dir.match.rule).allows(dir.attr, 3)) return fail(.acces, dir.attr);
         if (name.len > max_name) return fail(.nametoolong, dir.attr);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return fail(.exist, dir.attr);
         if (!validName(name)) return fail(.inval, dir.attr);
         var now: sys.Attr = undefined;
-        // For lookups only, so a directory the caller may write and search
+        // For lookups only, so a directory the daemon may write and search
         // but not list (0300) serves, as with Linux's server.
         const e = sys.openDirVerified(dir.path, dir.handle.inode, &w.fd, &now);
         if (e != .SUCCESS) return fail(.fromErrno(e), dir.attr);
@@ -1243,19 +1102,10 @@ const Request = struct {
         return .{ .ok = w.* };
     }
 
-    /// Sets any mode asked for exactly, without the umask, and any owner
-    /// asked for. Acting as the caller, a new entry is already theirs; on
-    /// macOS, whose new entries take their directory's group, the caller's
-    /// group is set too, where the host allows it.
-    fn settle(r: *Request, w: *const Where, s: Sattr, kind: Ftype) sys.E {
-        if (s.mode) |mode| if (kind != .lnk) {
-            const e = sys.chmodIn(w.fd, w.name, mode & 0o7777);
-            if (e != .SUCCESS) return e;
-        };
-        if (s.uid != null or s.gid != null) return sys.chownIn(w.fd, w.name, s.uid, s.gid);
-        if (r.as_caller and builtin.os.tag.isDarwin()) {
-            _ = sys.chownIn(w.fd, w.name, null, r.creds(w.dir.match.rule).gid);
-        }
+    /// Sets any mode asked for exactly, without the umask. A new entry
+    /// belongs to the daemon's user, whatever owner was asked for.
+    fn settle(w: *const Where, s: Sattr, kind: Ftype) sys.E {
+        if (s.mode) |mode| if (kind != .lnk) return sys.chmodIn(w.fd, w.name, mode & 0o7777);
         return .SUCCESS;
     }
 
@@ -1288,32 +1138,26 @@ const Request = struct {
     fn create(r: *Request) Error!void {
         var w: Where = undefined;
         const result = try r.where(&w);
-        var how = try CreateHow.decode(&r.d);
+        const how = try CreateHow.decode(&r.d);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
         }
         defer w.close();
         switch (how) {
-            .unchecked => |*s| {
-                r.inward(s);
-                const e = try r.createNew(&w, s.*);
+            .unchecked => |s| {
+                const e = createNew(&w, s);
                 return r.made(&w, if (e == .EXIST) try r.truncateExisting(&w, s.size) else e);
             },
-            .guarded => |*s| {
-                r.inward(s);
-                return r.made(&w, try r.createNew(&w, s.*));
-            },
+            .guarded => |s| return r.made(&w, createNew(&w, s)),
             .exclusive => |verf| return r.createExclusive(&w, verf),
         }
     }
 
     /// Truncates the existing regular file UNCHECKED names to `size`, if
-    /// given; the rest of its attributes stay, as with Linux's server, so
-    /// a non-owner's CREATE isn't refused for want of changing them.
-    /// Truncating needs write permission or ownership, as WRITE does;
-    /// unprivileged, nothing else checks it.
-    fn truncateExisting(r: *Request, w: *const Where, size: ?u64) (Io.Cancelable || sys.ResumeError)!sys.E {
+    /// given, as WRITE would, the owner override included; the rest of its
+    /// attributes stay, as with Linux's server.
+    fn truncateExisting(r: *Request, w: *const Where, size: ?u64) Io.Cancelable!sys.E {
         var existing: sys.Attr = undefined;
         var e = sys.statAt(w.fd, w.name, &existing);
         if (e != .SUCCESS) return e;
@@ -1324,8 +1168,6 @@ const Request = struct {
             else => return .INVAL,
         }
         const to = size orelse return .SUCCESS;
-        const c = r.creds(w.dir.match.rule);
-        if (!c.allows(existing, 2) and c.uid != existing.uid) return .ACCES;
         var buf: [sys.max_path + 1]u8 = undefined;
         const path = w.path(&buf) orelse return .NAMETOOLONG;
         var fd: sys.Fd = undefined;
@@ -1339,21 +1181,21 @@ const Request = struct {
 
     /// Creates a new regular file, applies `s`, and flushes the file and
     /// its directory.
-    fn createNew(r: *Request, w: *const Where, s: Sattr) sys.ResumeError!sys.E {
+    fn createNew(w: *const Where, s: Sattr) sys.E {
         var fd: sys.Fd = undefined;
         var e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
         if (e != .SUCCESS) return e;
-        e = r.settleFile(w, fd, s);
+        e = settleFile(w, fd, s);
         if (e == .SUCCESS) e = sys.sync(fd);
         sys.closeFd(fd);
-        return if (e == .SUCCESS) try w.sync() else e;
+        return if (e == .SUCCESS) w.sync() else e;
     }
 
     /// Applies `s` to the regular file just created at `fd`.
-    fn settleFile(r: *Request, w: *const Where, fd: sys.Fd, s: Sattr) sys.E {
+    fn settleFile(w: *const Where, fd: sys.Fd, s: Sattr) sys.E {
         var e: sys.E = .SUCCESS;
         if (s.size) |size| e = sys.truncateFd(fd, size);
-        if (e == .SUCCESS) e = r.settle(w, s, .reg);
+        if (e == .SUCCESS) e = settle(w, s, .reg);
         if (e == .SUCCESS and (s.atime != .omit or s.mtime != .omit)) e = sys.setTimesFd(fd, s.atime, s.mtime);
         return e;
     }
@@ -1373,15 +1215,15 @@ const Request = struct {
             if (sys.statAt(w.fd, w.name, &existing) == .SUCCESS and
                 existing.atime.sec == atime.sec and existing.mtime.sec == mtime.sec)
             {
-                return r.made(w, try w.sync());
+                return r.made(w, w.sync());
             }
         }
         if (e == .SUCCESS) {
             e = sys.setTimesFd(fd, .{ .at = atime }, .{ .at = mtime });
-            if (e == .SUCCESS) e = r.settle(w, .{}, .reg);
+            if (e == .SUCCESS) e = settle(w, .{}, .reg);
             if (e == .SUCCESS) e = sys.sync(fd);
             sys.closeFd(fd);
-            if (e == .SUCCESS) e = try w.sync();
+            if (e == .SUCCESS) e = w.sync();
         }
         return r.made(w, e);
     }
@@ -1389,31 +1231,30 @@ const Request = struct {
     fn mkdir(r: *Request) Error!void {
         var w: Where = undefined;
         const result = try r.where(&w);
-        var s = try decodeSattr(&r.d);
+        const s = try decodeSattr(&r.d);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
         }
         defer w.close();
-        r.inward(&s);
-        // Made readable by its owner (the caller) until `settle` sets the
+        // Made readable by its owner (the daemon) until `settle` sets the
         // mode asked for, so it opens to be flushed whatever that mode is.
         var e = sys.mkdirIn(w.fd, w.name, if (s.mode) |m| m | 0o700 else 0o755);
         if (e != .SUCCESS) return r.made(&w, e);
         var fd: sys.Fd = undefined;
         e = sys.openDirIn(w.fd, w.name, &fd);
         if (e != .SUCCESS) return r.made(&w, e);
-        e = r.settle(&w, s, .dir);
+        e = settle(&w, s, .dir);
         if (e == .SUCCESS) e = sys.sync(fd);
         sys.closeFd(fd);
-        if (e == .SUCCESS) e = try w.sync();
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
     fn symlink(r: *Request) Error!void {
         var w: Where = undefined;
         const result = try r.where(&w);
-        var s = try decodeSattr(&r.d);
+        const s = try decodeSattr(&r.d);
         // Any length decodes, so a target too long for the host is
         // NAMETOOLONG, not garbage.
         const t = try r.d.string(any_length);
@@ -1422,14 +1263,13 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
-        r.inward(&s);
         if (t.len > sys.max_path) return r.made(&w, .NAMETOOLONG);
         var target_buf: [sys.max_path + 1]u8 = undefined;
         const target = copyZ(&target_buf, t);
         var e = sys.symlinkIn(target, w.fd, w.name);
-        if (e == .SUCCESS) e = r.settle(&w, s, .lnk);
+        if (e == .SUCCESS) e = settle(&w, s, .lnk);
         // A link can't be opened to flush; the directory's sync carries it.
-        if (e == .SUCCESS) e = try w.sync();
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
@@ -1458,7 +1298,6 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
-        r.inward(&s);
         const k = kind orelse {
             try r.status(.badtype);
             return r.wccData(w.dir.attr, w.post());
@@ -1471,10 +1310,10 @@ const Request = struct {
             .reg, .dir, .lnk => unreachable,
         };
         var e = sys.mknodIn(w.fd, w.name, format | ((s.mode orelse 0o644) & 0o7777), sys.makeDev(major, minor));
-        if (e == .SUCCESS) e = r.settle(&w, s, k);
+        if (e == .SUCCESS) e = settle(&w, s, k);
         // Opening a device or FIFO can have effects, so the directory's
         // sync carries the new node.
-        if (e == .SUCCESS) e = try w.sync();
+        if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
     }
 
@@ -1487,14 +1326,9 @@ const Request = struct {
         return r.created(w);
     }
 
-    /// Whether a sticky directory stops `c` removing or renaming `target`.
-    fn sticky(dir: sys.Attr, target: sys.Attr, c: Creds) bool {
-        return dir.mode & posix.S.ISVTX != 0 and c.uid != 0 and c.uid != dir.uid and c.uid != target.uid;
-    }
-
     /// `e`, or once a change to `w`'s directory succeeded, its sync's.
-    fn synced(w: *const Where, e: sys.E) sys.ResumeError!sys.E {
-        return if (e == .SUCCESS) try w.sync() else e;
+    fn synced(w: *const Where, e: sys.E) sys.E {
+        return if (e == .SUCCESS) w.sync() else e;
     }
 
     fn remove(r: *Request) Error!void {
@@ -1510,10 +1344,8 @@ const Request = struct {
             .fromErrno(e)
         else if (ftype(target.mode) == .dir)
             .isdir
-        else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
-            .acces
         else
-            .fromErrno(try synced(&w, sys.unlinkIn(w.fd, w.name)));
+            .fromErrno(synced(&w, sys.unlinkIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1537,10 +1369,8 @@ const Request = struct {
             .notdir
         else if (r.table.holdsRoot(w.name, target))
             .acces
-        else if (sticky(w.dir.attr, target, r.creds(w.dir.match.rule)))
-            .acces
         else
-            .fromErrno(try synced(&w, sys.rmdirIn(w.fd, w.name)));
+            .fromErrno(synced(&w, sys.rmdirIn(w.fd, w.name)));
         try r.status(st);
         try r.wccData(w.dir.attr, w.post());
     }
@@ -1563,7 +1393,6 @@ const Request = struct {
         defer from.close();
         defer to.close();
 
-        const c = r.creds(from.dir.match.rule);
         var source: sys.Attr = undefined;
         var existing: sys.Attr = undefined;
         var e = sys.statAt(from.fd, from.name, &source);
@@ -1575,8 +1404,6 @@ const Request = struct {
         else if (r.table.holdsRoot(from.name, source) or
             r.table.takesRootsPlace(to.dir.attr, to.name, if (have_existing) existing else null))
             // As Linux answers for a root that's a mount point.
-            .acces
-        else if (sticky(from.dir.attr, source, c) or (have_existing and sticky(to.dir.attr, existing, c)))
             .acces
         else st: {
             e = sys.renameIn(from.fd, from.name, to.fd, to.name);
@@ -1594,8 +1421,8 @@ const Request = struct {
                     try r.n.files.remember(r.ctx.io, h, new);
             };
             // Both directories, the target's only when it's another.
-            e = try from.sync();
-            if (e == .SUCCESS and (from.dir.attr.dev != to.dir.attr.dev or from.dir.attr.ino != to.dir.attr.ino)) e = try to.sync();
+            e = from.sync();
+            if (e == .SUCCESS and (from.dir.attr.dev != to.dir.attr.dev or from.dir.attr.ino != to.dir.attr.ino)) e = to.sync();
             st = .fromErrno(e);
         }
         try r.status(st);
@@ -1643,7 +1470,7 @@ const Request = struct {
                 // a FIFO, or unreadable, none safely opened to flush its
                 // link count, which a journaling file system commits with
                 // the entry (inferred).
-                st = .fromErrno(try synced(&w, sys.linkIn(parent.fd, parent.name, w.fd, w.name)));
+                st = .fromErrno(synced(&w, sys.linkIn(parent.fd, parent.name, w.fd, w.name)));
                 sys.closeFd(parent.fd);
             }
         }
@@ -1818,8 +1645,8 @@ const Fixture = struct {
         var buf: [sys.max_path]u8 = undefined;
         const n = try f.tmp.dir.realPath(io, &buf);
         f.root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
-        // Root's calls aren't squashed, so they reach the test directory.
-        f.rules = .{.{ .path = f.root, .client = .any, .options = .{ .squash = if (sys.isRoot()) .none else .root } }};
+        // Every caller writes, unless a test says otherwise.
+        f.rules = .{.{ .path = f.root, .client = .any, .options = .{ .writers = .all } }};
         f.table = .{ .rules = &f.rules };
         f.files = .init(testing.allocator);
         f.nfs = .init(testing.allocator, &f.table, &f.files, "znfsd-t\x00".*);
@@ -2041,7 +1868,7 @@ test "a file reached through two exports keeps each one's rules" {
     try f.tmp.dir.hardLink("share/hal", f.tmp.dir, "other/hal", io, .{});
     var other_buf: [sys.max_path]u8 = undefined;
     const other = try std.fmt.bufPrint(&other_buf, "{s}/other", .{std.fs.path.dirname(f.root).?});
-    const rules = [_]exports.Rule{ f.rules[0], .{ .path = other, .client = .any, .options = .{ .read_only = true, .squash = f.rules[0].options.squash } } };
+    const rules = [_]exports.Rule{ f.rules[0], .{ .path = other, .client = .any, .options = .{} } };
     f.table.rules = &rules;
 
     const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
@@ -2063,14 +1890,14 @@ test "a file reached through two exports keeps each one's rules" {
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
 }
 
-test "read-only exports change no modes to open for owners" {
+test "the owner override is for writers only" {
     // Root may open anything without changing modes.
     if (sys.isRoot()) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const io = testing.io;
-    f.rules[0].options.read_only = true;
+    f.rules[0].options.writers = .{ .list = &.{} };
     const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
     try f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o000), .{});
     defer f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o644), .{}) catch {};
@@ -2079,23 +1906,37 @@ test "read-only exports change no modes to open for owners" {
     try e.u64_(0);
     try e.u32_(4);
     _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.read), a.bytes()));
-    e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(0);
-    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.commit), a.bytes()));
-    // ACCESS doesn't promise the owner a read either.
+    // ACCESS doesn't promise a reader a read either.
     e = a.start(hal);
     try e.u32_(Access.read);
     var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.access), a.bytes()));
     if (try d.boolean()) _ = try d.fixedOpaque(84);
     try testing.expectEqual(0, try d.u32_());
+    // The mode is as it was.
+    var attr: sys.Attr = undefined;
+    var z: [sys.max_path + 1]u8 = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{f.root}, 0), &attr));
+    try testing.expectEqual(0, attr.mode & 0o7777);
 
-    // Read-write, the owner may.
-    f.rules[0].options.read_only = false;
+    // A writer reads and writes the daemon's file, by the override.
+    f.rules[0].options.writers = .{ .list = &.{f.uid} };
     e = a.start(hal);
     try e.u64_(0);
     try e.u32_(4);
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.read), a.bytes()));
+    e = a.start(hal);
+    try e.u64_(0);
+    try e.u32_(1);
+    try e.enumeration(StableHow.file_sync);
+    try e.opaque_("i");
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+    e = a.start(hal);
+    try e.u32_(Access.read | Access.modify);
+    d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.access), a.bytes()));
+    if (try d.boolean()) _ = try d.fixedOpaque(84);
+    try testing.expectEqual(Access.read | Access.modify, try d.u32_());
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{f.root}, 0), &attr));
+    try testing.expectEqual(0, attr.mode & 0o7777);
 }
 
 test "hosts no rule covers get ACCES for any handle, stale or not" {
@@ -2338,45 +2179,6 @@ test "procedures past COMMIT are PROC_UNAVAIL" {
         try testing.expectEqual(@backingInt(rpc.AcceptStat.proc_unavail), std.mem.readInt(u32, reply[20..24], .big));
         try testing.expectEqual(24, reply.len);
     }
-}
-
-test "a request that can't act as its caller again fails" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    const root = try f.rootHandle();
-    var a: Args = .{};
-    const e = a.start(root);
-    try e.string("hal");
-    // Learning the file system's ID anew pauses, then resumes.
-    f.files.volumes.ids.clearRetainingCapacity();
-    sys.fail_next_resume = true;
-    defer sys.fail_next_resume = false;
-    const reply = try f.callWhole(f.nfs.program(), @backingInt(Proc.lookup), a.bytes());
-    try testing.expectEqual(@backingInt(rpc.AcceptStat.system_err), std.mem.readInt(u32, reply[20..24], .big));
-    try testing.expect(!sys.fail_next_resume);
-    try testing.expect(sys.actingAsServer());
-    // The next succeeds, from the cache.
-    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.lookup), a.bytes()));
-}
-
-test "a server that drops root after init serves as itself, not as its callers" {
-    // Only this thread drops, by the raw call, keeping root as its saved
-    // UID to come back; the C library's would drop every thread for good.
-    if (builtin.os.tag != .linux or !sys.isRoot()) return error.SkipZigTest;
-    const linux = std.os.linux;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    const root = try f.rootHandle();
-    const keep = std.math.maxInt(u32);
-    try testing.expectEqual(.SUCCESS, linux.errno(linux.setresuid(keep, 65534, 0)));
-    defer _ = linux.setresuid(keep, 0, keep);
-    try testing.expect(!sys.isRoot());
-    // Before, `Nfs.root` kept from `init` made it act as its caller,
-    // which without root fails: SERVERFAULT.
-    try testing.expectEqual(.ok, try f.getattr(root));
-    try testing.expect(sys.actingAsServer());
 }
 
 test "the start verifier is the real clock's time" {
@@ -2805,7 +2607,8 @@ test "SETATTR, LINK, and the owner override need only search permission on the d
     sys.sync_log = .{};
     defer sys.sync_log = .{};
 
-    // The owner writes the file it made unreadable, by the owner override.
+    // A writer writes the daemon's file it made unreadable, by the owner
+    // override.
     var a: Args = .{};
     var e = a.start(file);
     try e.u64_(0);
@@ -2877,17 +2680,9 @@ test "directory changes need only write and search permission on the directory" 
     defer f.deinit();
     const io = testing.io;
     const nfs = f.nfs.program();
+    // Root reads any directory.
+    if (sys.isRoot()) return error.SkipZigTest;
     try f.tmp.dir.createDirPath(io, "share/w");
-    if (sys.isRoot()) {
-        // Root reads any directory, so act as a caller who can't.
-        var buf: [sys.max_path + 1]u8 = undefined;
-        for ([_][]const u8{ "", "/w" }) |sub| {
-            const z = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.root, sub }, 0);
-            try testing.expectEqual(sys.E.SUCCESS, sys.chownIn(std.c.AT.FDCWD, z, 1000, 1000));
-        }
-        f.uid = 1000;
-        f.gid = 1000;
-    }
     const root = try f.rootHandle();
     const w = (try f.lookup(root, "w")).ok;
     // Its owner may add and remove entries but not list them.
@@ -2902,7 +2697,7 @@ test "directory changes need only write and search permission on the directory" 
     try e.u32_(0); // UNCHECKED
     try sattrMode(e, 0o644);
     const file = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
-    // The directory's sync went through, as the caller can't open it to read.
+    // The directory's sync went through, as the daemon can't open it to read.
     try testing.expect(sys.sync_log.count >= 2);
     e = a.start(w);
     try e.string("d");
@@ -2967,49 +2762,47 @@ test "CREATE UNCHECKED over an existing file applies only the size" {
     try testing.expectEqual(3, attr.size);
 }
 
-test "CREATE UNCHECKED truncates only what the caller may write" {
+test "CREATE UNCHECKED truncates for writers, by the owner override" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const root = try f.rootHandle();
     var a: Args = .{};
-    // A file only its owner may change, in a directory anyone may change.
-    const root_path = try testing.allocator.dupeSentinel(u8, f.root, 0);
-    defer testing.allocator.free(root_path);
     const hal_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{f.root}, 0);
     defer testing.allocator.free(hal_path);
-    for ([_]struct { [:0]const u8, u32 }{ .{ root_path, 0o777 }, .{ hal_path, 0o444 } }) |p| {
-        var fd: sys.Fd = undefined;
-        try testing.expectEqual(sys.E.SUCCESS, sys.openSafe(p[0], .{}, 0, &fd));
-        try testing.expectEqual(sys.E.SUCCESS, sys.chmodFd(fd, p[1]));
-        sys.closeFd(fd);
-    }
-    const hal = (try f.lookup(root, "hal")).ok;
-    // Another user; unprivileged, the server is the owner, so only
-    // libnfsd's own checks stand in the way.
-    f.uid = 4242;
-    f.gid = 4242;
+    var fd: sys.Fd = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.openSafe(hal_path, .{}, 0, &fd));
+    try testing.expectEqual(sys.E.SUCCESS, sys.chmodFd(fd, 0o444));
+    sys.closeFd(fd);
+    const writer = f.uid;
+    f.rules[0].options.writers = .{ .list = &.{writer} };
 
-    var e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(1);
-    try e.u32_(2); // FILE_SYNC
-    try e.opaque_("x");
-    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
-
-    e = a.start(root);
-    try e.string("hal");
-    try e.u32_(0); // UNCHECKED
-    for (0..3) |_| try e.boolean(false); // mode, uid, gid
-    try e.boolean(true);
-    try e.u64_(0);
-    try e.u32_(0); // atime: don't change
-    try e.u32_(0); // mtime: don't change
-    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
-
+    const create = struct {
+        fn args(b: *Args, dir: [fh.size]u8, size: u64) ![]const u8 {
+            const e = b.start(dir);
+            try e.string("hal");
+            try e.u32_(0); // UNCHECKED
+            for (0..3) |_| try e.boolean(false); // mode, uid, gid
+            try e.boolean(true);
+            try e.u64_(size);
+            try e.u32_(0); // atime: don't change
+            try e.u32_(0); // mtime: don't change
+            return b.bytes();
+        }
+    }.args;
+    // Another client UID, a reader only, may not.
+    f.uid = writer +% 1;
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.create), try create(&a, root, 0)));
     var attr: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &attr));
     try testing.expectEqual(16, attr.size);
+
+    // The writer truncates the daemon's read-only file, its mode kept.
+    f.uid = writer;
+    _ = try createdHandle(try f.call(f.nfs.program(), @backingInt(Proc.create), try create(&a, root, 3)));
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &attr));
+    try testing.expectEqual(3, attr.size);
+    try testing.expectEqual(0o444, attr.mode & 0o7777);
 }
 
 test "link targets as long as the host allows, and no longer" {
@@ -3041,177 +2834,76 @@ test "link targets as long as the host allows, and no longer" {
     try testing.expectEqualStrings(target, try d.string(sys.max_path));
 }
 
-test "maps translate callers and owners" {
+test "SETATTR changes no owner: another is PERM, the file's own nothing" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const me = std.c.getuid();
-    const entries = [_]exports.MapEntry{
-        .{ .local = .{ .uid = me }, .remote = .{ .uid = 1000 } },
-        .{ .local = .{ .uid = 65534 }, .remote = null },
-    };
-    try f.table.maps.put(testing.allocator, "m", .{ .entries = &entries });
-    defer f.table.maps.deinit(testing.allocator);
-    f.rules[0].options.map = "m";
-    f.uid = 1000;
-    const root = try f.rootHandle();
-    var a: Args = .{};
-
-    // Client UID 1000 acts as the test user: it may create here, and sees
-    // the new file as its own.
-    var e = a.start(root);
-    try e.string("art");
-    try e.u32_(0);
-    try sattrMode(e, 0o644);
-    var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
-    try testing.expect(try d.boolean());
-    _ = try d.opaque_(64);
-    try testing.expect(try d.boolean());
-    _ = try d.fixedOpaque(12); // type, mode, nlink
-    try testing.expectEqual(1000, try d.u32_());
-    var attr: sys.Attr = undefined;
-    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/art", .{f.root}, 0);
-    defer testing.allocator.free(path);
-    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
-    try testing.expectEqual(me, attr.uid);
-
-    // An unmapped client acts as the anon, who may not.
-    f.uid = 4242;
-    e = a.start(root);
-    try e.string("skynet");
-    try e.u32_(0);
-    try sattrMode(e, null);
-    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
-}
-
-/// How many attribute sets in `results` show owner 4000:4001.
-fn mappedOwners(results: []const u8) usize {
-    const want = "\x00\x00\x0f\xa0\x00\x00\x0f\xa1";
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i + want.len <= results.len) : (i += 4) {
-        if (std.mem.eql(u8, results[i..][0..want.len], want)) count += 1;
-    }
-    return count;
-}
-
-test "every reply maps owners, failures too" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    // The client sees the files' owner, whoever runs the tests, as 4000:4001.
-    var root_attr: sys.Attr = undefined;
-    var root_buf: [sys.max_path + 1]u8 = undefined;
-    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(copyZ(&root_buf, f.root), &root_attr));
-    const entries = [_]exports.MapEntry{.{
-        .local = .{ .uid = root_attr.uid, .gid = root_attr.gid },
-        .remote = .{ .uid = 4000, .gid = 4001 },
-    }};
-    try f.table.maps.put(testing.allocator, "m", .{ .entries = &entries });
-    defer f.table.maps.deinit(testing.allocator);
-    f.rules[0].options.map = "m";
-    f.uid = 4000;
-    f.gid = 4001;
-    const nfs = f.nfs.program();
     const root = try f.rootHandle();
     const hal = (try f.lookup(root, "hal")).ok;
-    const link = (try f.lookup(root, "link")).ok;
-    var a: Args = .{};
+    const hal_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{f.root}, 0);
+    defer testing.allocator.free(hal_path);
+    var before: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &before));
 
-    const Case = struct { proc: Proc, sets: usize };
-    const check = struct {
-        fn run(fx: *Fixture, p: server.Program, c: Case, args: []const u8) !void {
-            const got = mappedOwners(try fx.call(p, @backingInt(c.proc), args));
-            if (got != c.sets) {
-                std.debug.print("{t}: {d} mapped attribute sets, want {d}\n", .{ c.proc, got, c.sets });
-                return error.TestUnexpectedResult;
-            }
+    const set = struct {
+        fn args(b: *Args, h: [fh.size]u8, uid: ?u32, gid: ?u32) ![]const u8 {
+            const e = b.start(h);
+            try e.boolean(true); // mode
+            try e.u32_(0o600);
+            try e.boolean(uid != null);
+            if (uid) |u| try e.u32_(u);
+            try e.boolean(gid != null);
+            if (gid) |g| try e.u32_(g);
+            try e.boolean(false); // size
+            try e.u32_(0); // atime: don't change
+            try e.u32_(0); // mtime: don't change
+            try e.boolean(false); // guard
+            return b.bytes();
         }
-    }.run;
-
-    _ = a.start(root);
-    try check(&f, nfs, .{ .proc = .getattr, .sets = 1 }, a.bytes());
-    for ([_]struct { [fh.size]u8, []const u8, usize }{
-        .{ root, "hal", 2 },
-        .{ root, "skynet", 1 }, // missing: the directory's attributes
-        .{ hal, "x", 1 }, // not a directory
-    }) |l| {
-        var e = a.start(l[0]);
-        try e.string(l[1]);
-        try check(&f, nfs, .{ .proc = .lookup, .sets = l[2] }, a.bytes());
+    }.args;
+    var a: Args = .{};
+    // Another owner or group, root's too: PERM, and nothing changes, not
+    // even the mode asked for with it.
+    for ([_]struct { ?u32, ?u32 }{
+        .{ before.uid +% 1, null },
+        .{ null, before.gid +% 1 },
+        .{ before.uid +% 1, before.gid },
+        .{ 0, 0 },
+    }) |c| {
+        if (c[0] == before.uid and c[1] == before.gid) continue;
+        _ = try expectStatus(.perm, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, c[0], c[1])));
+        var now: sys.Attr = undefined;
+        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &now));
+        try testing.expectEqual(before.mode, now.mode);
     }
-    var e = a.start(hal);
-    try e.u32_(0x3f);
-    try check(&f, nfs, .{ .proc = .access, .sets = 1 }, a.bytes());
-    _ = a.start(link);
-    try check(&f, nfs, .{ .proc = .readlink, .sets = 1 }, a.bytes());
-    e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(4);
-    try check(&f, nfs, .{ .proc = .read, .sets = 1 }, a.bytes());
-    e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(1);
-    try e.u32_(0);
-    try e.opaque_("I");
-    try check(&f, nfs, .{ .proc = .write, .sets = 1 }, a.bytes());
-    e = a.start(hal);
-    try sattrMode(e, null);
-    try e.boolean(false);
-    try check(&f, nfs, .{ .proc = .setattr, .sets = 1 }, a.bytes());
-    e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(0);
-    try check(&f, nfs, .{ .proc = .commit, .sets = 1 }, a.bytes());
+    // The file's own, as `cp -p` sends it: the mode changes, the owner
+    // stays.
+    _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.setattr), try set(&a, hal, before.uid, before.gid)));
+    var after: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(hal_path, &after));
+    try testing.expectEqual(0o600, after.mode & 0o7777);
+    try testing.expectEqual(before.uid, after.uid);
+    try testing.expectEqual(before.gid, after.gid);
 
-    // CREATE, then again GUARDED (exists: the directory's wcc).
-    for ([_]struct { u32, usize }{ .{ 0, 2 }, .{ 1, 1 } }) |c| {
-        e = a.start(root);
-        try e.string("art");
-        try e.u32_(c[0]);
-        try sattrMode(e, null);
-        try check(&f, nfs, .{ .proc = .create, .sets = c[1] }, a.bytes());
-    }
-    e = a.start(root);
-    try e.string("box");
-    try sattrMode(e, null);
-    try check(&f, nfs, .{ .proc = .mkdir, .sets = 2 }, a.bytes());
-    e = a.start(root);
-    try e.string("soft");
-    try sattrMode(e, null);
-    try e.string("hal");
-    try check(&f, nfs, .{ .proc = .symlink, .sets = 2 }, a.bytes());
-    e = a.start(hal);
-    try e.opaque_(&root);
-    try e.string("hard");
-    try check(&f, nfs, .{ .proc = .link, .sets = 2 }, a.bytes());
-    e = a.start(root);
+    // New files belong to the daemon, whatever owner CREATE asks for.
+    const e = a.start(root);
     try e.string("art");
-    try e.opaque_(&root);
-    try e.string("art2");
-    try check(&f, nfs, .{ .proc = .rename, .sets = 2 }, a.bytes());
-    for ([_]struct { Proc, []const u8 }{ .{ .remove, "skynet" }, .{ .remove, "hard" }, .{ .rmdir, "box" } }) |c| {
-        e = a.start(root);
-        try e.string(c[1]);
-        try check(&f, nfs, .{ .proc = c[0], .sets = 1 }, a.bytes());
-    }
-
-    e = a.start(root);
-    try e.u64_(0);
-    try e.fixedOpaque(&@as([8]u8, @splat(0)));
-    try e.u32_(8192);
-    try check(&f, nfs, .{ .proc = .readdir, .sets = 1 }, a.bytes());
-    e = a.start(root);
-    try e.u64_(0);
-    try e.fixedOpaque(&@as([8]u8, @splat(0)));
-    try e.u32_(8192);
-    try e.u32_(32768);
-    // The directory, then hal, dir, link, art2, and soft.
-    try check(&f, nfs, .{ .proc = .readdirplus, .sets = 6 }, a.bytes());
-    for ([_]Proc{ .fsstat, .fsinfo, .pathconf }) |p| {
-        _ = a.start(root);
-        try check(&f, nfs, .{ .proc = p, .sets = 1 }, a.bytes());
-    }
+    try e.u32_(0); // UNCHECKED
+    try e.boolean(true);
+    try e.u32_(0o640);
+    try e.boolean(true);
+    try e.u32_(before.uid +% 1);
+    try e.boolean(true);
+    try e.u32_(before.gid +% 1);
+    try e.boolean(false); // size
+    try e.u32_(0);
+    try e.u32_(0);
+    _ = try createdHandle(try f.call(f.nfs.program(), @backingInt(Proc.create), a.bytes()));
+    const art_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/art", .{f.root}, 0);
+    defer testing.allocator.free(art_path);
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(art_path, &after));
+    try testing.expectEqual(std.c.geteuid(), after.uid);
+    try testing.expectEqual(0o640, after.mode & 0o7777);
 }
 
 test "FSINFO offers 1 MiB transfers, preferring 64 KiB writes" {
@@ -3259,72 +2951,204 @@ test "fileids stay inodes on the export root's file system, and differ elsewhere
     try testing.expectEqual(2, try r.fileid(6, 2));
 }
 
-test "read-only exports refuse writes" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    f.rules[0].options.read_only = true;
-    const root = try f.rootHandle();
-    var a: Args = .{};
-    var e = a.start(root);
-    try e.string("hal");
-    _ = try expectStatus(.rofs, try f.call(f.nfs.program(), @backingInt(Proc.remove), a.bytes()));
-    const hal = (try f.lookup(root, "hal")).ok;
-    e = a.start(hal);
-    try e.u64_(0);
-    try e.u32_(1);
-    try e.u32_(2);
-    try e.opaque_("x");
-    _ = try expectStatus(.rofs, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
-}
-
 test "WRITE replies carry post-op attributes but no pre-op ones, written or refused" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const root = try f.rootHandle();
     const hal = (try f.lookup(root, "hal")).ok;
+    const dir = (try f.lookup(root, "dir")).ok;
     var a: Args = .{};
-    for ([_]bool{ false, true }) |read_only| {
-        f.rules[0].options.read_only = read_only;
-        const e = a.start(hal);
+    // A file written, and a directory refused.
+    for ([_]struct { [fh.size]u8, Status, Ftype }{ .{ hal, .ok, .reg }, .{ dir, .isdir, .dir } }) |c| {
+        const e = a.start(c[0]);
         try e.u64_(0);
         try e.u32_(1);
         try e.u32_(2); // FILE_SYNC
         try e.opaque_("x");
-        var d = try expectStatus(if (read_only) .rofs else .ok, try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
+        var d = try expectStatus(c[1], try f.call(f.nfs.program(), @backingInt(Proc.write), a.bytes()));
         try testing.expect(!try d.boolean());
         try testing.expect(try d.boolean());
-        try testing.expectEqual(@backingInt(Ftype.reg), try d.u32_());
+        try testing.expectEqual(@backingInt(c[2]), try d.u32_());
         _ = try d.fixedOpaque(80);
-        if (!read_only) try testing.expectEqual(1, try d.u32_());
+        if (c[1] == .ok) try testing.expectEqual(1, try d.u32_());
     }
 }
 
-test "access follows mode bits, squashing, and read-only exports" {
-    const attr: sys.Attr = .{
-        .dev = 1,
-        .ino = 2,
-        .mode = posix.S.IFREG | 0o640,
-        .nlink = 1,
-        .uid = 501,
-        .gid = 20,
-        .rdev = 0,
-        .size = 0,
-        .blocks = 0,
-        .atime = .{ .sec = 0, .nsec = 0 },
-        .mtime = .{ .sec = 0, .nsec = 0 },
-        .ctime = .{ .sec = 0, .nsec = 0 },
-        .gen = 0,
+test "procedures answer by class: any admitted caller, readers, or writers" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    const hal = (try f.lookup(root, "hal")).ok;
+    const link = (try f.lookup(root, "link")).ok;
+    const writer: u32 = 501;
+    const reader: u32 = 2001;
+    const stranger: u32 = 4242;
+    f.rules[0].options = .{ .writers = .{ .list = &.{writer} }, .readers = .{ .list = &.{reader} } };
+
+    const Call = struct { proc: Proc, class: Class };
+    const calls = [_]Call{
+        .{ .proc = .getattr, .class = .any },
+        .{ .proc = .access, .class = .any },
+        .{ .proc = .fsstat, .class = .any },
+        .{ .proc = .fsinfo, .class = .any },
+        .{ .proc = .pathconf, .class = .any },
+        .{ .proc = .lookup, .class = .reader },
+        .{ .proc = .read, .class = .reader },
+        .{ .proc = .readlink, .class = .reader },
+        .{ .proc = .readdir, .class = .reader },
+        .{ .proc = .readdirplus, .class = .reader },
+        .{ .proc = .setattr, .class = .writer },
+        .{ .proc = .write, .class = .writer },
+        .{ .proc = .create, .class = .writer },
+        .{ .proc = .mkdir, .class = .writer },
+        .{ .proc = .symlink, .class = .writer },
+        .{ .proc = .mknod, .class = .writer },
+        .{ .proc = .link, .class = .writer },
+        .{ .proc = .rename, .class = .writer },
+        .{ .proc = .remove, .class = .writer },
+        .{ .proc = .rmdir, .class = .writer },
+        .{ .proc = .commit, .class = .writer },
     };
-    const owner: Creds = .{ .uid = 501, .gid = 20, .gids = &.{} };
-    const member: Creds = .{ .uid = 502, .gid = 99, .gids = &.{20} };
-    const other: Creds = .{ .uid = 666, .gid = 666, .gids = &.{} };
-    const root: Creds = .{ .uid = 0, .gid = 0, .gids = &.{} };
-    try testing.expect(owner.allows(attr, 6));
-    try testing.expect(member.allows(attr, 4) and !member.allows(attr, 2));
-    try testing.expect(!other.allows(attr, 4));
-    try testing.expect(root.allows(attr, 6) and !root.allows(attr, 1));
+    // Every procedure but NULL is listed.
+    try testing.expectEqual(@typeInfo(Proc).@"enum".field_names.len - 1, calls.len);
+    for (calls) |c| try testing.expectEqual(c.class, classOf(c.proc));
+
+    for ([_]u32{ stranger, reader, writer }) |uid| {
+        f.uid = uid;
+        for (calls) |c| {
+            var a: Args = .{};
+            // Arguments with which each succeeds, given its class.
+            const e = a.start(switch (c.proc) {
+                .read, .write, .setattr, .commit, .link => hal,
+                .readlink => link,
+                else => root,
+            });
+            switch (c.proc) {
+                .null, .getattr, .fsstat, .fsinfo, .pathconf, .readlink => {},
+                .access => try e.u32_(0x3f),
+                .lookup => try e.string("hal"),
+                .read, .commit => {
+                    try e.u64_(0);
+                    try e.u32_(4);
+                },
+                .readdir, .readdirplus => {
+                    try e.u64_(0);
+                    try e.fixedOpaque(&@as([8]u8, @splat(0)));
+                    if (c.proc == .readdirplus) try e.u32_(8192);
+                    try e.u32_(8192);
+                },
+                .setattr => {
+                    try sattrMode(e, 0o644);
+                    try e.boolean(false);
+                },
+                .write => {
+                    try e.u64_(0);
+                    try e.u32_(1);
+                    try e.enumeration(StableHow.file_sync);
+                    try e.opaque_("I");
+                },
+                .create => {
+                    try e.string("c");
+                    try e.u32_(0);
+                    try sattrMode(e, null);
+                },
+                .mkdir => {
+                    try e.string("d");
+                    try sattrMode(e, null);
+                },
+                .symlink => {
+                    try e.string("s");
+                    try sattrMode(e, null);
+                    try e.string("hal");
+                },
+                .mknod => {
+                    try e.string("p");
+                    try e.enumeration(Ftype.fifo);
+                    try sattrMode(e, 0o644);
+                },
+                .link => {
+                    try e.opaque_(&root);
+                    try e.string("h");
+                },
+                .rename => {
+                    try e.string("c");
+                    try e.opaque_(&root);
+                    try e.string("c2");
+                },
+                // What the writer made above.
+                .remove => try e.string("c2"),
+                .rmdir => try e.string("d"),
+            }
+            const allowed = switch (c.class) {
+                .any => true,
+                .reader => uid != stranger,
+                .writer => uid == writer,
+            };
+            var d: xdr.Decoder = .init(try f.call(f.nfs.program(), @backingInt(c.proc), a.bytes()));
+            const got = try d.enumeration(Status);
+            if (got != if (allowed) Status.ok else .acces) {
+                std.debug.print("{t} as {d}: {t}\n", .{ c.proc, uid, got });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "ACCESS grants by UID list, as far as the daemon's own access goes" {
+    // A daemon neither root nor in the files' group, so mode bits decide.
+    var self: Self = .{ .uid = 600, .gid = 77, .gids_buf = undefined, .n = 0 };
+    const attr = struct {
+        fn of(mode: u32, uid: u32) sys.Attr {
+            return .{
+                .dev = 1,
+                .ino = 2,
+                .mode = mode,
+                .nlink = 1,
+                .uid = uid,
+                .gid = 20,
+                .rdev = 0,
+                .size = 0,
+                .blocks = 0,
+                .atime = .{ .sec = 0, .nsec = 0 },
+                .mtime = .{ .sec = 0, .nsec = 0 },
+                .ctime = .{ .sec = 0, .nsec = 0 },
+                .gen = 0,
+            };
+        }
+    }.of;
+    const options: exports.Options = .{ .writers = .{ .list = &.{501} }, .readers = .{ .list = &.{2001} } };
+    const file = attr(posix.S.IFREG | 0o755, 600);
+    const dir = attr(posix.S.IFDIR | 0o755, 600);
+
+    // Others get nothing; readers read, look up, and execute; writers
+    // modify, extend, and delete too.
+    try testing.expectEqual(0, accessFor(options, 4242, file, &self));
+    try testing.expectEqual(0, accessFor(options, 4242, dir, &self));
+    try testing.expectEqual(Access.read | Access.execute, accessFor(options, 2001, file, &self));
+    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 2001, dir, &self));
+    try testing.expectEqual(Access.read | Access.modify | Access.extend | Access.execute, accessFor(options, 501, file, &self));
+    try testing.expectEqual(Access.read | Access.lookup | Access.modify | Access.extend | Access.delete, accessFor(options, 501, dir, &self));
+
+    // The daemon's own access limits them: a file it can't execute, a
+    // directory it can't write, and another's file it can only read.
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 600), &self));
+    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 501, attr(posix.S.IFDIR | 0o555, 600), &self));
+    try testing.expectEqual(Access.read, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 601), &self));
+    // The owner override: a writer may read and write the daemon's own
+    // file whatever its mode; a reader may not.
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG, 600), &self));
+    try testing.expectEqual(0, accessFor(options, 2001, attr(posix.S.IFREG, 600), &self));
+    // The daemon's groups count.
+    const grouped = attr(posix.S.IFREG | 0o040, 601);
+    try testing.expectEqual(0, accessFor(options, 2001, grouped, &self));
+    self.gids_buf[0] = 20;
+    self.n = 1;
+    try testing.expectEqual(Access.read, accessFor(options, 2001, grouped, &self));
+    // Root executes only what someone may.
+    self.uid = 0;
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o600, 501), &self));
 }
 
 /// Calls RENAME, or LINK when `from` is a file's handle and `from_name`
@@ -3464,37 +3288,28 @@ test "case-variant names reach a nested export only under its rule" {
     try testing.expectEqual(Status.ok, try mntStatus(&f, on_disk));
 }
 
-test "RENAME's and LINK's second handle is found as the server, then refused as the caller" {
-    if (!sys.isRoot()) return error.SkipZigTest;
+test "RENAME's and LINK's second handle needs a writer under its own rule" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const io = testing.io;
-    try f.tmp.dir.createDirPath(io, "share/p/x");
-    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/mine", .data = "" });
-    var buf: [sys.max_path + 1]u8 = undefined;
-    for ([_][]const u8{ "", "/p", "/p/x", "/mine" }) |s| {
-        const z = try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ f.root, s }, 0);
-        try testing.expectEqual(sys.E.SUCCESS, sys.chownIn(std.c.AT.FDCWD, z, 1000, 1000));
-    }
+    try f.tmp.dir.createDirPath(io, "share/ro");
+    const ro_path = try std.fmt.allocPrint(testing.allocator, "{s}/ro", .{f.root});
+    defer testing.allocator.free(ro_path);
+    var rules = [_]exports.Rule{
+        f.rules[0],
+        // A nested export every UID reads and none writes.
+        .{ .path = ro_path, .client = .any, .options = .{} },
+    };
+    f.table = .{ .rules = &rules };
     const root = try f.rootHandle();
-    const x = (try f.lookup((try f.lookup(root, "p")).ok, "x")).ok;
-    // The caller can't pass through p to reach x.
-    try f.tmp.dir.setFilePermissions(io, "share/p", .fromMode(0), .{});
-    f.uid = 1000;
-    f.gid = 1000;
-    const nfs = f.nfs.program();
-    var a: Args = .{};
-    var e = a.start(root);
-    try e.string("mine");
-    try e.opaque_(&x);
-    try e.string("mine");
-    _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.rename), a.bytes()));
-    const mine = (try f.lookup(root, "mine")).ok;
-    e = a.start(mine);
-    try e.opaque_(&x);
-    try e.string("again");
-    _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+    const ro = (try f.lookup(root, "ro")).ok;
+    const hal = (try f.lookup(root, "hal")).ok;
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "hal", ro, "hal"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .link, hal, null, ro, "hal"));
+    // Within the writable export, both work.
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .link, hal, null, root, "hard"));
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "hard", root, "soft"));
 }
 
 test "a handle made up for a case-variant nested export's file finds it only under its rule" {
@@ -3649,7 +3464,7 @@ test "a connection the embedder accepted carries MOUNT and NFS" {
     const n = try tmp.dir.realPath(io, &buf);
     const root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
     defer testing.allocator.free(root);
-    const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{ .squash = .none } }};
+    const rules = [_]exports.Rule{.{ .path = root, .client = .any, .options = .{ .writers = .all } }};
     const table: exports.Table = .{ .rules = &rules };
     var files: Files = .init(testing.allocator);
     defer files.deinit();

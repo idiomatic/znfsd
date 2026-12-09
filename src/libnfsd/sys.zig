@@ -157,9 +157,8 @@ fn fromStat(st: c.Stat) Attr {
         .atime = .from(st.atime()),
         .mtime = .from(st.mtime()),
         .ctime = .from(st.ctime()),
-        // macOS reports `st_gen` only to root, so a root server acting as
-        // a caller would read 0 where it read the generation as itself;
-        // APFS and HFS+ never reuse inode numbers, so it adds nothing.
+        // macOS reports `st_gen` only to root, and APFS and HFS+ never
+        // reuse inode numbers, so it adds nothing.
         .gen = 0,
     };
 }
@@ -446,7 +445,7 @@ pub fn chmodIn(dir: Fd, name: [*:0]const u8, mode: u32) E {
 /// so none restores a mode another set briefly as the file's own: one per
 /// stripe of files, by device and inode, so an open that blocks (a hung
 /// network or FUSE file system) holds up only the files sharing its
-/// stripe. Taken as the server.
+/// stripe.
 var override_mutexes: [override_stripes]std.Io.Mutex = @splat(.init);
 const override_stripes = 64;
 
@@ -459,14 +458,13 @@ fn overrideMutex(dev: u64, ino: u64) *std.Io.Mutex {
 }
 
 /// Opens like `openVerified`, but when refused for want of permission on a
-/// file the effective user owns (the caller being acted as, else this
-/// process), briefly grants the owner read and write to open it, as a local
-/// owner could: an owner may always change a file's mode, and a file stays
-/// usable once open. Linux's kernel server calls this the owner override.
-pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) (std.Io.Cancelable || ResumeError)!E {
+/// file this process's user owns, briefly grants the owner read and write
+/// to open it, as a local owner could: an owner may always change a file's
+/// mode, and a file stays usable once open. Linux's kernel server calls this the owner override.
+pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) std.Io.Cancelable!E {
     const e = openVerified(path, flags, ino, fd, attr);
     if (e != .ACCES) return e;
-    const owner = if (acting) |a| a.uid else c.geteuid();
+    const owner = c.geteuid();
     const full = std.mem.span(path);
     const dir_path = std.fs.path.dirname(full) orelse return e;
     const base = std.fs.path.basename(full);
@@ -483,7 +481,7 @@ pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd,
     var found: Attr = undefined;
     if (statAt(dir, name, &found) != .SUCCESS or found.ino != ino) return .STALE;
     const m = overrideMutex(found.dev, ino);
-    try lockAsServer(m, io);
+    try m.lock(io);
     defer m.unlock(io);
     var before: Attr = undefined;
     if (statAt(dir, name, &before) != .SUCCESS or before.ino != ino or before.dev != found.dev) return .STALE;
@@ -509,13 +507,13 @@ pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd,
 /// `chmodIn` of the file `ino`, never during an owner override of it,
 /// which would restore the mode it read before this change; `STALE` if
 /// `name` names another file.
-pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, ino: u64, mode: u32) (std.Io.Cancelable || ResumeError)!E {
+pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, ino: u64, mode: u32) std.Io.Cancelable!E {
     var found: Attr = undefined;
     const se = statAt(dir, name, &found);
     if (se != .SUCCESS) return se;
     if (found.ino != ino) return .STALE;
     const m = overrideMutex(found.dev, ino);
-    try lockAsServer(m, io);
+    try m.lock(io);
     defer m.unlock(io);
     var now: Attr = undefined;
     if (statAt(dir, name, &now) != .SUCCESS or now.ino != ino or now.dev != found.dev) return .STALE;
@@ -591,210 +589,6 @@ pub fn makeDev(major: u32, minor: u32) u64 {
     if (builtin.os.tag.isDarwin()) return (@as(u64, major) << 24) | (minor & 0xffffff);
     return (@as(u64, major & 0xfff) << 8) | (@as(u64, major & ~@as(u32, 0xfff)) << 32) |
         (minor & 0xff) | (@as(u64, minor & ~@as(u32, 0xff)) << 12);
-}
-
-/// A caller's identity, for acting as them in file-system calls.
-pub const Identity = struct {
-    uid: u32,
-    gid: u32,
-    /// Supplementary groups; on macOS, the host's own membership for `uid`
-    /// applies instead.
-    gids: []const u32 = &.{},
-};
-
-const max_groups = 32;
-
-/// An identity acted as, its groups held by value.
-pub const Acting = struct {
-    uid: u32,
-    gid: u32,
-    gids: [max_groups]u32,
-    n: u8,
-
-    fn identity(a: *const Acting) Identity {
-        return .{ .uid = a.uid, .gid = a.gid, .gids = a.gids[0..a.n] };
-    }
-};
-
-/// The identity this thread is acting as, if any; per thread. Identity
-/// belongs to the OS thread, not the task, so an `Io` must run a task
-/// acting as a caller on one thread, and nothing else on it meanwhile:
-/// libnfsd waits on nothing while acting but as the server (see `pause`).
-threadlocal var acting: ?Acting = null;
-
-/// Whether this thread acts as the server itself; tasks are started only
-/// then, so none inherits a caller's identity (threads would, on Linux).
-pub fn actingAsServer() bool {
-    return acting == null;
-}
-
-/// Linux's NGROUPS_MAX, the most supplementary groups a thread can have.
-const ngroups_max = 65536;
-
-/// The server's supplementary groups, all of them, restored after acting as
-/// a caller; untouched pages cost nothing.
-var server_groups: [if (builtin.os.tag == .linux) ngroups_max else 0]u32 = undefined;
-var server_groups_len: usize = 0;
-var server_groups_state: std.atomic.Value(enum(u8) { unsaved, saving, saved }) = .init(.unsaved);
-
-fn saveServerGroups() void {
-    if (server_groups_state.load(.acquire) == .saved) return;
-    if (server_groups_state.cmpxchgStrong(.unsaved, .saving, .acquire, .acquire) == null) {
-        const n = std.os.linux.getgroups(server_groups.len, &server_groups);
-        server_groups_len = if (std.os.linux.errno(n) == .SUCCESS) n else 0;
-        server_groups_state.store(.saved, .release);
-        return;
-    }
-    while (server_groups_state.load(.acquire) != .saved) std.atomic.spinLoopHint();
-}
-
-extern "c" fn pthread_setugid_np(uid: c.uid_t, gid: c.gid_t) c_int;
-/// KAUTH_UID_NONE and KAUTH_GID_NONE: back to the process's identity.
-const kauth_none: u32 = std.math.maxInt(u32) - 100;
-
-/// Makes this thread's file-system calls act as `id`, until `revert`.
-/// Only root can; per thread, so other requests are unaffected.
-pub fn become(id: Identity) E {
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        saveServerGroups();
-        // From another identity, regain the capabilities setgroups needs.
-        const re = raiseCapabilities();
-        if (re != .SUCCESS) return restoreLinux(re);
-        const n = @min(id.gids.len, max_groups);
-        const rc = linux.syscall2(.setgroups, n, @intFromPtr(id.gids.ptr));
-        if (linux.errno(rc) != .SUCCESS) return restoreLinux(linux.errno(rc));
-        // setfsuid and setfsgid report the previous ID, never an error, so
-        // a second call checks the first took. A failure after the first
-        // change restores the server's own identity, so no thread is left
-        // half-changed.
-        _ = linux.syscall1(.setfsgid, id.gid);
-        if (linux.syscall1(.setfsgid, id.gid) != id.gid) return restoreLinux(.PERM);
-        _ = linux.syscall1(.setfsuid, id.uid);
-        if (linux.syscall1(.setfsuid, id.uid) != id.uid) return restoreLinux(.PERM);
-        // setfsuid drops only the file-system capabilities; the rest (quota
-        // and reserved blocks, among others) go too, last, as setgroups
-        // needs CAP_SETGID. Acting as root keeps them, as root on the host.
-        if (id.uid != 0) {
-            const e = dropCapabilities();
-            if (e != .SUCCESS) return restoreLinux(e);
-        }
-    } else if (builtin.os.tag.isDarwin()) {
-        // From another identity, return to the process's first.
-        if (acting != null) _ = pthread_setugid_np(kauth_none, kauth_none);
-        if (pthread_setugid_np(id.uid, id.gid) != 0) return errno();
-    } else return .NOSYS;
-    var saved: Acting = .{ .uid = id.uid, .gid = id.gid, .gids = undefined, .n = @intCast(@min(id.gids.len, max_groups)) };
-    @memcpy(saved.gids[0..saved.n], id.gids[0..saved.n]);
-    acting = saved;
-    return .SUCCESS;
-}
-
-/// Puts this thread's Linux identity back to the server's, returning `e`:
-/// its capabilities come back first, and its file-system IDs follow its
-/// effective ones again.
-fn restoreLinux(e: E) E {
-    const linux = std.os.linux;
-    _ = raiseCapabilities();
-    _ = linux.syscall1(.setfsuid, linux.geteuid());
-    _ = linux.syscall1(.setfsgid, linux.getegid());
-    _ = linux.syscall2(.setgroups, server_groups_len, @intFromPtr(&server_groups));
-    return e;
-}
-
-/// Linux's capability sets, in version 3's two 32-bit words.
-const CapHeader = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
-const CapData = [2]extern struct { effective: u32, permitted: u32, inheritable: u32 };
-
-/// This thread's capabilities; pid 0 names the calling thread.
-fn capabilities(data: *CapData) E {
-    var header: CapHeader = .{};
-    return std.os.linux.errno(std.os.linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(data)));
-}
-
-fn setCapabilities(data: *const CapData) E {
-    var header: CapHeader = .{};
-    return std.os.linux.errno(std.os.linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(data)));
-}
-
-/// This thread's effective capabilities before `dropCapabilities`, until
-/// `raiseCapabilities` restores them.
-threadlocal var dropped_effective: ?[2]u32 = null;
-
-/// Clears this thread's effective capabilities, keeping them permitted.
-fn dropCapabilities() E {
-    var data: CapData = undefined;
-    const e = capabilities(&data);
-    if (e != .SUCCESS) return e;
-    const effective: [2]u32 = .{ data[0].effective, data[1].effective };
-    for (&data) |*d| d.effective = 0;
-    const se = setCapabilities(&data);
-    if (se == .SUCCESS) dropped_effective = effective;
-    return se;
-}
-
-/// Restores the effective capabilities `dropCapabilities` cleared, if any.
-fn raiseCapabilities() E {
-    const effective = dropped_effective orelse return .SUCCESS;
-    var data: CapData = undefined;
-    const e = capabilities(&data);
-    if (e != .SUCCESS) return e;
-    for (&data, effective) |*d, eff| d.effective = eff;
-    const se = setCapabilities(&data);
-    if (se == .SUCCESS) dropped_effective = null;
-    return se;
-}
-
-/// Returns this thread to the server's own identity.
-pub fn revert() void {
-    if (acting == null) return;
-    if (builtin.os.tag == .linux) {
-        _ = restoreLinux(.SUCCESS);
-    } else if (builtin.os.tag.isDarwin()) {
-        _ = pthread_setugid_np(kauth_none, kauth_none);
-    }
-    acting = null;
-}
-
-/// Suspends acting as a caller, for the server's own files
-/// or for waiting, returning what to `resume`, by value, as the task may
-/// resume on another thread.
-pub fn pause() ?Acting {
-    const a = acting orelse return null;
-    revert();
-    return a;
-}
-
-pub const ResumeError = error{ResumeFailed};
-
-/// In tests, makes this thread's next `resume` fail, as when the OS
-/// refuses the caller's identity, even when nothing was paused.
-pub threadlocal var fail_next_resume = false;
-
-/// Acts as the paused caller again. On failure the thread is left as the
-/// server, so the request must go no further: callers return the error.
-pub fn @"resume"(paused: ?Acting) ResumeError!void {
-    if (builtin.is_test and fail_next_resume) {
-        fail_next_resume = false;
-        return error.ResumeFailed;
-    }
-    if (paused) |*a| if (become(a.identity()) != .SUCCESS) return error.ResumeFailed;
-}
-
-/// Locks `m`. A thread acting as a caller waits for it as the server, so
-/// an `Io` that runs another task on this thread meanwhile, or moves this
-/// one to another, runs nothing as the wrong identity.
-pub fn lockAsServer(m: *std.Io.Mutex, io: std.Io) (std.Io.Cancelable || ResumeError)!void {
-    if (m.tryLock()) return;
-    const caller = pause();
-    m.lock(io) catch |err| {
-        @"resume"(caller) catch {};
-        return err;
-    };
-    @"resume"(caller) catch |err| {
-        m.unlock(io);
-        return err;
-    };
 }
 
 pub fn isRoot() bool {
@@ -934,12 +728,6 @@ pub const DirReader = struct {
         return .{ .ino = ent.ino, .name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0) };
     }
 };
-
-/// The user and group IDs of `nobody`, for squashing.
-pub fn nobody() struct { uid: u32, gid: u32 } {
-    if (c.getpwnam("nobody")) |pw| return .{ .uid = pw.uid, .gid = pw.gid };
-    return .{ .uid = 65534, .gid = 65534 };
-}
 
 /// The most bytes of a kernel file handle a handle of ours carries.
 pub const max_kernel_handle = 36;
@@ -1373,70 +1161,6 @@ test "safe stats and link reads refuse links before the last component" {
     try testing.expectEqual(E.LOOP, fsStat(path, &s));
 }
 
-test "act as another user, then revert" {
-    if (!isRoot()) return error.SkipZigTest;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [max_path]u8 = undefined;
-    const root = buf[0..try tmp.dir.realPath(io, &buf)];
-    var dir: Fd = undefined;
-    var z: [max_path + 1]u8 = undefined;
-    try testing.expectEqual(E.SUCCESS, openSafe(try std.fmt.bufPrintSentinel(&z, "{s}", .{root}, 0), .{ .DIRECTORY = true }, 0, &dir));
-    defer closeFd(dir);
-    try testing.expectEqual(E.SUCCESS, chmodFd(dir, 0o777));
-
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
-    defer revert();
-    var fd: Fd = undefined;
-    try testing.expectEqual(E.SUCCESS, createIn(dir, "theirs", 0o600, &fd));
-    closeFd(fd);
-    // Acting as 4242, root's directory isn't theirs to change.
-    try testing.expectEqual(E.PERM, chmodFd(dir, 0o755));
-    const paused = pause();
-    try testing.expectEqual(E.SUCCESS, createIn(dir, "server", 0o600, &fd));
-    closeFd(fd);
-    try @"resume"(paused);
-    // Root's override is gone: root's private file can't be opened.
-    try testing.expectEqual(E.ACCES, openIn(dir, "server", .{ .ACCMODE = .RDWR }, 0, &fd));
-    revert();
-
-    var attr: Attr = undefined;
-    try testing.expectEqual(E.SUCCESS, statAt(dir, "theirs", &attr));
-    try testing.expectEqual(4242, attr.uid);
-    try testing.expectEqual(E.SUCCESS, statAt(dir, "server", &attr));
-    try testing.expectEqual(0, attr.uid);
-}
-
-test "reverting restores all the server's groups and its own IDs" {
-    if (builtin.os.tag != .linux or !isRoot()) return error.SkipZigTest;
-    const linux = std.os.linux;
-    const none = std.math.maxInt(u32);
-    // This thread alone, through raw system calls, takes many groups and an
-    // effective GID other than 0, and saves them afresh.
-    var original: [64]u32 = undefined;
-    const n = linux.getgroups(original.len, &original);
-    try testing.expectEqual(E.SUCCESS, linux.errno(n));
-    var many: [40]u32 = undefined;
-    for (&many, 0..) |*g, i| g.* = @intCast(5000 + i);
-    try testing.expectEqual(E.SUCCESS, linux.errno(linux.setgroups(many.len, &many)));
-    defer _ = linux.setgroups(n, &original);
-    const egid = linux.getegid();
-    try testing.expectEqual(E.SUCCESS, linux.errno(linux.setresgid(none, 4243, none)));
-    defer _ = linux.setresgid(none, egid, none);
-    server_groups_state.store(.unsaved, .release);
-    defer server_groups_state.store(.unsaved, .release);
-
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
-    revert();
-    var now: [64]u32 = undefined;
-    const got = linux.getgroups(now.len, &now);
-    try testing.expectEqualSlices(u32, &many, now[0..got]);
-    // An invalid ID changes nothing, reporting the current one.
-    try testing.expectEqual(4243, linux.syscall1(.setfsgid, none));
-    try testing.expectEqual(linux.geteuid(), linux.syscall1(.setfsuid, none));
-}
-
 /// This thread's effective capabilities, from `/proc`.
 pub fn effectiveCapabilities() !u64 {
     const linux = std.os.linux;
@@ -1452,33 +1176,6 @@ pub fn effectiveCapabilities() !u64 {
     const start = i + key.len;
     const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
     return std.fmt.parseInt(u64, buf[start..end], 16);
-}
-
-test "acting as a caller drops root's capabilities, and reverting restores them" {
-    if (builtin.os.tag != .linux or !isRoot()) return error.SkipZigTest;
-    const server = try effectiveCapabilities();
-
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
-    try testing.expectEqual(0, try effectiveCapabilities());
-    // Another identity, then a pause, leave none, and need some to change.
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4243, .gid = 4243 }));
-    try testing.expectEqual(0, try effectiveCapabilities());
-    const paused = pause();
-    try testing.expectEqual(server, try effectiveCapabilities());
-    try @"resume"(paused);
-    try testing.expectEqual(0, try effectiveCapabilities());
-    // Acting as root keeps them, as root on the host.
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 0, .gid = 0 }));
-    try testing.expectEqual(server, try effectiveCapabilities());
-    try testing.expectEqual(E.SUCCESS, become(.{ .uid = 4242, .gid = 4242 }));
-    revert();
-    try testing.expectEqual(server, try effectiveCapabilities());
-}
-
-test "a failed resume is an error" {
-    if (isRoot()) return error.SkipZigTest; // root can become anyone
-    try testing.expectError(error.ResumeFailed, @"resume"(.{ .uid = 4242, .gid = 4242, .gids = undefined, .n = 0 }));
-    try @"resume"(null);
 }
 
 test "an owner opens their own file whatever its mode" {
@@ -1519,10 +1216,7 @@ test "owner overrides at once leave the file's mode as it was" {
         fn run(p: [*:0]const u8, ino: u64) std.Io.Cancelable!void {
             var fd: Fd = undefined;
             var at: Attr = undefined;
-            const e = openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at) catch |err| switch (err) {
-                error.ResumeFailed => unreachable, // nothing paused
-                else => |x| return x,
-            };
+            const e = try openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at);
             if (e == .SUCCESS) closeFd(fd);
         }
     };

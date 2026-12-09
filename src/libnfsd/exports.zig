@@ -4,32 +4,76 @@ const std = @import("std");
 const net = std.Io.net;
 const sys = @import("sys.zig");
 
-/// Which callers act as the anon: root (the default), all, or none.
-pub const Squash = enum { root, all, none };
+/// Client UIDs (AUTH_SYS): all, or those listed.
+pub const Uids = union(enum) {
+    all,
+    list: []const u32,
 
-/// How a rule exports its path.
+    pub const ParseError = error{BadUids};
+
+    /// Parses `*` or `UID[+UID ...]`, the list in `arena`.
+    pub fn parse(arena: std.mem.Allocator, text: []const u8) (ParseError || std.mem.Allocator.Error)!Uids {
+        if (std.mem.eql(u8, text, "*")) return .all;
+        if (text.len == 0) return error.BadUids;
+        const list = try arena.alloc(u32, std.mem.countScalar(u8, text, '+') + 1);
+        var it = std.mem.splitScalar(u8, text, '+');
+        for (list) |*u| {
+            const word = it.next().?;
+            // Digits only: no sign, no `_`, no base prefix.
+            if (word.len == 0) return error.BadUids;
+            for (word) |ch| if (!std.ascii.isDigit(ch)) return error.BadUids;
+            u.* = std.fmt.parseInt(u32, word, 10) catch return error.BadUids;
+        }
+        return .{ .list = list };
+    }
+
+    pub fn has(u: Uids, uid: u32) bool {
+        return switch (u) {
+            .all => true,
+            .list => |l| std.mem.indexOfScalar(u32, l, uid) != null,
+        };
+    }
+
+    /// Writes `*` or `UID[+UID ...]`, as `parse` reads it.
+    pub fn format(u: Uids, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (u) {
+            .all => try w.writeByte('*'),
+            .list => |l| for (l, 0..) |uid, i| {
+                if (i > 0) try w.writeByte('+');
+                try w.print("{d}", .{uid});
+            },
+        }
+    }
+};
+
+/// How a rule exports its path: which client UIDs may change it, and
+/// which may read it. A writer reads too.
 pub const Options = struct {
-    /// Refuses every change, and the owner override.
-    read_only: bool = false,
-    squash: Squash = .root,
-    /// Name of a map, or null for none.
-    map: ?[]const u8 = null,
+    /// Default none: read-only.
+    writers: Uids = .{ .list = &.{} },
+    readers: Uids = .all,
 
-    pub const ParseError = error{UnknownOption};
+    pub const ParseError = error{UnknownOption} || Uids.ParseError;
 
-    /// Applies one `OPTION` word (`rw`, `ro`, `squash=...`, `map=NAME`).
-    pub fn apply(o: *Options, word: []const u8) ParseError!void {
-        if (std.mem.eql(u8, word, "rw")) {
-            o.read_only = false;
-        } else if (std.mem.eql(u8, word, "ro")) {
-            o.read_only = true;
-        } else if (std.mem.startsWith(u8, word, "squash=")) {
-            o.squash = std.meta.stringToEnum(Squash, word["squash=".len..]) orelse return error.UnknownOption;
-        } else if (std.mem.startsWith(u8, word, "map=") and word.len > "map=".len) {
-            o.map = word["map=".len..];
+    /// Applies one `OPTION` word (`writers=...`, `readers=...`), lists in
+    /// `arena`.
+    pub fn apply(o: *Options, arena: std.mem.Allocator, word: []const u8) (ParseError || std.mem.Allocator.Error)!void {
+        if (std.mem.startsWith(u8, word, "writers=")) {
+            o.writers = try .parse(arena, word["writers=".len..]);
+        } else if (std.mem.startsWith(u8, word, "readers=")) {
+            o.readers = try .parse(arena, word["readers=".len..]);
         } else {
             return error.UnknownOption;
         }
+    }
+
+    /// Whether the client UID `uid` may read: a reader or a writer.
+    pub fn mayRead(o: Options, uid: u32) bool {
+        return o.readers.has(uid) or o.writers.has(uid);
+    }
+
+    pub fn mayWrite(o: Options, uid: u32) bool {
+        return o.writers.has(uid);
     }
 };
 
@@ -209,89 +253,10 @@ pub const Rule = struct {
 /// Groups by name (without `@`); members can't be groups.
 pub const Groups = std.StringHashMapUnmanaged([]const Client);
 
-/// A UID, a GID, or both, as written `[UID][:GID]`.
-pub const Ids = struct {
-    uid: ?u32 = null,
-    gid: ?u32 = null,
-
-    pub fn parse(text: []const u8) error{BadId}!Ids {
-        const colon = std.mem.indexOfScalar(u8, text, ':');
-        const uid_text = text[0 .. colon orelse text.len];
-        const gid_text = if (colon) |c| text[c + 1 ..] else "";
-        const ids: Ids = .{
-            .uid = if (uid_text.len > 0) std.fmt.parseInt(u32, uid_text, 10) catch return error.BadId else null,
-            .gid = if (gid_text.len > 0) std.fmt.parseInt(u32, gid_text, 10) catch return error.BadId else null,
-        };
-        if (ids.uid == null and ids.gid == null) return error.BadId;
-        return ids;
-    }
-
-    pub fn format(ids: Ids, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (ids.uid) |u| try w.print("{d}", .{u});
-        if (ids.gid) |g| try w.print(":{d}", .{g});
-    }
-};
-
-/// One map entry: client IDs that act as a host ID, or, with no remote
-/// IDs, the map's anon.
-pub const MapEntry = struct {
-    local: Ids,
-    remote: ?Ids,
-
-    /// Whether the entry maps an ID: the anon, one local has; else a UID
-    /// to a UID, or a GID to a GID.
-    pub fn mapsSomething(e: MapEntry) bool {
-        const r = e.remote orelse return e.local.uid != null or e.local.gid != null;
-        return (r.uid != null and e.local.uid != null) or (r.gid != null and e.local.gid != null);
-    }
-};
-
-/// Translates client IDs to host IDs, UIDs and GIDs independently.
-pub const Map = struct {
-    entries: []const MapEntry,
-
-    /// The host ID for a client UID: its mapping, else the anon's, else itself.
-    pub fn localUid(m: Map, uid: u32) u32 {
-        for (m.entries) |e| if (e.remote) |r| if (r.uid == uid) if (e.local.uid) |l| return l;
-        return m.anonUid() orelse uid;
-    }
-
-    pub fn localGid(m: Map, gid: u32) u32 {
-        for (m.entries) |e| if (e.remote) |r| if (r.gid == gid) if (e.local.gid) |l| return l;
-        return m.anonGid() orelse gid;
-    }
-
-    /// The client ID to show for a host UID: the first client UID mapped to
-    /// it, else itself.
-    pub fn remoteUid(m: Map, uid: u32) u32 {
-        for (m.entries) |e| if (e.local.uid == uid) if (e.remote) |r| if (r.uid) |ru| return ru;
-        return uid;
-    }
-
-    pub fn remoteGid(m: Map, gid: u32) u32 {
-        for (m.entries) |e| if (e.local.gid == gid) if (e.remote) |r| if (r.gid) |rg| return rg;
-        return gid;
-    }
-
-    pub fn anonUid(m: Map) ?u32 {
-        for (m.entries) |e| if (e.remote == null) if (e.local.uid) |u| return u;
-        return null;
-    }
-
-    pub fn anonGid(m: Map) ?u32 {
-        for (m.entries) |e| if (e.remote == null) if (e.local.gid) |g| return g;
-        return null;
-    }
-};
-
-/// Maps by name, as `Options.map` names them.
-pub const Maps = std.StringHashMapUnmanaged(Map);
-
-/// Export rules and the groups and maps they name.
+/// Export rules and the groups they name.
 pub const Table = struct {
     rules: []const Rule = &.{},
     groups: Groups = .empty,
-    maps: Maps = .empty,
 
     /// Distinct exported paths, in rule order.
     pub fn paths(t: *const Table, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
@@ -430,7 +395,7 @@ pub const Table = struct {
 
     /// What's wrong with the table, as libnfsd assumes a table holds (see
     /// `Problem.What`); empty if nothing is. Rules come first, in order,
-    /// then groups and maps. Messages, and scratch, in `arena`. A rule's
+    /// then groups. Messages, and scratch, in `arena`. A rule's
     /// path is canonicalized to check it, so this stats each one that
     /// exists.
     pub fn check(t: *const Table, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Problem {
@@ -464,9 +429,6 @@ pub const Table = struct {
             if (first.found_existing) {
                 try problems.append(arena, try .init(arena, .repeated_rule, at, .{ .rule = first.value_ptr.* }, "export {s} {s}: a second rule for it", .{ r.path, key }));
             } else first.value_ptr.* = i;
-            if (r.options.map) |m| if (!t.maps.contains(m)) {
-                try problems.append(arena, try .init(arena, .unknown_map, at, null, "export {s} {s}: map={s} names no map", .{ r.path, key, m }));
-            };
         }
         var groups = t.groups.iterator();
         while (groups.next()) |g| for (g.value_ptr.*, 0..) |c, i| {
@@ -478,32 +440,6 @@ pub const Table = struct {
                 try problems.append(arena, try .init(arena, .needs_name, at, null, "group {s} {s}: host names aren't matched yet", .{ g.key_ptr.*, key }));
             }
         };
-        // Each map's first entry for each remote ID, null the anon's.
-        var remotes: std.AutoHashMapUnmanaged(?Ids, usize) = .empty;
-        var maps = t.maps.iterator();
-        while (maps.next()) |m| for (m.value_ptr.entries, 0..) |e, i| {
-            if (i == 0) {
-                remotes.clearRetainingCapacity();
-                try remotes.ensureTotalCapacity(arena, @intCast(m.value_ptr.entries.len));
-            }
-            const at: Problem.Place = .{ .entry = .{ .map = m.key_ptr.*, .index = i } };
-            if (!e.mapsSomething()) if (e.remote) |r| {
-                try problems.append(arena, try .init(arena, .maps_nothing, at, null, "map {s} {f} {f}: maps nothing; pair UIDs with UIDs and GIDs with GIDs", .{ m.key_ptr.*, e.local, r }));
-            } else {
-                try problems.append(arena, try .init(arena, .maps_nothing, at, null, "map {s}: an anon with no local ID", .{m.key_ptr.*}));
-            };
-            const earlier = remotes.getOrPutAssumeCapacity(e.remote);
-            if (!earlier.found_existing) {
-                earlier.value_ptr.* = i;
-                continue;
-            }
-            const first: Problem.Place = .{ .entry = .{ .map = m.key_ptr.*, .index = earlier.value_ptr.* } };
-            if (e.remote) |r| {
-                try problems.append(arena, try .init(arena, .repeated_remote, at, first, "map {s}: maps {f} a second time", .{ m.key_ptr.*, r }));
-            } else {
-                try problems.append(arena, try .init(arena, .repeated_anon, at, first, "map {s}: a second anon", .{m.key_ptr.*}));
-            }
-        };
         return problems.items;
     }
 };
@@ -511,11 +447,12 @@ pub const Table = struct {
 /// Something `Table.check` found wrong with a table.
 pub const Problem = struct {
     what: What,
-    /// The rule, group member, or map entry at fault.
+    /// The rule or group member at fault.
     at: Place,
     /// For a repeat, the first of its kind.
     first: ?Place,
-    /// What's wrong, naming `at` as the config file would write it.
+    /// What's wrong, naming `at` as `export PATH CLIENT` or
+    /// `group GROUP CLIENT`.
     message: []const u8,
 
     pub const What = enum {
@@ -527,27 +464,17 @@ pub const Problem = struct {
         /// A rule's client, or a group's member, is a host name or
         /// `*.domain`, which nothing matches until names are resolved.
         needs_name,
-        /// A rule names a map the table lacks, so IDs would pass through.
-        unknown_map,
         /// A group's member is a group, which matching skips.
         nested_group,
         /// A second rule for one path and client (by `Client.format`'s
         /// form), of which matching takes only the first.
         repeated_rule,
-        /// A map's second anon, which the first hides.
-        repeated_anon,
-        /// A map's second entry for one remote ID, which the first hides.
-        repeated_remote,
-        /// A map entry that maps no ID: local has none, or the remote has
-        /// no UID where local has one, nor GID likewise.
-        maps_nothing,
     };
 
     pub const Place = union(enum) {
         /// An index into `Table.rules`.
         rule: usize,
         member: struct { group: []const u8, index: usize },
-        entry: struct { map: []const u8, index: usize },
     };
 
     fn init(arena: std.mem.Allocator, what: What, at: Place, first: ?Place, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!Problem {
@@ -631,11 +558,10 @@ test "check finds what libnfsd assumes a table doesn't hold" {
 
     var table: Table = .{
         .rules = &.{
-            .{ .path = real, .client = try .parse("10.0.0.0/8"), .options = .{ .map = "ops" } },
+            .{ .path = real, .client = try .parse("10.0.0.0/8"), .options = .{} },
             .{ .path = "srv", .client = .any, .options = .{} },
             .{ .path = alias, .client = .any, .options = .{} },
             .{ .path = real, .client = .{ .host = "hal" }, .options = .{} },
-            .{ .path = real, .client = .any, .options = .{ .map = "skynet" } },
             // 10.1.2.3/8 is 10.0.0.0/8, written otherwise.
             .{ .path = real, .client = .{ .cidr = .{ .address = ip("10.1.2.3"), .prefix = 8 } }, .options = .{} },
             // Missing paths can't be canonicalized, so aren't held to it.
@@ -643,25 +569,14 @@ test "check finds what libnfsd assumes a table doesn't hold" {
         },
     };
     try table.groups.put(arena, "lab", &.{ try .parse("10.0.0.1"), try .parse("@ops"), try .parse("*.example.com") });
-    try table.maps.put(arena, "ops", .{ .entries = &.{
-        .{ .local = .{ .uid = 501 }, .remote = .{ .uid = 1000 } },
-        .{ .local = .{ .uid = 502 }, .remote = .{ .uid = 1000 } },
-        .{ .local = .{ .uid = 65534 }, .remote = null },
-        .{ .local = .{ .uid = 65533 }, .remote = null },
-        .{ .local = .{ .uid = 503 }, .remote = .{ .gid = 100 } },
-    } });
     const problems = try table.check(arena);
     const want = [_]struct { Problem.What, Problem.Place, ?Problem.Place }{
         .{ .relative_path, .{ .rule = 1 }, null },
         .{ .noncanonical_path, .{ .rule = 2 }, null },
         .{ .needs_name, .{ .rule = 3 }, null },
-        .{ .unknown_map, .{ .rule = 4 }, null },
-        .{ .repeated_rule, .{ .rule = 5 }, .{ .rule = 0 } },
+        .{ .repeated_rule, .{ .rule = 4 }, .{ .rule = 0 } },
         .{ .nested_group, .{ .member = .{ .group = "lab", .index = 1 } }, null },
         .{ .needs_name, .{ .member = .{ .group = "lab", .index = 2 } }, null },
-        .{ .repeated_remote, .{ .entry = .{ .map = "ops", .index = 1 } }, .{ .entry = .{ .map = "ops", .index = 0 } } },
-        .{ .repeated_anon, .{ .entry = .{ .map = "ops", .index = 3 } }, .{ .entry = .{ .map = "ops", .index = 2 } } },
-        .{ .maps_nothing, .{ .entry = .{ .map = "ops", .index = 4 } }, null },
     };
     try testing.expectEqual(want.len, problems.len);
     for (want, problems) |w, p| {
@@ -670,10 +585,9 @@ test "check finds what libnfsd assumes a table doesn't hold" {
         try testing.expectEqual(w[2] == null, p.first == null);
         if (w[2]) |f| try testing.expect(placeEql(f, p.first.?));
     }
-    try testing.expectEqualStrings("map ops: maps 1000 a second time", problems[7].message);
     try testing.expectEqualStrings(
         try std.fmt.allocPrint(arena, "export {s} 10.0.0.0/8: a second rule for it", .{real}),
-        problems[4].message,
+        problems[3].message,
     );
 
     // A table keeping to them has none.
@@ -685,7 +599,6 @@ fn placeEql(a: Problem.Place, b: Problem.Place) bool {
     return switch (a) {
         .rule => |i| b == .rule and b.rule == i,
         .member => |m| b == .member and std.mem.eql(u8, m.group, b.member.group) and m.index == b.member.index,
-        .entry => |e| b == .entry and std.mem.eql(u8, e.map, b.entry.map) and e.index == b.entry.index,
     };
 }
 
@@ -721,16 +634,42 @@ test "format clients as written" {
     }
 }
 
-test "options" {
+test "options: UID lists" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // By default, no writers and every reader: read-only.
     var o: Options = .{};
-    try o.apply("ro");
-    try o.apply("squash=all");
-    try o.apply("map=art");
-    try testing.expect(o.read_only);
-    try testing.expectEqual(Squash.all, o.squash);
-    try testing.expectEqualStrings("art", o.map.?);
-    try testing.expectError(error.UnknownOption, o.apply("squash=skynet"));
-    try testing.expectError(error.UnknownOption, o.apply("async"));
+    try testing.expect(!o.mayWrite(0));
+    try testing.expect(o.mayRead(0) and o.mayRead(4242));
+
+    try o.apply(arena, "writers=501+1000");
+    try o.apply(arena, "readers=2001");
+    try testing.expect(o.mayWrite(501) and o.mayWrite(1000));
+    try testing.expect(!o.mayWrite(2001) and !o.mayWrite(0));
+    // A writer reads too; others only if listed.
+    try testing.expect(o.mayRead(501) and o.mayRead(2001));
+    try testing.expect(!o.mayRead(0) and !o.mayRead(4242));
+
+    try o.apply(arena, "writers=*");
+    try testing.expect(o.mayWrite(0) and o.mayWrite(4242) and o.mayRead(4242));
+    try o.apply(arena, "readers=0");
+    try testing.expect(o.readers.has(0) and !o.readers.has(1));
+
+    for ([_][]const u8{ "writers=", "readers=+1", "writers=1+", "writers=hal", "writers=-1", "writers=4294967296", "writers=0x10", "readers=1_0" }) |bad| {
+        try testing.expectError(error.BadUids, o.apply(arena, bad));
+    }
+    for ([_][]const u8{ "rw", "ro", "squash=all", "map=art", "async" }) |gone| {
+        try testing.expectError(error.UnknownOption, o.apply(arena, gone));
+    }
+
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "*", "0", "501+1000+4294967295" }) |text| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try (try Uids.parse(arena, text)).format(&w);
+        try testing.expectEqualStrings(text, w.buffered());
+    }
 }
 
 test "CIDRs contain addresses, including IPv4-mapped ones" {
@@ -754,26 +693,32 @@ test "the most specific client wins, whole" {
     var groups: Groups = .empty;
     defer groups.deinit(testing.allocator);
     try groups.put(testing.allocator, "lab", &.{try Client.parse("10.1.0.0/16")});
+    // Each rule's readers name it, as its only reader.
     const rules = [_]Rule{
-        .{ .path = "/srv", .client = .any, .options = .{ .read_only = true } },
-        .{ .path = "/srv", .client = try .parse("@lab"), .options = .{ .squash = .all } },
-        .{ .path = "/srv", .client = try .parse("10.1.2.0/24"), .options = .{ .squash = .none } },
-        .{ .path = "/srv", .client = try .parse("hal.example.com"), .options = .{ .map = "art" } },
-        .{ .path = "/srv", .client = try .parse("*.example.com"), .options = .{ .read_only = true, .squash = .none } },
-        .{ .path = "/srv/home", .client = try .parse("10.0.0.0/8"), .options = .{} },
+        .{ .path = "/srv", .client = .any, .options = .{ .readers = .{ .list = &.{1} } } },
+        .{ .path = "/srv", .client = try .parse("@lab"), .options = .{ .readers = .{ .list = &.{2} } } },
+        .{ .path = "/srv", .client = try .parse("10.1.2.0/24"), .options = .{ .readers = .{ .list = &.{3} } } },
+        .{ .path = "/srv", .client = try .parse("hal.example.com"), .options = .{ .readers = .{ .list = &.{4} } } },
+        .{ .path = "/srv", .client = try .parse("*.example.com"), .options = .{ .readers = .{ .list = &.{5} } } },
+        .{ .path = "/srv/home", .client = try .parse("10.0.0.0/8"), .options = .{ .writers = .all } },
     };
     const t: Table = .{ .rules = &rules, .groups = groups };
+    const which = struct {
+        fn f(m: ?Table.Match) u32 {
+            return m.?.rule.options.readers.list[0];
+        }
+    }.f;
 
-    try testing.expect(t.match("/srv", ip("192.168.1.1"), null).?.rule.options.read_only);
-    try testing.expectEqual(Squash.all, t.match("/srv", ip("10.1.9.9"), null).?.rule.options.squash);
-    try testing.expectEqual(Squash.none, t.match("/srv/media", ip("10.1.2.3"), null).?.rule.options.squash);
-    try testing.expectEqualStrings("art", t.match("/srv", ip("10.1.2.3"), "HAL.example.com.").?.rule.options.map.?);
-    try testing.expectEqual(Squash.none, t.match("/srv", ip("192.168.1.1"), "perihelion.example.com").?.rule.options.squash);
+    try testing.expectEqual(1, which(t.match("/srv", ip("192.168.1.1"), null)));
+    try testing.expectEqual(2, which(t.match("/srv", ip("10.1.9.9"), null)));
+    try testing.expectEqual(3, which(t.match("/srv/media", ip("10.1.2.3"), null)));
+    try testing.expectEqual(4, which(t.match("/srv", ip("10.1.2.3"), "HAL.example.com.")));
+    try testing.expectEqual(5, which(t.match("/srv", ip("192.168.1.1"), "perihelion.example.com")));
 
     // /srv/home is its own export: its rules alone apply there.
     const home = t.match("/srv/home/art", ip("10.1.2.3"), null).?;
     try testing.expectEqualStrings("/srv/home", home.path);
-    try testing.expect(!home.rule.options.read_only);
+    try testing.expect(home.rule.options.mayWrite(4242));
     try testing.expectEqual(null, t.match("/srv/home", ip("192.168.1.1"), null));
     try testing.expectEqual(null, t.match("/srvx", ip("10.1.2.3"), null));
     try testing.expectEqual(null, t.match("/etc", ip("10.1.2.3"), null));
@@ -784,36 +729,6 @@ test "a table admits only peers some rule covers" {
     const t: Table = .{ .rules = &rules };
     try testing.expect(t.admits(ip("10.1.2.3"), null));
     try testing.expect(!t.admits(ip("192.168.1.1"), null));
-}
-
-test "maps translate UIDs and GIDs independently, with anon" {
-    const entries = [_]MapEntry{
-        .{ .local = .{ .uid = 501 }, .remote = .{ .uid = 1000 } },
-        .{ .local = .{ .uid = 501 }, .remote = .{ .uid = 1001 } },
-        .{ .local = .{ .gid = 20 }, .remote = .{ .gid = 100 } },
-        .{ .local = .{ .uid = 600, .gid = 60 }, .remote = .{ .uid = 2000, .gid = 200 } },
-    };
-    const m: Map = .{ .entries = &entries };
-    try testing.expectEqual(501, m.localUid(1001));
-    try testing.expectEqual(1000, m.remoteUid(501));
-    try testing.expectEqual(20, m.localGid(100));
-    try testing.expectEqual(60, m.localGid(200));
-    try testing.expectEqual(4242, m.localUid(4242)); // no anon: passes through
-    try testing.expectEqual(77, m.remoteUid(77));
-
-    const with_anon = entries ++ [_]MapEntry{.{ .local = .{ .uid = 65534 }, .remote = null }};
-    const a: Map = .{ .entries = &with_anon };
-    try testing.expectEqual(65534, a.localUid(4242));
-    try testing.expectEqual(4242, a.localGid(4242)); // the anon sets no GID
-    try testing.expectEqual(65534, a.anonUid().?);
-}
-
-test "IDs as written" {
-    try testing.expectEqual(Ids{ .uid = 501 }, try Ids.parse("501"));
-    try testing.expectEqual(Ids{ .gid = 20 }, try Ids.parse(":20"));
-    try testing.expectEqual(Ids{ .uid = 501, .gid = 20 }, try Ids.parse("501:20"));
-    try testing.expectError(error.BadId, Ids.parse(":"));
-    try testing.expectError(error.BadId, Ids.parse("art"));
 }
 
 test "paths contain subpaths by whole components" {

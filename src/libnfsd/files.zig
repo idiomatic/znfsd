@@ -146,7 +146,7 @@ pub const Files = struct {
     mutex: Io.Mutex = .init,
     paths: Generations = .{},
 
-    pub const Error = std.mem.Allocator.Error || Io.Cancelable || sys.ResumeError;
+    pub const Error = std.mem.Allocator.Error || Io.Cancelable;
 
     pub fn init(gpa: std.mem.Allocator) Files {
         return .{ .gpa = gpa, .volumes = .init(gpa) };
@@ -157,8 +157,8 @@ pub const Files = struct {
         f.paths.deinit(f.gpa);
     }
 
-    fn lock(f: *Files, io: Io) (Io.Cancelable || sys.ResumeError)!void {
-        return sys.lockAsServer(&f.mutex, io);
+    fn lock(f: *Files, io: Io) Io.Cancelable!void {
+        return f.mutex.lock(io);
     }
 
     /// The handle, in the export `export_id`, of `dir`'s entry `name`,
@@ -210,7 +210,7 @@ pub const Files = struct {
         for (entries) |e| try f.paths.put(f.gpa, e.key, e.path);
     }
 
-    pub fn forget(f: *Files, io: Io, h: fh.Handle) (Io.Cancelable || sys.ResumeError)!void {
+    pub fn forget(f: *Files, io: Io, h: fh.Handle) Io.Cancelable!void {
         try f.lock(io);
         defer f.mutex.unlock(io);
         f.paths.remove(f.gpa, Key.of(h));
@@ -240,7 +240,7 @@ pub const Files = struct {
         return null;
     }
 
-    pub const ResolveError = error{Stale} || Io.Cancelable || sys.ResumeError;
+    pub const ResolveError = error{Stale} || Io.Cancelable;
 
     /// Finds `h`'s file in its export in `table`, copying its path into
     /// `out`, NUL-terminated, and statting it into `attr` without following
@@ -271,7 +271,7 @@ pub const Files = struct {
     }
 
     /// Caches a path found, as long as memory allows.
-    fn cacheQuietly(f: *Files, io: Io, h: fh.Handle, path: []const u8) (Io.Cancelable || sys.ResumeError)!void {
+    fn cacheQuietly(f: *Files, io: Io, h: fh.Handle, path: []const u8) Io.Cancelable!void {
         f.remember(io, h, path) catch |err| switch (err) {
             error.OutOfMemory => {},
             else => |e| return e,
@@ -279,7 +279,7 @@ pub const Files = struct {
     }
 
     /// `h`'s last-known path, copied into `out`.
-    fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) (Io.Cancelable || sys.ResumeError)!?[:0]const u8 {
+    fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
         try f.lock(io);
         defer f.mutex.unlock(io);
         const p = f.paths.get(f.gpa, Key.of(h)) orelse return null;
@@ -304,25 +304,22 @@ pub const Files = struct {
         return null;
     }
 
-    /// Where the kernel finds `h`'s file now, as the server: on Linux by
+    /// Where the kernel finds `h`'s file now: on Linux by
     /// its kernel handle (`open_by_handle_at`, which needs
     /// `CAP_DAC_READ_SEARCH`), then its path from `/proc/self/fd`; on
     /// macOS by inode (`fsgetpath`). Unchecked: the caller checks it lies
     /// in the export and is the file.
-    fn byKernel(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8) (Io.Cancelable || sys.ResumeError)!?[:0]const u8 {
+    fn byKernel(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
         switch (builtin.os.tag) {
             .linux => if (h.kernel == null) return null,
             .macos, .ios, .tvos, .watchos, .visionos => {},
             else => return null,
         }
         const root = table.exportWithId(h.export_id) orelse return null;
-        const caller = sys.pause();
-        const found = f.byKernelAsServer(io, h, table.rules, root, out);
-        try sys.@"resume"(caller);
-        return found;
+        return f.byKernelAt(io, h, table.rules, root, out);
     }
 
-    fn byKernelAsServer(f: *Files, io: Io, h: fh.Handle, rules: []const exports.Rule, root: []const u8, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
+    fn byKernelAt(f: *Files, io: Io, h: fh.Handle, rules: []const exports.Rule, root: []const u8, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
         var candidates: [4]Volumes.Candidate = undefined;
         const n = try f.volumes.candidates(io, h.fsid, rules, root, &candidates);
         defer for (candidates[0..n]) |c| if (c.fd >= 0) sys.closeFd(c.fd);

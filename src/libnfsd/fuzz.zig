@@ -3,8 +3,7 @@
 //! program, each message to be answered or dropped without crashing,
 //! leaking, or logging an error; replies to the server's own calls; and
 //! Linux's mount points. `zig build test` runs fixed pseudorandom inputs;
-//! `zig build test --fuzz` searches. znfsd's state file has its own, in
-//! [state.zig](../znfsd/state.zig).
+//! `zig build test --fuzz` searches.
 
 const std = @import("std");
 const Io = std.Io;
@@ -20,10 +19,7 @@ const sys = @import("sys.zig");
 const Files = @import("files.zig").Files;
 const nfs = @import("nfs.zig");
 const mount = @import("mount.zig");
-const nlm = @import("nlm.zig");
-const nsm = @import("nsm.zig");
 const portmap = @import("portmap.zig");
-const Locks = @import("locks.zig").Locks;
 
 /// Inputs each test runs without `--fuzz`, from a fixed seed.
 const smoke_inputs = 300;
@@ -70,7 +66,7 @@ test "fuzz replies" {
 }
 
 /// A datagram where the server awaits a reply to its own call (a
-/// portmapper's, or SM_NOTIFY's), at times with the awaited XID and an
+/// portmapper's), at times with the awaited XID and an
 /// accepted SUCCESS header, then decoded as the portmapper client decodes
 /// GETPORT's port and SET's and UNSET's answer.
 fn replyOne(_: void, smith: *Smith) anyerror!void {
@@ -224,7 +220,7 @@ test "fuzz dispatch" {
 
 /// What every input of `fuzz dispatch` shares.
 const Dispatch = struct {
-    /// Serves the calls (NLM's callbacks, at times).
+    /// Serves the calls.
     io: Io,
     out: []u8,
 };
@@ -234,16 +230,14 @@ const Fixture = struct {
     tmp: testing.TmpDir,
     root: []const u8,
     rules: [1]exports.Rule,
-    map_entries: [2]exports.MapEntry,
+    /// The rule's UID lists.
+    uids: [2]u32,
     table: exports.Table,
     files: Files,
     nfs: nfs.Nfs,
     mount: mount.Mount,
-    locks: Locks,
-    nsm: nsm.Nsm,
-    nlm: nlm.Nlm,
     portmap: portmap.Server,
-    programs: [5]server.Program,
+    programs: [3]server.Program,
     /// The server's.
     io: Io,
     /// File handles seen in replies, to use in later calls.
@@ -254,8 +248,8 @@ const Fixture = struct {
     forged: [2][fh.size]u8,
     forged_count: usize,
 
-    /// Exports with options from `smith`: read-only at times, any squash,
-    /// and at times a map.
+    /// Exports with UID lists from `smith`: no writers, all, or the
+    /// caller's UID or another's, and readers likewise.
     fn init(f: *Fixture, io: Io, smith: *Smith) !void {
         const gpa = testing.allocator;
         f.tmp = testing.tmpDir(.{});
@@ -270,29 +264,30 @@ const Fixture = struct {
         var buf: [sys.max_path]u8 = undefined;
         const n = try f.tmp.dir.realPath(io, &buf);
         f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
-        const squashes = [_]exports.Squash{ .none, .root, .all };
+        f.uids = .{ std.c.getuid(), 1000 };
         f.rules = .{.{ .path = f.root, .client = .any, .options = .{
-            .read_only = rarely(smith, 4),
-            .squash = squashes[pick(smith, squashes.len)],
-            .map = if (rarely(smith, 2)) "m" else null,
+            .writers = pickUids(f, smith, .{ .list = &.{} }),
+            .readers = pickUids(f, smith, .all),
         } }};
         f.table = .{ .rules = &f.rules };
-        f.map_entries = .{
-            .{ .local = .{ .uid = std.c.getuid(), .gid = std.c.getgid() }, .remote = .{ .uid = 1000, .gid = 1000 } },
-            .{ .local = .{ .uid = 65534 }, .remote = null },
-        };
-        try f.table.maps.put(gpa, "m", .{ .entries = &f.map_entries });
         f.files = .init(gpa);
         f.nfs = .init(gpa, &f.table, &f.files, "znfsd-f\x00".*);
         f.mount = .init(gpa, &f.table, &f.files);
-        f.locks = .init(gpa);
-        f.nsm = .init(gpa, 1);
-        f.nlm = .init(gpa, &f.nfs, &f.locks, &f.nsm);
         f.portmap = .init(gpa);
-        f.programs = .{ f.nfs.program(), f.mount.program(), f.nlm.program(), f.nsm.program(), f.portmap.program() };
+        f.programs = .{ f.nfs.program(), f.mount.program(), f.portmap.program() };
         f.io = io;
         f.handle_count = 0;
         f.forged_count = 0;
+    }
+
+    /// A UID list: mostly `usual`, else all, none, or one of `uids`.
+    fn pickUids(f: *const Fixture, smith: *Smith, usual: exports.Uids) exports.Uids {
+        return switch (pick(smith, 5)) {
+            0, 1 => usual,
+            2 => .all,
+            3 => .{ .list = &.{} },
+            else => .{ .list = f.uids[pick(smith, f.uids.len)..][0..1] },
+        };
     }
 
     /// Forges handles to what's outside the export from its root's,
@@ -325,12 +320,8 @@ const Fixture = struct {
 
     fn deinit(f: *Fixture) void {
         f.portmap.deinit();
-        f.nlm.deinit(f.io);
-        f.nsm.deinit();
-        f.locks.deinit();
         f.mount.deinit();
         f.files.deinit();
-        f.table.maps.deinit(testing.allocator);
         testing.allocator.free(f.root);
         f.tmp.cleanup();
     }
@@ -369,8 +360,7 @@ const Fixture = struct {
 const secret_name = "skynet-plans-for-judgment-day";
 const secret = "Judgment Day is inevitable.";
 
-/// A caller on a host whose portmapper nobody answers, so callbacks go
-/// nowhere.
+/// The caller's address.
 const from: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 9 } };
 
 fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
@@ -423,9 +413,10 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
             var auth: rpc.AuthSys = .{
                 .stamp = 0,
                 .machine_name = "skynet",
-                .uid = switch (pick(smith, 4)) {
+                .uid = switch (pick(smith, 5)) {
                     0, 1 => std.c.getuid(),
                     2 => 0,
+                    3 => 1000,
                     else => word(smith),
                 },
                 .gid = std.c.getgid(),
@@ -444,7 +435,7 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
     var args_buf: [1536]u8 = undefined;
     var aw: Io.Writer = .fixed(&args_buf);
     const e: xdr.Encoder = .init(&aw);
-    // Most NFS and NLM arguments start with a file handle.
+    // Most NFS arguments start with a file handle.
     if (!rarely(smith, 4)) try handle(f, smith, e);
     for (0..pick(smith, 9)) |_| {
         switch (pick(smith, 5)) {
@@ -529,12 +520,6 @@ fn send(f: *Fixture, protocol: net.Protocol, out: []u8, prog: u32, vers: u32, pr
 }
 
 fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) void {
-    // NLM's `_MSG` procedures answer by calling back, waiting for the
-    // caller's portmapper; skip them rather than wait.
-    switch (rpc.decodeCall(message)) {
-        .call => |call| if (call.prog == nlm.prog and call.proc >= 6 and call.proc <= 9) return,
-        else => {},
-    }
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
     const ctx: server.Context = .{ .io = f.io, .from = from, .protocol = protocol };
     const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;

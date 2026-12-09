@@ -48,7 +48,7 @@ pub const Volumes = struct {
     /// own to close (Linux), or an `f_fsid` (macOS).
     pub const Candidate = struct { fd: sys.Fd, fsid: [2]i32 };
 
-    pub const Error = Io.Cancelable || sys.ResumeError;
+    pub const Error = Io.Cancelable;
 
     pub fn init(gpa: std.mem.Allocator) Volumes {
         return .{ .gpa = gpa };
@@ -73,7 +73,7 @@ pub const Volumes = struct {
     pub fn idOf(v: *Volumes, io: Io, attr: sys.Attr, dir: sys.Fd, name: [*:0]const u8) Error!u64 {
         const key: Key = .{ .dev = attr.dev, .mnt = attr.mnt };
         {
-            try sys.lockAsServer(&v.mutex, io);
+            try v.mutex.lock(io);
             defer v.mutex.unlock(io);
             // macOS keys file systems by device number alone, which a
             // volume mounted later may reuse: forget those unmounted.
@@ -86,14 +86,10 @@ pub const Volumes = struct {
             }
             if (v.ids.get(key)) |id| return id;
         }
-        // The file system's directory may not be the caller's to open.
-        const caller = sys.pause();
-        const id = v.learn(io, key, attr, dir, name);
-        try sys.@"resume"(caller);
-        return id;
+        return v.learn(io, key, attr, dir, name);
     }
 
-    /// Works out and remembers an ID, as the server.
+    /// Works out and remembers an ID.
     fn learn(v: *Volumes, io: Io, key: Key, attr: sys.Attr, dir: sys.Fd, name: [*:0]const u8) Io.Cancelable!u64 {
         var fd: sys.Fd = undefined;
         const is_dir = attr.mode & std.posix.S.IFMT == std.posix.S.IFDIR;
@@ -172,18 +168,17 @@ pub const Volumes = struct {
     /// The ID of the file system with device `dev`, if known, for folding
     /// fileids.
     pub fn idOfDev(v: *Volumes, io: Io, dev: u64) Error!?u64 {
-        try sys.lockAsServer(&v.mutex, io);
+        try v.mutex.lock(io);
         defer v.mutex.unlock(io);
         return v.by_dev.get(dev);
     }
 
     /// Where to look for a file on file system `id` in the export rooted
-    /// at `root`, as the server: the scanned mounts with that ID, else
+    /// at `root`: the scanned mounts with that ID, else
     /// (a Btrfs subvolume, which has no mount of its own) the export
     /// root's. Scans `rules`' export roots and the mounts beneath them
     /// first when `id` isn't known, at most once a second.
     pub fn candidates(v: *Volumes, io: Io, id: u64, rules: []const exports.Rule, root: ?[]const u8, out: *[4]Candidate) Io.Cancelable!usize {
-        std.debug.assert(sys.actingAsServer());
         try v.mutex.lock(io);
         var known = v.has(id);
         const now = Io.Clock.awake.now(io).nanoseconds;
@@ -237,7 +232,7 @@ pub const Volumes = struct {
     }
 
     /// Finds the export roots in `rules`, and the mounts beneath them in
-    /// the order mounted, as the server.
+    /// the order mounted.
     fn scan(v: *Volumes, io: Io, rules: []const exports.Rule) Io.Cancelable!void {
         var found: std.ArrayList(Mount) = .empty;
         defer {

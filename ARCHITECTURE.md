@@ -115,19 +115,15 @@ libnfsd/rpc: xdr
 libnfsd/wire: rpc, xdr
 libnfsd/exports: sys
 libnfsd/fh: sys
-libnfsd/locks: quota
 libnfsd/volumes: exports, sys
 libnfsd/files: exports, fh, sys, volumes
-libnfsd/server: quota, rpc, sys, uncancelable, xdr
+libnfsd/server: quota, rpc, uncancelable, xdr
 libnfsd/portmap: rpc, server, xdr
 libnfsd/service: portmap, rpc, server, sys, uncancelable, xdr
-libnfsd/callback: portmap, rpc, server
 libnfsd/mount: exports, fh, files, quota, rpc, server, sys, xdr
-libnfsd/nfs: exports, fh, files, locks, mount, rpc, server, sys, xdr
-libnfsd/nsm: callback, quota, rpc, server, sys, uncancelable, xdr
-libnfsd/nlm: callback, exports, fh, files, locks, nfs, nsm, quota, rpc, server, sys, uncancelable, xdr
-libnfsd/fuzz: exports, fh, files, locks, mount, nfs, nlm, nsm, portmap, rpc, server, sys, xdr
-libnfsd/root: callback, exports, fh, files, fuzz, locks, mount, nfs, nlm, nsm, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
+libnfsd/nfs: exports, fh, files, mount, rpc, server, sys, xdr
+libnfsd/fuzz: exports, fh, files, mount, nfs, portmap, rpc, server, sys, xdr
+libnfsd/root: exports, fh, files, fuzz, mount, nfs, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
 znfsd/cli:
 znfsd/durable: libnfsd
 znfsd/activity: libnfsd

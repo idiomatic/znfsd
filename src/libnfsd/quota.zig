@@ -49,69 +49,6 @@ pub fn siteOf(address: net.IpAddress) ?Site {
 pub const Held = struct {
     peer: usize,
     site: usize = 0,
-
-    /// As held once `more` are taken.
-    pub fn plus(h: Held, more: usize) Held {
-        return .{ .peer = h.peer + more, .site = h.site + more };
-    }
-};
-
-/// Counts of what each peer and site holds, without zeros.
-pub const Tally = struct {
-    peers: std.AutoHashMapUnmanaged(Peer, usize) = .empty,
-    sites: std.AutoHashMapUnmanaged(Site, usize) = .empty,
-
-    pub fn deinit(t: *Tally, gpa: std.mem.Allocator) void {
-        t.peers.deinit(gpa);
-        t.sites.deinit(gpa);
-    }
-
-    /// Makes room for one more peer and site, so `add` can't fail.
-    pub fn ensureUnusedCapacity(t: *Tally, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
-        try t.peers.ensureUnusedCapacity(gpa, 1);
-        try t.sites.ensureUnusedCapacity(gpa, 1);
-    }
-
-    /// Counts `n` more held from `address` (as `nsm.addressText` writes
-    /// it), after `ensureUnusedCapacity` if it held none.
-    pub fn add(t: *Tally, address: []const u8, n: usize) void {
-        const a = net.IpAddress.parse(address, 0) catch return;
-        if (peerOf(a)) |p| {
-            const gop = t.peers.getOrPutAssumeCapacity(p);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + n else n;
-        }
-        if (siteOf(a)) |s| {
-            const gop = t.sites.getOrPutAssumeCapacity(s);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + n else n;
-        }
-    }
-
-    /// Counts `n` fewer held from `address`.
-    pub fn remove(t: *Tally, address: []const u8, n: usize) void {
-        if (n == 0) return;
-        const a = net.IpAddress.parse(address, 0) catch return;
-        if (peerOf(a)) |p| {
-            const entry = t.peers.getEntry(p).?;
-            entry.value_ptr.* -= n;
-            if (entry.value_ptr.* == 0) t.peers.removeByPtr(entry.key_ptr);
-        }
-        if (siteOf(a)) |s| {
-            const entry = t.sites.getEntry(s).?;
-            entry.value_ptr.* -= n;
-            if (entry.value_ptr.* == 0) t.sites.removeByPtr(entry.key_ptr);
-        }
-    }
-
-    /// What `address`'s peer and site hold, or null for an unspecified
-    /// address, which counts in none.
-    pub fn held(t: *const Tally, address: []const u8) ?Held {
-        const a = net.IpAddress.parse(address, 0) catch return null;
-        const p = peerOf(a) orelse return null;
-        return .{
-            .peer = t.peers.get(p) orelse 0,
-            .site = if (siteOf(a)) |s| t.sites.get(s) orelse 0 else 0,
-        };
-    }
 };
 
 /// How many of something may be held, per peer and in all.
@@ -174,21 +111,6 @@ test "a site's peers share a few peers' limits, and of the reserve" {
     // In the reserve, a site holding under four peers' `reserve_each`.
     try testing.expect(l.admitsHeld(80, .{ .peer = 1, .site = 7 }));
     try testing.expect(!l.admitsHeld(80, .{ .peer = 0, .site = 8 }));
-
-    var t: Tally = .{};
-    defer t.deinit(testing.allocator);
-    for ([_][]const u8{ "2001:db8:1::1", "2001:db8:1:2::1", "10.0.0.1" }) |a| {
-        try t.ensureUnusedCapacity(testing.allocator);
-        t.add(a, 2);
-    }
-    try testing.expectEqual(Held{ .peer = 2, .site = 4 }, t.held("2001:db8:1:2::9").?);
-    try testing.expectEqual(Held{ .peer = 0, .site = 4 }, t.held("2001:db8:1:3::9").?);
-    try testing.expectEqual(Held{ .peer = 2, .site = 0 }, t.held("10.0.0.1").?);
-    try testing.expectEqual(null, t.held("::"));
-    t.remove("2001:db8:1::1", 2);
-    t.remove("2001:db8:1:2::1", 2);
-    t.remove("10.0.0.1", 2);
-    try testing.expectEqual(0, t.peers.count() + t.sites.count());
 }
 
 test "the reserve goes to peers holding little" {
