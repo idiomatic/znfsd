@@ -23,7 +23,7 @@ pub const cases = [_]h.Case{
     .{ .name = "nlm.removed-file", .spec = "AGENTS.md Generation (a file removed and remade with its inode number reused is a different file)", .run = removedFile },
     .{ .name = "nlm.stale", .spec = "XNFS nlm4_stats (NLM4_STALE_FH)", .run = stale },
     .{ .name = "nsm.stat", .spec = "XNFS SM_STAT; AGENTS.md Restart (the NSM state number)", .run = nsmStat },
-    .{ .name = "nsm.mon-refused", .spec = "SECURITY.md NSM arguments (SM_MON refused, as statd is built in)", .run = nsmMonRefused },
+    .{ .name = "nsm.mon-refused", .spec = "AGENTS.md SM_MON and SM_UNMON; SECURITY.md NSM arguments", .run = nsmMonRefused },
     .{ .name = "nsm.notify", .spec = "AGENTS.md SM_NOTIFY and FREE_ALL (only what the names they give hold from their address)", .run = nsmNotify },
 };
 

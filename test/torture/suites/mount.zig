@@ -22,7 +22,7 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.export-list", .spec = "AGENTS.md MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "AGENTS.md MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
     .{ .name = "mount.umnt", .spec = "AGENTS.md Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
-    .{ .name = "mount.version-1", .spec = "mount.zig (versions 1 and 2 list but don't mount); RFC 1813 appendix I", .run = version1 },
+    .{ .name = "mount.version-1", .spec = "AGENTS.md MOUNT versions (MNT in version 3 only); RFC 1813 appendix I", .run = version1 },
 };
 
 fn exportRoot(t: *T) !void {

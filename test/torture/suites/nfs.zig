@@ -11,7 +11,7 @@ pub const cases = [_]h.Case{
     .{ .name = "nfs.setattr", .spec = "RFC 1813 §3.3.2; AGENTS.md Attribute changes", .run = setattr },
     .{ .name = "nfs.setattr-guard", .spec = "RFC 1813 §3.3.2 (NFS3ERR_NOT_SYNC)", .run = setattrGuard },
     .{ .name = "nfs.lookup", .spec = "RFC 1813 §3.3.3", .run = lookup },
-    .{ .name = "nfs.lookup-dotdot-at-root", .spec = "RFC 1813 §3.3.3; nfs.zig (`..` stops at the export's root)", .run = lookupDotdotAtRoot },
+    .{ .name = "nfs.lookup-dotdot-at-root", .spec = "RFC 1813 §3.3.3; AGENTS.md `..` at an export root", .run = lookupDotdotAtRoot },
     .{ .name = "nfs.name-too-long", .spec = "AGENTS.md Names (NAMETOOLONG past NAME_MAX, 255)", .run = nameTooLong },
     .{ .name = "nfs.bad-names", .spec = "RFC 1813 §3.3.8 (NFS3ERR_EXIST, NFS3ERR_INVAL)", .run = badNames },
     .{ .name = "nfs.access", .spec = "RFC 1813 §3.3.4", .run = access },
