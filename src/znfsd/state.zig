@@ -523,6 +523,40 @@ test "a state file znfsd didn't write is refused" {
     try testing.expectStringEndsWith(diag.message(), "state:2: not a line znfsd writes; it isn't znfsd's state file, or was damaged");
 }
 
+test "a state file past 64 MiB is refused, unread" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const path = try scratchPath(&tmp, arena_state.allocator());
+    try tmp.dir.createDirPath(testing.io, "state");
+    // Sparse, so nothing is written.
+    const file = try tmp.dir.createFile(testing.io, "state/state", .{});
+    try file.setLength(testing.io, max_size + 1);
+    file.close(testing.io);
+    var diag: durable.Diagnostic = .{};
+    try testing.expectError(error.Failed, State.open(testing.io, testing.allocator, path, &diag));
+    try testing.expectStringEndsWith(diag.message(), "state: larger than 67108864 bytes");
+}
+
+test "the state file's default path" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    const mac = builtin.os.tag.isDarwin();
+    try testing.expectError(error.NoHome, defaultPath(arena, &environ, false));
+    try testing.expectEqualStrings(if (mac) "/var/db/znfsd/state" else "/var/lib/znfsd/state", try defaultPath(arena, &environ, true));
+    try environ.put("HOME", "/home/hal");
+    try environ.put("XDG_STATE_HOME", "/home/hal/xdg");
+    // macOS has no XDG directories.
+    try testing.expectEqualStrings(if (mac) "/home/hal/Library/Application Support/znfsd/state" else "/home/hal/xdg/znfsd/state", try defaultPath(arena, &environ, false));
+    if (!mac) {
+        _ = environ.swapRemove("XDG_STATE_HOME");
+        try testing.expectEqualStrings("/home/hal/.local/state/znfsd/state", try defaultPath(arena, &environ, false));
+    }
+}
+
 test "fuzz state file" {
     var prng: std.Random.DefaultPrng = .init(0x9000);
     var input: [8192]u8 = undefined;

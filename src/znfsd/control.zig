@@ -449,6 +449,37 @@ test "send a command to a listening daemon" {
     try testing.expectEqualStrings("stop;", again.out);
 }
 
+test "the socket is its owner's alone, and requests hold at most 4096 words" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var path_buf: [300]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/c.sock", .{dir}, 0);
+    var listener = try listen(io, path);
+    defer listener.close(io);
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(.SUCCESS, sys.lstat(path, &attr));
+    try testing.expectEqual(0o600, attr.mode & 0o777);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]u32{ 4096, 4097 }) |count| {
+        var request: Io.Writer.Allocating = .init(arena);
+        try request.writer.writeInt(u32, count, .big);
+        for (0..count) |_| try request.writer.writeInt(u32, 0, .big);
+        var r: Io.Reader = .fixed(request.written());
+        if (count <= 4096) {
+            try testing.expectEqual(count, (try readRequest(&r, arena)).len);
+        } else try testing.expectError(error.TooLong, readRequest(&r, arena));
+    }
+    // Words of at most 16 MiB: a longer one is refused before it's read.
+    var r: Io.Reader = .fixed(&.{ 0, 0, 0, 1, 0x01, 0, 0, 1 });
+    try testing.expectError(error.TooLong, readRequest(&r, arena));
+}
+
 test "a command answered with stop gets its reply, then serve returns" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

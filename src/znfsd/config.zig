@@ -1242,6 +1242,65 @@ test "an edit that wouldn't read back is refused, and the file left alone" {
     try testing.expectEqualStrings("group lab 10.1.0.0/16\n", try tmp.dir.readFileAlloc(io, "znfsd.conf", arena, .unlimited));
 }
 
+test "CRLF line endings read as LF" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c = try parseOk(arena, "export /nonexistent/a * ro\r\ngroup lab 10.1.0.0/16 # building 1\r\n\r\nmap art 501 1000\r\n");
+    const loaded = try c.load(arena);
+    try testing.expectEqual(1, loaded.rules.items.len);
+    try testing.expect(loaded.rules.items[0].options.read_only);
+    try testing.expectEqual(1, loaded.groups.get("lab").?.items.len);
+    try testing.expectEqual(1000, loaded.maps.get("art").?.items[0].remote.?.uid.?);
+}
+
+test "a file past 16 MiB is refused whole, a missing one is empty" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const path = try std.fmt.allocPrint(arena, "{s}/znfsd.conf", .{buf[0..try tmp.dir.realPath(io, &buf)]});
+    var err: Io.Writer.Allocating = .init(arena);
+
+    try testing.expectEqual(0, (try read(io, arena, path, &err.writer)).?.lines.items.len);
+    // A blank line of 16 MiB is read.
+    const blank = try arena.alloc(u8, max_size);
+    @memset(blank, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "znfsd.conf", .data = blank });
+    try testing.expectEqual(1, (try read(io, arena, path, &err.writer)).?.lines.items.len);
+    try testing.expectEqualStrings("", err.written());
+    // A byte more is refused, unread.
+    const larger = try tmp.dir.openFile(io, "znfsd.conf", .{ .mode = .read_write });
+    try larger.setLength(io, max_size + 1);
+    larger.close(io);
+    try testing.expect(try read(io, arena, path, &err.writer) == null);
+    try testing.expectStringEndsWith(err.written(), "znfsd.conf: larger than 16777216 bytes\n");
+}
+
+test "the config file's default path" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    try testing.expectError(error.NoHome, defaultPath(arena, &environ, false));
+    try testing.expectEqualStrings("/etc/znfsd/znfsd.conf", try defaultPath(arena, &environ, true));
+    try environ.put("HOME", "/home/hal");
+    try testing.expectEqualStrings("/etc/znfsd/znfsd.conf", try defaultPath(arena, &environ, true));
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expectEqualStrings("/home/hal/Library/Application Support/znfsd/znfsd.conf", try defaultPath(arena, &environ, false));
+        // macOS has no XDG directories.
+        try environ.put("XDG_CONFIG_HOME", "/home/hal/xdg");
+        try testing.expectEqualStrings("/home/hal/Library/Application Support/znfsd/znfsd.conf", try defaultPath(arena, &environ, false));
+    } else {
+        try testing.expectEqualStrings("/home/hal/.config/znfsd/znfsd.conf", try defaultPath(arena, &environ, false));
+        try environ.put("XDG_CONFIG_HOME", "/home/hal/xdg");
+        try testing.expectEqualStrings("/home/hal/xdg/znfsd/znfsd.conf", try defaultPath(arena, &environ, false));
+    }
+}
+
 test "words that need it are quoted, and read back" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

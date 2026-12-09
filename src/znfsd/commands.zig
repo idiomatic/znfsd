@@ -590,6 +590,34 @@ test "clients needing quotes are written so the file reads back" {
     try testing.expectEqualStrings("", s.err.written());
 }
 
+test "export set replaces a rule's options, where add merges them" {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    const c = s.context();
+    try testing.expectEqual(1, try run(c, .@"export", .set, &.{ s.dir, "*", "ro" }));
+    try testing.expectStringEndsWith(s.err.written(), try std.fmt.allocPrint(s.arena.allocator(), "znfsd: no rule for {s} *; use export add\n", .{s.dir}));
+    try testing.expectEqual(0, try run(c, .map, .add, &.{ "art", "501", "1000" }));
+    try testing.expectEqual(0, try run(c, .@"export", .add, &.{ s.dir, "*", "ro", "squash=all" }));
+    try testing.expectEqual(0, try run(c, .@"export", .add, &.{ s.dir, "*", "map=art" }));
+    try testing.expectStringEndsWith(try s.text(), try std.fmt.allocPrint(s.arena.allocator(), "export {s} * ro squash=all map=art\n", .{s.dir}));
+    try testing.expectEqual(0, try run(c, .@"export", .set, &.{ s.dir, "*", "rw" }));
+    try testing.expectStringEndsWith(try s.text(), try std.fmt.allocPrint(s.arena.allocator(), "export {s} * rw squash=root\n", .{s.dir}));
+}
+
+test "host and *.domain clients are refused, by rules and groups" {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    const c = s.context();
+    for ([_][]const u8{ "hal.example.com", "*.example.com" }) |name| {
+        try testing.expectEqual(2, try run(c, .@"export", .add, &.{ s.dir, name }));
+        try testing.expectStringEndsWith(s.err.written(), ": host names aren't matched yet; use an address, CIDR, @group, or *\n");
+        try testing.expectEqual(2, try run(c, .group, .add, &.{ "lab", name }));
+    }
+    try testing.expectEqualStrings("", try s.text());
+}
+
 test "clients are one key however they're written" {
     var s: Scratch = undefined;
     try s.init();
