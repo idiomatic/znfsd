@@ -1,17 +1,18 @@
 //! Process tests: the built `znfsd`, run unprivileged as a process of its
 //! own, checked for what only a real `serve` shows: its signals, its
-//! starts and stops, its state file across them, and its descriptor
-//! limit. Each daemon serves on loopback ports the OS reports free, with
-//! `--no-portmap` (never the fixed NFS ports, nor any portmapper of the
-//! host's), and a config file, state file, and control socket in a short
-//! directory of its own under `/tmp`, so test binaries can run at once.
-//! Every daemon started is stopped and reaped before its test returns;
-//! on Linux, one whose test process dies is killed with it.
+//! starts and stops, its UID lists as a client sees them, and its
+//! descriptor limit. Each daemon serves on loopback ports the OS reports
+//! free, with `--no-portmap` (never the fixed NFS ports, nor any
+//! portmapper of the host's), exporting a directory of its own under
+//! `/tmp`, so test binaries can run at once. Every daemon started is
+//! stopped and reaped before its test returns; on Linux, one whose test
+//! process dies is killed with it. As root (only on Linux, in a throwaway
+//! container), `serve` runs as `nobody`, as it refuses root.
 //!
 //! Root cases (named `root: ...`, below) run only on Linux as root with
 //! ZNFSD_PROCESS_ROOT=1 and nothing at 127.0.0.1:111, as in a throwaway
-//! container: they run `znfsd portmap` on port 111, so `serve` serves NLM
-//! and NSM, and run commands as `nobody`. Elsewhere they skip.
+//! container: `serve` refusing root, and `znfsd portmap` on port 111, with
+//! `--run-as` and with `serve` registering. Elsewhere they skip.
 //!
 //! Each test names the AGENTS.md line it checks.
 
@@ -29,8 +30,8 @@ fn znfsdPath() []const u8 {
     return testing.environ.getPosix("ZNFSD") orelse @import("process_options").znfsd;
 }
 
-/// The daemon's fixed ports, which no test may take.
-const fixed_ports = [_]u16{ 111, 2049, 20048, 32765, 32803 };
+/// The daemon's fixed ports, and the portmapper's, which no test may take.
+const fixed_ports = [_]u16{ 111, 2049, 20048 };
 
 const reply_timeout_ms = 5000;
 
@@ -38,31 +39,31 @@ fn isRoot() bool {
     return std.c.geteuid() == 0;
 }
 
+/// Client UIDs, as AUTH_SYS claims them; none needs to exist.
+const writer: cl.Cred = .{ .uid = 1001, .gid = 1001 };
+const reader: cl.Cred = .{ .uid = 1002, .gid = 1002 };
+const stranger: cl.Cred = .{ .uid = 1003, .gid = 1003 };
+
 // ---------------------------------------------------------------- run directory
 
-/// A directory of the test's own: a share to export, and the config file,
-/// state file, and control socket (in a directory `serve` must make).
+/// A directory of the test's own, holding a share to export and logs.
 const Run = struct {
     io: Io,
     arena: std.heap.ArenaAllocator,
     dir: []const u8,
     share: []const u8,
-    config: []const u8,
-    state: []const u8,
-    socket: []const u8,
-    /// Daemons started, numbering their logs.
+    /// Processes started, numbering their logs.
     starts: u32 = 0,
 
     fn init() !*Run {
         const io = testing.io;
         const r = try testing.allocator.create(Run);
         errdefer testing.allocator.destroy(r);
-        r.* = .{ .io = io, .arena = .init(testing.allocator), .dir = "", .share = "", .config = "", .state = "", .socket = "" };
+        r.* = .{ .io = io, .arena = .init(testing.allocator), .dir = "", .share = "" };
         errdefer r.arena.deinit();
         const a = r.arena.allocator();
         var rnd: [6]u8 = undefined;
         io.random(&rnd);
-        // Short, as a socket's path is at most 103 bytes on macOS.
         const made = try std.fmt.allocPrint(a, "/tmp/znfsd-{x}", .{&rnd});
         try Io.Dir.cwd().createDir(io, made, .default_dir);
         errdefer Io.Dir.cwd().deleteTree(io, made) catch {};
@@ -71,13 +72,10 @@ const Run = struct {
         r.dir = try a.dupe(u8, buf[0..n]);
         r.share = try r.path("share");
         try Io.Dir.cwd().createDir(io, r.share, .default_dir);
-        // As root, calls come as an ordinary user, who must write here.
+        // As root, `serve` runs as `nobody`, who must write here.
         if (isRoot()) {
             if (std.c.chmod(try a.dupeSentinel(u8, r.share, 0), 0o777) != 0) return error.ChmodFailed;
         }
-        r.config = try r.path("znfsd.conf");
-        r.state = try r.path("state");
-        r.socket = try r.path("sock/control");
         return r;
     }
 
@@ -99,40 +97,11 @@ const Run = struct {
         return Io.Dir.cwd().readFileAlloc(r.io, try r.path(name), r.arena.allocator(), .limited(1 << 20));
     }
 
-    /// The global options naming this run's files.
-    fn globals(r: *Run) [7][]const u8 {
-        return .{ znfsdPath(), "--socket", r.socket, "--config", r.config, "--state", r.state };
-    }
-
-    /// Runs a znfsd command (not `serve`) to its end.
-    fn command(r: *Run, args: []const []const u8) !Result {
-        const a = r.arena.allocator();
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &r.globals());
-        try argv.appendSlice(a, args);
-        return runArgv(a, r.io, argv.items);
+    /// The share, exported to 127.0.0.1 with `options`.
+    fn exportWith(r: *Run, options: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(r.arena.allocator(), "{s}:{s}:127.0.0.1", .{ r.share, options });
     }
 };
-
-const Result = struct {
-    code: ?u8,
-    stdout: []const u8,
-    stderr: []const u8,
-
-    fn expectCode(res: Result, want: u8) !void {
-        if (res.code == want) return;
-        std.debug.print("exit {?d}, want {d}\nstdout: {s}\nstderr: {s}\n", .{ res.code, want, res.stdout, res.stderr });
-        return error.TestUnexpectedResult;
-    }
-};
-
-fn runArgv(a: Allocator, io: Io, argv: []const []const u8) !Result {
-    const res = try std.process.run(a, io, .{ .argv = argv });
-    return .{ .code = switch (res.term) {
-        .exited => |c| c,
-        else => null,
-    }, .stdout = res.stdout, .stderr = res.stderr };
-}
 
 // ---------------------------------------------------------------- ports
 
@@ -158,13 +127,10 @@ fn sparePort(io: Io, taken: []const u16) !u16 {
 const Ports = struct {
     nfs: u16,
     mount: u16,
-    stat: u16,
-    lock: u16,
 
     fn spare(io: Io) !Ports {
-        var p: [4]u16 = undefined;
-        for (&p, 0..) |*x, i| x.* = try sparePort(io, p[0..i]);
-        return .{ .nfs = p[0], .mount = p[1], .stat = p[2], .lock = p[3] };
+        const nfs = try sparePort(io, &.{});
+        return .{ .nfs = nfs, .mount = try sparePort(io, &.{nfs}) };
     }
 };
 
@@ -181,16 +147,13 @@ const Exit = struct {
 const StartOptions = struct {
     /// Never false where a portmapper may answer at 127.0.0.1:111.
     no_portmap: bool = true,
-    /// Global options after the run's files.
-    globals: []const []const u8 = &.{},
     /// Arguments after `serve`'s ports and `--no-portmap`: exports.
     args: []const []const u8 = &.{},
     /// Lowers RLIMIT_NOFILE, soft and hard, so znfsd can't raise it.
     nofile: ?u64 = null,
-    /// Holds the stat and lock ports over UDP, which znfsd binds first,
-    /// so a serve that binds them fails to start, and no other run's
-    /// daemon can take them.
-    hold_locking_ports: bool = false,
+    /// Runs it as root, which it refuses; else as root, it runs as
+    /// `nobody`.
+    as_root: bool = false,
 };
 
 /// A `znfsd serve` started by `start` and ended by `deinit`, which kills
@@ -201,31 +164,19 @@ const Daemon = struct {
     ports: Ports,
     log: []const u8,
     exit: ?Exit = null,
-    /// The stat and lock ports' UDP sockets, if held.
-    held: ?[2]net.Socket = null,
-    /// Serves `start` spawned, each advancing the NSM state number, as
-    /// one that loses a port to another process does so before binding.
-    spawned: u32 = 1,
 
-    /// Starts serve and waits until it answers NULL on its NFS port and
-    /// `activity` through its socket, retrying with other ports if one was
-    /// taken meanwhile.
+    /// Starts serve and waits until it answers NULL on its NFS and MOUNT
+    /// ports, retrying with other ports if one was taken meanwhile.
     fn start(r: *Run, o: StartOptions) !Daemon {
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             var d = try spawnOnly(r, o);
-            d.spawned = attempt + 1;
             errdefer d.deinit();
             if (try d.ready()) return d;
             d.deinit();
             const text = r.read(std.fs.path.basename(d.log)) catch "";
-            // Another process took a port the daemon was to bind; not one
-            // held, which the daemon mustn't bind.
-            const a = r.arena.allocator();
-            const collided = std.mem.indexOf(u8, text, try std.fmt.allocPrint(a, ":{d} is in use", .{d.ports.nfs})) != null or
-                std.mem.indexOf(u8, text, try std.fmt.allocPrint(a, ":{d} is in use", .{d.ports.mount})) != null or
-                (!o.hold_locking_ports and std.mem.indexOf(u8, text, "is in use") != null);
-            if (!collided or attempt >= 4) {
+            // Another process took a port the daemon was to bind.
+            if (std.mem.indexOf(u8, text, "is in use") == null or attempt >= 4) {
                 std.debug.print("znfsd didn't start; its log:\n{s}\n", .{text});
                 return error.ServerDidNotStart;
             }
@@ -234,47 +185,27 @@ const Daemon = struct {
 
     /// Starts serve on spare ports, not waiting for it.
     fn spawnOnly(r: *Run, o: StartOptions) !Daemon {
-        r.starts += 1;
-        const log = try r.path(try std.fmt.allocPrint(r.arena.allocator(), "serve-{d}.log", .{r.starts}));
-        var d: Daemon = .{ .run = r, .pid = undefined, .ports = try .spare(r.io), .log = log };
-        if (o.hold_locking_ports) {
-            var held: [2]net.Socket = undefined;
-            for (&held, [_]u16{ d.ports.stat, d.ports.lock }, 0..) |*h, port, i| {
-                const at: net.IpAddress = .{ .ip4 = .loopback(port) };
-                h.* = at.bind(r.io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
-                    for (held[0..i]) |x| x.close(r.io);
-                    return err;
-                };
-            }
-            d.held = held;
-        }
-        errdefer d.release();
-        d.pid = try d.spawn(o);
-        return d;
-    }
-
-    fn spawn(d: *Daemon, o: StartOptions) !std.c.pid_t {
-        const r = d.run;
         const a = r.arena.allocator();
+        r.starts += 1;
+        const log = try r.path(try std.fmt.allocPrint(a, "serve-{d}.log", .{r.starts}));
+        var d: Daemon = .{ .run = r, .pid = undefined, .ports = try .spare(r.io), .log = log };
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &r.globals());
-        try argv.appendSlice(a, o.globals);
-        try argv.appendSlice(a, &.{ "--bind", "127.0.0.1", "serve" });
+        try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1", "serve" });
         if (o.no_portmap) try argv.append(a, "--no-portmap");
-        inline for (.{ .{ "--nfs-port", "nfs" }, .{ "--mount-port", "mount" }, .{ "--stat-port", "stat" }, .{ "--lock-port", "lock" } }) |x| {
-            try argv.appendSlice(a, &.{ x[0], try std.fmt.allocPrint(a, "{d}", .{@field(d.ports, x[1])}) });
-        }
+        try argv.appendSlice(a, &.{
+            "--nfs-port",   try std.fmt.allocPrint(a, "{d}", .{d.ports.nfs}),
+            "--mount-port", try std.fmt.allocPrint(a, "{d}", .{d.ports.mount}),
+        });
         try argv.appendSlice(a, o.args);
-        return forkExec(a, r.io, argv.items, d.log, .{ .nofile = o.nofile });
+        const user: ?User = if (isRoot() and !o.as_root) try serveUser() else null;
+        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user });
+        return d;
     }
 
     fn ready(d: *Daemon) !bool {
         for (0..200) |_| {
             if (try d.poll()) return false;
-            if (d.answers(.nfs)) {
-                const res = try d.run.command(&.{"activity"});
-                if (res.code == 0) return true;
-            }
+            if (d.answers(.nfs) and d.answers(.mount)) return true;
             try d.run.io.sleep(.fromMilliseconds(50), .awake);
         }
         return false;
@@ -282,21 +213,20 @@ const Daemon = struct {
 
     /// Whether `program` answers NULL over a new TCP connection.
     fn answers(d: *Daemon, program: cl.Program) bool {
-        const c = d.connect(program, 1000) catch return false;
+        const c = d.connect(program, null, 1000) catch return false;
         defer c.deinit();
         const reply = c.call(0, "") catch return false;
         defer reply.deinit();
         return reply.outcome == .success;
     }
 
-    fn connect(d: *Daemon, program: cl.Program, timeout_ms: u32) !*cl.Conn {
+    fn connect(d: *Daemon, program: cl.Program, cred: ?cl.Cred, timeout_ms: u32) !*cl.Conn {
         const port = switch (program) {
             .nfs => d.ports.nfs,
             .mount => d.ports.mount,
-            .nsm => d.ports.stat,
-            .nlm => d.ports.lock,
+            else => return error.NotServed,
         };
-        return cl.Conn.connect(testing.allocator, d.run.io, .{ .ip4 = .loopback(port) }, program, caller(), timeout_ms, "process test");
+        return cl.Conn.connect(testing.allocator, d.run.io, .{ .ip4 = .loopback(port) }, program, cred, timeout_ms, "process test");
     }
 
     /// Reaps the daemon if it has exited; true if it has.
@@ -338,18 +268,16 @@ const Daemon = struct {
         return !try d.poll();
     }
 
+    fn logText(d: *Daemon) ![]const u8 {
+        return d.run.read(std.fs.path.basename(d.log));
+    }
+
     fn showLog(d: *Daemon) void {
-        const text = d.run.read(std.fs.path.basename(d.log)) catch return;
+        const text = d.logText() catch return;
         std.debug.print("znfsd's log ({s}):\n{s}\n", .{ d.log, text });
     }
 
-    fn release(d: *Daemon) void {
-        if (d.held) |held| for (held) |h| h.close(d.run.io);
-        d.held = null;
-    }
-
     fn deinit(d: *Daemon) void {
-        d.release();
         if (d.exit != null) return;
         _ = std.c.kill(d.pid, .KILL);
         var status: c_int = 0;
@@ -357,14 +285,28 @@ const Daemon = struct {
         d.exit = .{ .code = null, .signal = .KILL, .cpu_us = 0 };
     }
 
-    /// Stops it through its control socket; it must exit 0.
+    /// Stops it with SIGTERM; it must exit 0.
     fn stop(d: *Daemon) !void {
-        const res = try d.run.command(&.{"stop"});
-        try res.expectCode(0);
+        try d.signal(.TERM);
         const e = try d.wait(10_000);
         try testing.expectEqual(@as(?u8, 0), e.code);
     }
 };
+
+const User = struct { uid: u32, gid: u32 };
+
+fn nobody() !User {
+    const pw = std.c.getpwnam("nobody") orelse return error.NoUserNobody;
+    if (pw.uid == 0) return error.NobodyIsRoot;
+    return .{ .uid = pw.uid, .gid = pw.gid };
+}
+
+/// Whom `serve` runs as, when the tests run as root, which it refuses:
+/// `nobody`, on Linux; elsewhere, as root, the test skips.
+fn serveUser() !User {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    return nobody();
+}
 
 /// How `forkExec` starts a child.
 const Child = struct {
@@ -414,18 +356,11 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
     return pid;
 }
 
-/// The credentials calls carry: our own, or, as root (whom the default
-/// squash makes `nobody`), an ordinary user's.
-fn caller() cl.Cred {
-    if (isRoot()) return .{ .uid = 4242, .gid = 4242 };
-    return .{ .uid = std.c.getuid(), .gid = std.c.getgid() };
-}
-
 // ---------------------------------------------------------------- calls
 
-/// MNT of `path`: its root handle, or null if refused.
-fn mnt(d: *Daemon, path: []const u8) !?cl.Fh {
-    const c = try d.connect(.mount, reply_timeout_ms);
+/// MNT of `path` as `cred`: its root handle, or null if refused.
+fn mnt(d: *Daemon, path: []const u8, cred: cl.Cred) !?cl.Fh {
+    const c = try d.connect(.mount, cred, reply_timeout_ms);
     defer c.deinit();
     var args: cl.Args = .init(testing.allocator);
     defer args.deinit();
@@ -438,14 +373,17 @@ fn mnt(d: *Daemon, path: []const u8) !?cl.Fh {
     return try cl.fh(&dec);
 }
 
-const Written = struct { status: u32, verf: [8]u8 = @splat(0) };
+/// A handle, or the status refusing one.
+const Made = union(enum) { fh: cl.Fh, status: cl.Status };
 
-/// Calls on one NFS connection.
+const Written = struct { status: cl.Status, verf: [8]u8 = @splat(0) };
+
+/// Calls on one NFS connection, as one caller.
 const Nfs = struct {
     c: *cl.Conn,
 
-    fn open(d: *Daemon) !Nfs {
-        return .{ .c = try d.connect(.nfs, reply_timeout_ms) };
+    fn open(d: *Daemon, cred: cl.Cred) !Nfs {
+        return .{ .c = try d.connect(.nfs, cred, reply_timeout_ms) };
     }
 
     fn close(n: Nfs) void {
@@ -459,8 +397,12 @@ const Nfs = struct {
         return reply;
     }
 
-    /// CREATE UNCHECKED of `name` in `dir`; its handle.
-    fn create(n: Nfs, dir: cl.Fh, name: []const u8) !cl.Fh {
+    fn status(dec: *cl.Decoder) !cl.Status {
+        return @fromBackingInt(try dec.u32_());
+    }
+
+    /// CREATE UNCHECKED of `name` in `dir`.
+    fn create(n: Nfs, dir: cl.Fh, name: []const u8) !Made {
         var args: cl.Args = .init(testing.allocator);
         defer args.deinit();
         try cl.dirop(&args, dir, name);
@@ -469,19 +411,69 @@ const Nfs = struct {
         const reply = try n.call(.create, &args);
         defer reply.deinit();
         var dec = reply.decoder();
-        try testing.expectEqual(@as(u32, 0), try dec.u32_());
-        return (try cl.postOpFh(&dec)) orelse error.NoHandle;
+        const s = try status(&dec);
+        if (s != .ok) return .{ .status = s };
+        return .{ .fh = (try cl.postOpFh(&dec)) orelse return error.NoHandle };
     }
 
-    fn lookup(n: Nfs, dir: cl.Fh, name: []const u8) !cl.Fh {
+    fn lookup(n: Nfs, dir: cl.Fh, name: []const u8) !Made {
         var args: cl.Args = .init(testing.allocator);
         defer args.deinit();
         try cl.dirop(&args, dir, name);
         const reply = try n.call(.lookup, &args);
         defer reply.deinit();
         var dec = reply.decoder();
-        try testing.expectEqual(@as(u32, 0), try dec.u32_());
-        return cl.fh(&dec);
+        const s = try status(&dec);
+        if (s != .ok) return .{ .status = s };
+        return .{ .fh = try cl.fh(&dec) };
+    }
+
+    fn getattr(n: Nfs, file: cl.Fh) !cl.Status {
+        var args: cl.Args = .init(testing.allocator);
+        defer args.deinit();
+        try args.opaque_(file.slice());
+        const reply = try n.call(.getattr, &args);
+        defer reply.deinit();
+        var dec = reply.decoder();
+        return status(&dec);
+    }
+
+    /// ACCESS of `bits`: the bits granted, or the status refusing it.
+    fn access(n: Nfs, file: cl.Fh, bits: u32) !u32 {
+        var args: cl.Args = .init(testing.allocator);
+        defer args.deinit();
+        try args.opaque_(file.slice());
+        try args.u32_(bits);
+        const reply = try n.call(.access, &args);
+        defer reply.deinit();
+        var dec = reply.decoder();
+        try testing.expectEqual(cl.Status.ok, try status(&dec));
+        _ = try cl.postOp(&dec);
+        return dec.u32_();
+    }
+
+    fn setattr(n: Nfs, file: cl.Fh, attr: cl.Sattr) !cl.Status {
+        var args: cl.Args = .init(testing.allocator);
+        defer args.deinit();
+        try args.opaque_(file.slice());
+        try args.sattr(attr);
+        try args.boolean(false); // no guard
+        const reply = try n.call(.setattr, &args);
+        defer reply.deinit();
+        var dec = reply.decoder();
+        return status(&dec);
+    }
+
+    fn read(n: Nfs, file: cl.Fh, count: u32) !cl.Status {
+        var args: cl.Args = .init(testing.allocator);
+        defer args.deinit();
+        try args.opaque_(file.slice());
+        try args.u64_(0);
+        try args.u32_(count);
+        const reply = try n.call(.read, &args);
+        defer reply.deinit();
+        var dec = reply.decoder();
+        return status(&dec);
     }
 
     fn write(n: Nfs, file: cl.Fh, offset: u64, data: []const u8) !Written {
@@ -495,12 +487,12 @@ const Nfs = struct {
         const reply = try n.call(.write, &args);
         defer reply.deinit();
         var dec = reply.decoder();
-        const status = try dec.u32_();
+        const s = try status(&dec);
         _ = try cl.wcc(&dec);
-        if (status != 0) return .{ .status = status };
+        if (s != .ok) return .{ .status = s };
         _ = try dec.u32_(); // count
         _ = try dec.u32_(); // committed
-        return .{ .status = status, .verf = (try dec.fixedOpaque(8))[0..8].* };
+        return .{ .status = s, .verf = (try dec.fixedOpaque(8))[0..8].* };
     }
 
     fn commit(n: Nfs, file: cl.Fh) !Written {
@@ -512,12 +504,31 @@ const Nfs = struct {
         const reply = try n.call(.commit, &args);
         defer reply.deinit();
         var dec = reply.decoder();
-        const status = try dec.u32_();
+        const s = try status(&dec);
         _ = try cl.wcc(&dec);
-        if (status != 0) return .{ .status = status };
-        return .{ .status = status, .verf = (try dec.fixedOpaque(8))[0..8].* };
+        if (s != .ok) return .{ .status = s };
+        return .{ .status = s, .verf = (try dec.fixedOpaque(8))[0..8].* };
     }
 };
+
+/// The handle `made` holds; fails the test with its status if refused.
+fn handle(made: Made) !cl.Fh {
+    return switch (made) {
+        .fh => |h| h,
+        .status => |s| {
+            std.debug.print("refused: {t}\n", .{s});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+/// The status `made` holds; ok if it holds a handle.
+fn statusOf(made: Made) cl.Status {
+    return switch (made) {
+        .fh => .ok,
+        .status => |s| s,
+    };
+}
 
 /// Whether anything accepts TCP connections at 127.0.0.1:`port`.
 fn listening(io: Io, port: u16) bool {
@@ -527,70 +538,193 @@ fn listening(io: Io, port: u16) bool {
     return true;
 }
 
-fn shareExport(r: *Run) ![]const u8 {
-    return std.fmt.allocPrint(r.arena.allocator(), "{s}:rw:127.0.0.1", .{r.share});
-}
-
 // ---------------------------------------------------------------- tests
 
-// AGENTS.md, Config and state files, SIGHUP: "ignored, rather than ending
-// the daemon as by default, as nothing needs a reload".
-test "SIGHUP is ignored, and a hand edit still applies by reread" {
+// AGENTS.md, Daemon, Stopping: "SIGHUP is ignored, rather than ending the
+// daemon as by default".
+test "SIGHUP is ignored" {
     const r = try Run.init();
     defer r.deinit();
-    const other = try r.path("other");
-    try Io.Dir.cwd().createDir(r.io, other, .default_dir);
-    try r.write("znfsd.conf", try std.fmt.allocPrint(r.arena.allocator(), "export {s} 127.0.0.1\n", .{r.share}));
-    var d = try Daemon.start(r, .{});
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")} });
     defer d.deinit();
     errdefer d.showLog();
-    try testing.expect(try mnt(&d, r.share) != null);
-    try testing.expect(try mnt(&d, other) == null);
-
     for (0..3) |_| try d.signal(.HUP);
     try r.io.sleep(.fromMilliseconds(300), .awake);
     try testing.expect(try d.running());
     try testing.expect(d.answers(.nfs));
-
-    // The hand edit applies with no signal; rereads come at most once a
-    // second, so it may take that long.
-    try r.write("znfsd.conf", try std.fmt.allocPrint(r.arena.allocator(), "export {s} 127.0.0.1\nexport {s} 127.0.0.1\n", .{ r.share, other }));
-    try d.signal(.HUP);
-    var mounted = false;
-    for (0..30) |_| {
-        if (try mnt(&d, other) != null) {
-            mounted = true;
-            break;
-        }
-        try r.io.sleep(.fromMilliseconds(100), .awake);
-    }
-    try testing.expect(mounted);
-    try testing.expect(try d.running());
+    try testing.expect(try mnt(&d, r.share, stranger) != null);
     try d.stop();
+}
+
+// AGENTS.md, Daemon, Stopping: "SIGINT or SIGTERM ends `serve` and
+// `portmap`, exiting 0".
+test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
+    const r = try Run.init();
+    defer r.deinit();
+    for (0..3) |_| for ([_]std.posix.SIG{ .INT, .TERM }) |sig| {
+        var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")} });
+        defer d.deinit();
+        errdefer d.showLog();
+        try d.signal(sig);
+        const e = try d.wait(10_000);
+        try testing.expectEqual(@as(?u8, 0), e.code);
+    };
+}
+
+// AGENTS.md, Identity and access, UID lists: "each rule's `writers` and
+// `readers` list client UIDs (AUTH_SYS), or `*` for all; default no
+// writers, `readers=*`; a writer is a reader too"; Procedures; ACCESS;
+// and Exports, MNT: "UID lists don't apply".
+test "UID lists: a writer writes, a reader reads but can't write, and others can't look up" {
+    const r = try Run.init();
+    defer r.deinit();
+    try r.write("share/seed", "seed\n");
+    const open_dir = try r.path("open");
+    try Io.Dir.cwd().createDir(r.io, open_dir, .default_dir);
+    try r.write("open/seed", "seed\n");
+    const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
+    // `open` with the defaults: read-only, to every UID.
+    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{open_dir});
+    var d = try Daemon.start(r, .{ .args = &.{ try r.exportWith(uids), open_export } });
+    defer d.deinit();
+    errdefer d.showLog();
+
+    // MNT needs only the host rule, so anyone mounts.
+    const root = (try mnt(&d, r.share, stranger)).?;
+    const open_root = (try mnt(&d, open_dir, writer)).?;
+    const asked = cl.access.read | cl.access.lookup | cl.access.modify | cl.access.extend | cl.access.delete;
+
+    // The writer: everything.
+    {
+        const n: Nfs = try .open(&d, writer);
+        defer n.close();
+        try testing.expectEqual(asked, try n.access(root, asked));
+        const made = try handle(try n.create(root, "made"));
+        const w = try n.write(made, 0, "made\n");
+        try testing.expectEqual(cl.Status.ok, w.status);
+        try testing.expectEqual(cl.Status.ok, (try n.commit(made)).status);
+        const seed = try handle(try n.lookup(root, "seed"));
+        try testing.expectEqual(cl.Status.ok, try n.read(seed, 5));
+        // With the defaults, no one writes, not even this export's writer.
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(open_root, "made")));
+        try testing.expectEqual(cl.Status.ok, statusOf(try n.lookup(open_root, "seed")));
+    }
+    // The reader: reads, but nothing changes.
+    {
+        const n: Nfs = try .open(&d, reader);
+        defer n.close();
+        try testing.expectEqual(cl.access.read | cl.access.lookup, try n.access(root, asked));
+        const seed = try handle(try n.lookup(root, "seed"));
+        try testing.expectEqual(cl.Status.ok, try n.read(seed, 5));
+        const made = try handle(try n.lookup(root, "made"));
+        try testing.expectEqual(cl.Status.acces, (try n.write(made, 0, "skynet")).status);
+        try testing.expectEqual(cl.Status.acces, (try n.commit(made)).status);
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    // Anyone else: attributes, as clients mount as root, and nothing more.
+    {
+        const n: Nfs = try .open(&d, stranger);
+        defer n.close();
+        try testing.expectEqual(cl.Status.ok, try n.getattr(root));
+        try testing.expectEqual(@as(u32, 0), try n.access(root, asked));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.lookup(root, "seed")));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+        // Where readers are `*`, it reads.
+        const seed = try handle(try n.lookup(open_root, "seed"));
+        try testing.expectEqual(cl.Status.ok, try n.read(seed, 5));
+    }
+    // Nothing the refused calls asked for happened.
+    try testing.expectEqualStrings("made\n", try r.read("share/made"));
+    try testing.expectError(error.FileNotFound, r.read("share/skynet"));
+    try testing.expectError(error.FileNotFound, r.read("open/made"));
+    try d.stop();
+}
+
+// AGENTS.md, Identity and access, UID lists: "`*` for all"; and "UID 0 is
+// an ordinary UID".
+test "UID lists: writers=* admits every UID, and UID 0 only as listed" {
+    const r = try Run.init();
+    defer r.deinit();
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("writers=*")} });
+    defer d.deinit();
+    errdefer d.showLog();
+    const root = (try mnt(&d, r.share, stranger)).?;
+    for ([_]cl.Cred{ stranger, .{ .uid = 0, .gid = 0 } }, [_][]const u8{ "stranger", "zero" }) |cred, name| {
+        const n: Nfs = try .open(&d, cred);
+        defer n.close();
+        _ = try handle(try n.create(root, name));
+    }
+    try d.stop();
+
+    // UID 0 listed as a reader alone reads, and can't write.
+    var again = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=0")} });
+    defer again.deinit();
+    errdefer again.showLog();
+    const root2 = (try mnt(&again, r.share, stranger)).?;
+    const n: Nfs = try .open(&again, .{ .uid = 0, .gid = 0 });
+    defer n.close();
+    _ = try handle(try n.lookup(root2, "zero"));
+    try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root2, "root")));
+    const other: Nfs = try .open(&again, stranger);
+    defer other.close();
+    try testing.expectEqual(cl.Status.acces, statusOf(try other.lookup(root2, "zero")));
+    try again.stop();
+}
+
+// AGENTS.md, Identity and access, Owner override: "the daemon opens a
+// file it owns whatever its mode, ... for writers only, so a writer keeps
+// writing a file it made read-only"; and Owners: "SETATTR of an owner or
+// group other than the file's answers PERM".
+test "a writer writes a file made read-only, a reader can't, and owners can't change" {
+    const r = try Run.init();
+    defer r.deinit();
+    const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith(uids)} });
+    defer d.deinit();
+    errdefer d.showLog();
+    const root = (try mnt(&d, r.share, writer)).?;
+    const n: Nfs = try .open(&d, writer);
+    defer n.close();
+    const file = try handle(try n.create(root, "locked"));
+    try testing.expectEqual(cl.Status.ok, try n.setattr(file, .{ .mode = 0o444 }));
+    try testing.expectEqual(cl.Status.ok, (try n.write(file, 0, "still")).status);
+    try testing.expectEqual(cl.Status.ok, (try n.commit(file)).status);
+    try testing.expectEqual(cl.Status.ok, try n.read(file, 5));
+    // The owner and group stay the daemon's.
+    try testing.expectEqual(cl.Status.perm, try n.setattr(file, .{ .uid = writer.uid }));
+    try testing.expectEqual(cl.Status.perm, try n.setattr(file, .{ .gid = 4242 }));
+    const other: Nfs = try .open(&d, reader);
+    defer other.close();
+    try testing.expectEqual(cl.Status.acces, (try other.write(file, 0, "skynet")).status);
+    try testing.expectEqual(cl.Status.acces, try other.setattr(file, .{ .mode = 0o666 }));
+    try d.stop();
+    try testing.expectEqualStrings("still", try r.read("share/locked"));
 }
 
 // AGENTS.md, Writes and sync, Write verifier: "the start time, so it
 // changes at each start and clients resend UNSTABLE writes a restart may
-// have lost".
-test "the write verifier is constant within a run and changes at each start" {
+// have lost"; and File handles: "they name a file without its path, so
+// survive renames and restarts" (an export root's, everywhere).
+test "the write verifier is constant within a run and changes at each start, and the root handle survives" {
     const r = try Run.init();
     defer r.deinit();
-    const exported = try shareExport(r);
+    const exported = try r.exportWith(try std.fmt.allocPrint(r.arena.allocator(), "writers={d}", .{writer.uid}));
 
     var first: [8]u8 = undefined;
+    var root: cl.Fh = undefined;
     {
         var d = try Daemon.start(r, .{ .args = &.{exported} });
         defer d.deinit();
         errdefer d.showLog();
-        const root = (try mnt(&d, r.share)).?;
-        const n: Nfs = try .open(&d);
+        root = (try mnt(&d, r.share, writer)).?;
+        const n: Nfs = try .open(&d, writer);
         defer n.close();
-        const file = try n.create(root, "f");
+        const file = try handle(try n.create(root, "f"));
         const w1 = try n.write(file, 0, "one");
-        try testing.expectEqual(@as(u32, 0), w1.status);
+        try testing.expectEqual(cl.Status.ok, w1.status);
         const c1 = try n.commit(file);
         const w2 = try n.write(file, 3, "two");
-        try testing.expectEqual(@as(u32, 0), c1.status);
+        try testing.expectEqual(cl.Status.ok, c1.status);
         try testing.expectEqualSlices(u8, &w1.verf, &c1.verf);
         try testing.expectEqualSlices(u8, &w1.verf, &w2.verf);
         first = w1.verf;
@@ -599,85 +733,35 @@ test "the write verifier is constant within a run and changes at each start" {
     var d = try Daemon.start(r, .{ .args = &.{exported} });
     defer d.deinit();
     errdefer d.showLog();
-    const root = (try mnt(&d, r.share)).?;
-    const n: Nfs = try .open(&d);
+    const n: Nfs = try .open(&d, writer);
     defer n.close();
-    const file = try n.lookup(root, "f");
+    // Not mounted again: the earlier run's handle.
+    const file = try handle(try n.lookup(root, "f"));
     const w = try n.write(file, 6, "three");
-    try testing.expectEqual(@as(u32, 0), w.status);
+    try testing.expectEqual(cl.Status.ok, w.status);
     const c = try n.commit(file);
     try testing.expectEqualSlices(u8, &w.verf, &c.verf);
     try testing.expect(!std.mem.eql(u8, &first, &w.verf));
     try d.stop();
+    try testing.expectEqualStrings("onetwothree", try r.read("share/f"));
 }
 
-// AGENTS.md, Network and portmapper, Registration: "`--no-portmap` doesn't
-// register, so clients must name ports, and NLM and NSM are off,
-// monitored hosts kept, untold, for the next start with them"; and
-// Locking, Restart: "advance the NSM state number to the next odd one".
-test "--no-portmap serves no NLM or NSM, keeps monitored hosts, and advances the state to the next odd number" {
+// AGENTS.md, Daemon, Exit status: "a bad value (... an export that
+// doesn't parse or whose path doesn't resolve ...) exits 2 naming it,
+// without the synopsis"; and Exports, Checks.
+test "a bad export exits 2, naming it, without the synopsis or binding a port" {
     const r = try Run.init();
     defer r.deinit();
-    try r.write("state", "# written by hand\nstate 5\nmonitor hal 127.0.0.1\nmonitor perihelion ::1\n");
-    var number: u32 = 5;
-    for (0..2) |_| {
-        // Started with the stat and lock ports held, so it bound neither.
-        var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)}, .hold_locking_ports = true });
+    const missing = try r.path("missing");
+    const cases = [_][]const u8{ missing, try r.exportWith("rw"), try r.exportWith("writers=art") };
+    for (cases) |arg| {
+        var d = try Daemon.spawnOnly(r, .{ .args = &.{arg} });
         defer d.deinit();
-        errdefer d.showLog();
-        number += 2 * d.spawned;
-        const want = number;
-        // The state number is written at the start, before serving.
-        const during = try r.read("state");
-        try testing.expect(std.mem.indexOf(u8, during, try std.fmt.allocPrint(r.arena.allocator(), "\nstate {d}\n", .{want})) != null);
-        try testing.expect(d.answers(.mount));
-        try d.stop();
-        const after = try r.read("state");
-        try testing.expect(std.mem.indexOf(u8, after, try std.fmt.allocPrint(r.arena.allocator(), "\nstate {d}\n", .{want})) != null);
-        try testing.expect(std.mem.indexOf(u8, after, "\nmonitor hal 127.0.0.1\n") != null);
-        try testing.expect(std.mem.indexOf(u8, after, "\nmonitor perihelion ::1\n") != null);
-    }
-}
-
-// AGENTS.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
-// exiting 0"; the same of `serve`, whose `sigwait` takes both; and
-// Daemon and commands, Control socket: "at `--socket` ... its directory
-// made if missing".
-test "SIGINT, SIGTERM, and stop through the socket each end serve with exit 0" {
-    const r = try Run.init();
-    defer r.deinit();
-    for ([_]?std.posix.SIG{ .INT, .TERM, null }) |sig| {
-        var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)} });
-        defer d.deinit();
-        errdefer d.showLog();
-        // Its directory, missing before the first start, was made.
-        const st = try Io.Dir.cwd().statFile(r.io, r.socket, .{});
-        try testing.expectEqual(Io.File.Kind.unix_domain_socket, st.kind);
-        if (sig) |s| {
-            try d.signal(s);
-            const e = try d.wait(10_000);
-            try testing.expectEqual(@as(?u8, 0), e.code);
-        } else try d.stop();
-        // Its socket goes with it, so the next start finds none.
-        try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(r.io, r.socket, .{}));
-    }
-}
-
-// AGENTS.md, Daemon and commands, Control socket and Exit status: `stop`
-// through the socket answers 0 and the daemon exits 0, every time. It
-// once raced: `stop` signaled before writing its reply, and a cancelation
-// landing in the write left the control server waiting forever, about
-// one stop in five on macOS. ZNFSD_STOP_ITERATIONS (default 20) runs it
-// longer, as 300 did to show the fix.
-test "stop answers, and the daemon exits, start after start" {
-    const r = try Run.init();
-    defer r.deinit();
-    const iterations = if (testing.environ.getPosix("ZNFSD_STOP_ITERATIONS")) |text| try std.fmt.parseInt(u32, text, 10) else 20;
-    for (0..iterations) |_| {
-        var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)} });
-        defer d.deinit();
-        errdefer d.showLog();
-        try d.stop();
+        const e = try d.wait(10_000);
+        const text = try d.logText();
+        try testing.expectEqual(@as(?u8, 2), e.code);
+        try testing.expect(std.mem.indexOf(u8, text, arg) != null);
+        try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
     }
 }
 
@@ -691,7 +775,8 @@ test "portmap ends with exit 0 on SIGINT and SIGTERM" {
         while (true) : (attempt += 1) {
             const port = try sparePort(r.io, &.{});
             const a = r.arena.allocator();
-            const log = try r.path(try std.fmt.allocPrint(a, "portmap-{d}.log", .{attempt}));
+            r.starts += 1;
+            const log = try r.path(try std.fmt.allocPrint(a, "portmap-{d}.log", .{r.starts}));
             var d: Daemon = .{ .run = r, .pid = undefined, .ports = undefined, .log = log };
             d.pid = try forkExec(a, r.io, &.{ znfsdPath(), "--bind", "127.0.0.1", "portmap", "--port", try std.fmt.allocPrint(a, "{d}", .{port}) }, log, .{});
             defer d.deinit();
@@ -713,7 +798,7 @@ test "portmap ends with exit 0 on SIGINT and SIGTERM" {
             const e = try d.wait(10_000);
             // Another run's portmap may have answered at the port first,
             // so this one exits finding it taken.
-            const text = try r.read(std.fs.path.basename(log));
+            const text = try d.logText();
             const lost = std.mem.indexOf(u8, text, "is in use") != null or std.mem.indexOf(u8, text, "already answers") != null;
             if (e.code != 0 and lost and attempt < 4) continue;
             try testing.expectEqual(@as(?u8, 0), e.code);
@@ -722,36 +807,13 @@ test "portmap ends with exit 0 on SIGINT and SIGTERM" {
     }
 }
 
-// AGENTS.md, Daemon and commands, Socket peers and claim: "`serve` claims
-// the socket before changing stored state, so a second `serve` changes
-// nothing".
-test "a second serve on a running daemon's socket exits 1, naming it, and changes nothing stored" {
-    const r = try Run.init();
-    defer r.deinit();
-    var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)} });
-    defer d.deinit();
-    errdefer d.showLog();
-    const state = try r.read("state");
-
-    var second = try Daemon.spawnOnly(r, .{ .args = &.{try shareExport(r)} });
-    defer second.deinit();
-    const e = try second.wait(10_000);
-    const text = try r.read(std.fs.path.basename(second.log));
-    try testing.expectEqual(@as(?u8, 1), e.code);
-    try testing.expect(std.mem.indexOf(u8, text, r.socket) != null);
-    try testing.expectEqualStrings(state, try r.read("state"));
-    try testing.expect(try d.running());
-    try testing.expect(d.answers(.nfs));
-    try d.stop();
-}
-
 // AGENTS.md, Limits on clients, TCP connections: "up to 1024 in all, half
 // the descriptor limit (raised to its hard limit at start)".
 test "connections are capped at half the descriptor limit, and serving resumes once they close" {
     const r = try Run.init();
     defer r.deinit();
     const limit = 64;
-    var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)}, .nofile = limit });
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")}, .nofile = limit });
     defer d.deinit();
     errdefer d.showLog();
 
@@ -764,7 +826,7 @@ test "connections are capped at half the descriptor limit, and serving resumes o
     // than the cap's descriptors are left past it, so none run out.
     var served: usize = 0;
     for (0..limit / 2 + 8) |_| {
-        const c = try d.connect(.nfs, reply_timeout_ms);
+        const c = try d.connect(.nfs, null, reply_timeout_ms);
         try conns.append(testing.allocator, c);
         const reply = c.call(0, "") catch continue;
         defer reply.deinit();
@@ -791,11 +853,11 @@ test "connections are capped at half the descriptor limit, and serving resumes o
 test "accepting backs off while descriptors run out, and resumes once they free" {
     const r = try Run.init();
     defer r.deinit();
-    // So low that the daemon's own descriptors (10 on macOS: standard
-    // streams, listeners, control socket) hold over half, and accepting
-    // runs out before the cap at half is reached.
-    const limit = 14;
-    var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)}, .nofile = limit });
+    // So low that the daemon's own descriptors (standard streams and
+    // listeners) hold over half, and accepting runs out before the cap at
+    // half is reached.
+    const limit = 12;
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")}, .nofile = limit });
     defer d.deinit();
     errdefer d.showLog();
 
@@ -807,7 +869,7 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     // Served until descriptors run out, before the cap.
     var served: usize = 0;
     while (served < limit) {
-        const c = try d.connect(.nfs, 300);
+        const c = try d.connect(.nfs, null, 300);
         try conns.append(testing.allocator, c);
         const reply = c.call(0, "") catch break;
         defer reply.deinit();
@@ -824,7 +886,7 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     // 1 s), znfsd tries a few times in the seconds this holds them.
     const queued = 40;
     const first = conns.items.len;
-    for (0..queued) |_| try conns.append(testing.allocator, try d.connect(.nfs, 300));
+    for (0..queued) |_| try conns.append(testing.allocator, try d.connect(.nfs, null, 300));
     try r.io.sleep(.fromMilliseconds(500), .awake);
     var reset: usize = 0;
     for (conns.items[first..]) |c| {
@@ -846,58 +908,12 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     }
     try testing.expect(again);
     try d.stop();
-    const log = try r.read(std.fs.path.basename(d.log));
+    const log = try d.logText();
     try testing.expect(std.mem.indexOf(u8, log, "backing off") != null);
     // None was refused by the cap, which isn't what this checks.
     try testing.expect(std.mem.indexOf(u8, log, "TooManyConnections") == null);
     // Debug builds log every call, so allow well under the time held.
     try testing.expect(d.exit.?.cpu_us < 1_000_000);
-}
-
-// AGENTS.md, Daemon and commands, Commands: "`export add` and `set` need
-// PATH to exist, `list` and `del` take it as given".
-test "export add and set through the daemon need PATH to exist" {
-    const r = try Run.init();
-    defer r.deinit();
-    var d = try Daemon.start(r, .{});
-    defer d.deinit();
-    errdefer d.showLog();
-    const missing = try r.path("missing");
-    for ([_][]const u8{ "add", "set" }) |verb| {
-        const res = try r.command(&.{ "export", verb, missing, "127.0.0.1", "rw" });
-        try res.expectCode(1);
-        try testing.expect(std.mem.indexOf(u8, res.stderr, missing) != null);
-    }
-    try testing.expect(try mnt(&d, missing) == null);
-    try (try r.command(&.{ "export", "add", r.share, "127.0.0.1" })).expectCode(0);
-    try (try r.command(&.{ "export", "set", r.share, "127.0.0.1", "ro" })).expectCode(0);
-    try testing.expect(try mnt(&d, r.share) != null);
-    // `del` takes PATH as given: a rule outlives its directory.
-    const gone = try r.path("gone");
-    try Io.Dir.cwd().createDir(r.io, gone, .default_dir);
-    try (try r.command(&.{ "export", "add", gone, "127.0.0.1" })).expectCode(0);
-    try Io.Dir.cwd().deleteDir(r.io, gone);
-    try (try r.command(&.{ "export", "del", gone })).expectCode(0);
-    try d.stop();
-}
-
-// AGENTS.md, Daemon and commands, Exit status: "a bad value (... `--run-as`
-// not as root or naming no user ...) exits 2 naming it, without the
-// synopsis".
-test "--run-as refusals exit 2, naming it, without the synopsis" {
-    const r = try Run.init();
-    defer r.deinit();
-    // Not as root, any user is refused; as root, one that doesn't exist.
-    const user = if (isRoot()) "znfsd-no-such-user" else "nobody";
-    // Spawned, not run, so a serve that wrongly starts is killed, not
-    // waited on.
-    var d = try Daemon.spawnOnly(r, .{ .globals = &.{ "--run-as", user }, .args = &.{try shareExport(r)} });
-    defer d.deinit();
-    const e = try d.wait(10_000);
-    const text = try r.read(std.fs.path.basename(d.log));
-    try testing.expectEqual(@as(?u8, 2), e.code);
-    try testing.expect(std.mem.indexOf(u8, text, "--run-as") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
 }
 
 // AGENTS.md, Network and portmapper, Registration: "else fails, naming
@@ -910,10 +926,10 @@ test "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-po
     const r = try Run.init();
     defer r.deinit();
     if (listening(r.io, 111)) return error.SkipZigTest;
-    var d = try Daemon.spawnOnly(r, .{ .no_portmap = false, .args = &.{try shareExport(r)} });
+    var d = try Daemon.spawnOnly(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
     defer d.deinit();
     const e = try d.wait(10_000);
-    const text = try r.read(std.fs.path.basename(d.log));
+    const text = try d.logText();
     try testing.expectEqual(@as(?u8, 1), e.code);
     for ([_][]const u8{ "rpcbind", "znfsd portmap", "--no-portmap" }) |word| {
         try testing.expect(std.mem.indexOf(u8, text, word) != null);
@@ -926,17 +942,8 @@ test "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-po
 // on Linux, as root, opted in with ZNFSD_PROCESS_ROOT=1 (which CI's
 // containers and DEVELOPMENT.md's container command set, and nothing on
 // a shared host should), and only while nothing answers at
-// 127.0.0.1:111. There they run `znfsd portmap` on port 111, so `serve`
-// registers with it and serves NLM and NSM, and run commands as `nobody`.
-// Never on macOS, whose rpcbind and fixed ports are the host's.
-
-const User = struct { uid: u32, gid: u32 };
-
-fn nobody() !User {
-    const pw = std.c.getpwnam("nobody") orelse return error.NoUserNobody;
-    if (pw.uid == 0) return error.NobodyIsRoot;
-    return .{ .uid = pw.uid, .gid = pw.gid };
-}
+// 127.0.0.1:111. There they run `znfsd portmap` on port 111. Never on
+// macOS, whose rpcbind and fixed ports are the host's.
 
 /// Whether the reason root cases skip has been printed, once per run.
 var root_skip_said = false;
@@ -958,16 +965,15 @@ fn requireIsolatedRoot(io: Io) error{SkipZigTest}!void {
     return error.SkipZigTest;
 }
 
-/// `znfsd portmap` on 127.0.0.1:111, with `globals` before the command,
+/// `znfsd portmap` on 127.0.0.1:111, with `args` after the command,
 /// running once it accepts connections.
-fn startPortmap(r: *Run, globals: []const []const u8) !Daemon {
+fn startPortmap(r: *Run, args: []const []const u8) !Daemon {
     const a = r.arena.allocator();
     r.starts += 1;
     const log = try r.path(try std.fmt.allocPrint(a, "portmap-{d}.log", .{r.starts}));
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1" });
-    try argv.appendSlice(a, globals);
-    try argv.append(a, "portmap");
+    try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1", "portmap" });
+    try argv.appendSlice(a, args);
     var d: Daemon = .{ .run = r, .pid = undefined, .ports = undefined, .log = log };
     d.pid = try forkExec(a, r.io, argv.items, log, .{});
     errdefer d.deinit();
@@ -980,27 +986,90 @@ fn startPortmap(r: *Run, globals: []const []const u8) !Daemon {
     return error.PortmapDidNotStart;
 }
 
-/// Ends a portmap with SIGTERM; it must exit 0.
-fn stopPortmap(d: *Daemon) !void {
-    try d.signal(.TERM);
-    const e = try d.wait(10_000);
-    try testing.expectEqual(@as(?u8, 0), e.code);
+/// GETPORT over TCP from the portmapper at 127.0.0.1:111: `prog`'s TCP
+/// port, 0 if unregistered.
+fn getport(r: *Run, prog: u32, vers: u32) !u32 {
+    const c = try cl.Conn.connect(testing.allocator, r.io, .{ .ip4 = .loopback(111) }, .nfs, null, reply_timeout_ms, "process test");
+    defer c.deinit();
+    var args: cl.Args = .init(testing.allocator);
+    defer args.deinit();
+    for ([_]u32{ prog, vers, 6, 0 }) |w| try args.u32_(w);
+    const reply = try c.callRaw(100000, 2, 3, null, args.bytes());
+    defer reply.deinit();
+    if (reply.outcome != .success) return error.RpcFailed;
+    var dec = reply.decoder();
+    return dec.u32_();
 }
 
-/// Runs a znfsd command (not `serve`) as `user` to its end: its exit
-/// code and its output.
-fn commandAs(r: *Run, user: User, args: []const []const u8) !struct { code: ?u8, output: []const u8 } {
-    const a = r.arena.allocator();
-    r.starts += 1;
-    const log = try r.path(try std.fmt.allocPrint(a, "command-{d}.log", .{r.starts}));
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &r.globals());
-    try argv.appendSlice(a, args);
-    var d: Daemon = .{ .run = r, .pid = undefined, .ports = undefined, .log = log };
-    d.pid = try forkExec(a, r.io, argv.items, log, .{ .user = user });
+// AGENTS.md, Identity and access, Not root: "`serve` as root exits 2,
+// saying to run it as the exports' owner (systemd's `User=`, launchd's
+// `UserName`)".
+test "root: serve refuses root, exit 2, saying whom to run it as" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    var d = try Daemon.spawnOnly(r, .{ .as_root = true, .args = &.{try r.exportWith("readers=*")} });
     defer d.deinit();
     const e = try d.wait(10_000);
-    return .{ .code = e.code, .output = try r.read(std.fs.path.basename(log)) };
+    const text = try d.logText();
+    try testing.expectEqual(@as(?u8, 2), e.code);
+    for ([_][]const u8{ "root", "User=", "UserName" }) |word| {
+        try testing.expect(std.mem.indexOf(u8, text, word) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
+    // It bound nothing.
+    try testing.expect(!listening(r.io, d.ports.nfs));
+}
+
+// AGENTS.md, Network and portmapper, Registration: "`serve` registers NFS
+// and MOUNT"; and Daemon, Stopping: "exiting 0 once they've
+// unregistered".
+test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    var pm = try startPortmap(r, &.{});
+    defer pm.deinit();
+    errdefer pm.showLog();
+    var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
+    defer d.deinit();
+    errdefer d.showLog();
+    try testing.expectEqual(@as(u32, d.ports.nfs), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, d.ports.mount), try getport(r, 100005, 3));
+    // No NLM or NSM.
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100021, 4));
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100024, 1));
+    try d.stop();
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));
+    try pm.stop();
+}
+
+// AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
+// root once bound, giving USER nothing".
+test "root: portmap --run-as drops root once bound, and still serves" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    const user = try nobody();
+    var pm = try startPortmap(r, &.{ "--run-as", "nobody" });
+    defer pm.deinit();
+    errdefer pm.showLog();
+    // Bound before it drops root, so it may still be root at first.
+    var ids = try Ids.of(r, pm.pid);
+    for (0..40) |_| {
+        if (ids.all(user)) break;
+        try r.io.sleep(.fromMilliseconds(50), .awake);
+        ids = try Ids.of(r, pm.pid);
+    }
+    try testing.expectEqual(@as([4]u32, @splat(user.uid)), ids.uids);
+    try testing.expectEqual(@as([4]u32, @splat(user.gid)), ids.gids);
+    for (ids.groups) |g| try testing.expect(g != 0);
+
+    // It still answers on port 111, which it bound as root, and maps
+    // itself.
+    try testing.expectEqual(@as(u32, 111), try getport(r, 100000, 2));
+    try pm.stop();
 }
 
 /// A process's real, effective, saved, and file-system IDs, and its
@@ -1053,329 +1122,3 @@ const Ids = struct {
         return true;
     }
 };
-
-/// A file's type, mode, and owner, not following a final link.
-const Owner = struct {
-    kind: u32,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-
-    fn of(r: *Run, path: []const u8) !Owner {
-        if (builtin.os.tag != .linux) return error.LinuxOnly;
-        const linux = std.os.linux;
-        var st: linux.Statx = undefined;
-        const z = try r.arena.allocator().dupeSentinel(u8, path, 0);
-        const rc = linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true, .GID = true }, &st);
-        if (linux.errno(rc) != .SUCCESS) return error.StatFailed;
-        return .{ .kind = st.mode & linux.S.IFMT, .mode = st.mode & 0o7777, .uid = st.uid, .gid = st.gid };
-    }
-};
-
-fn chown(r: *Run, path: []const u8, user: User) !void {
-    const z = try r.arena.allocator().dupeSentinel(u8, path, 0);
-    if (std.c.fchownat(std.c.AT.FDCWD, z, user.uid, user.gid, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.ChownFailed;
-}
-
-fn chmod(r: *Run, path: []const u8, mode: std.c.mode_t) !void {
-    if (std.c.chmod(try r.arena.allocator().dupeSentinel(u8, path, 0), mode) != 0) return error.ChmodFailed;
-}
-
-/// The NSM state number in the state file.
-fn stateNumber(r: *Run) !u32 {
-    const text = try r.read(std.fs.path.basename(r.state));
-    const at = (std.mem.indexOf(u8, text, "\nstate ") orelse return error.NoStateNumber) + "\nstate ".len;
-    const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
-    return std.fmt.parseInt(u32, text[at..end], 10);
-}
-
-/// A new file in the run's share, made over NFS: its handle.
-fn newFile(d: *Daemon, name: []const u8) !cl.Fh {
-    const root = (try mnt(d, d.run.share)) orelse return error.MountRefused;
-    const n: Nfs = try .open(d);
-    defer n.close();
-    return n.create(root, name);
-}
-
-/// NLM LOCK of all of `file`, exclusive and not blocking, as host `art`.
-fn nlmLock(d: *Daemon, file: cl.Fh, reclaim: bool) !cl.NlmStat {
-    const c = try d.connect(.nlm, reply_timeout_ms);
-    defer c.deinit();
-    var args: cl.Args = .init(testing.allocator);
-    defer args.deinit();
-    try args.opaque_("cookie");
-    try args.boolean(false); // block
-    try args.boolean(true); // exclusive
-    try (cl.Lock{ .caller = "art", .fh = file.slice(), .oh = "process test", .svid = 1 }).encode(&args);
-    try args.boolean(reclaim);
-    try args.i32_(1); // the client's NSM state
-    const reply = try c.callOf(.nlm, @backingInt(cl.NlmProc.lock), args.bytes());
-    defer reply.deinit();
-    if (reply.outcome != .success) return error.RpcFailed;
-    var dec = reply.decoder();
-    try testing.expectEqualStrings("cookie", try dec.opaque_(1024));
-    return @fromBackingInt(@intCast(try dec.u32_()));
-}
-
-/// An RPC call received over UDP.
-const Received = struct {
-    from: net.IpAddress,
-    xid: u32,
-    prog: u32,
-    vers: u32,
-    proc: u32,
-    args: cl.Decoder,
-
-    /// The next call on `socket`, or null after `ms` without one.
-    fn next(io: Io, socket: net.Socket, buf: []u8, ms: i64) !?Received {
-        const in = socket.receiveTimeout(io, buf, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => return null,
-            else => return err,
-        };
-        var d: cl.Decoder = .init(in.data);
-        const xid = try d.u32_();
-        if (try d.u32_() != 0) return error.NotACall;
-        if (try d.u32_() != 2) return error.NotRpc2;
-        var c: Received = .{ .from = in.from, .xid = xid, .prog = try d.u32_(), .vers = try d.u32_(), .proc = try d.u32_(), .args = undefined };
-        for (0..2) |_| { // credentials and verifier
-            _ = try d.u32_();
-            _ = try d.opaque_(400);
-        }
-        c.args = .init(d.rest());
-        return c;
-    }
-
-    /// Answers SUCCESS with `results`, words already encoded.
-    fn reply(c: Received, io: Io, socket: net.Socket, results: []const u32) !void {
-        var words: [16]u32 = undefined;
-        const head = [_]u32{ c.xid, 1, 0, 0, 0, 0 }; // REPLY, MSG_ACCEPTED, AUTH_NONE, SUCCESS
-        @memcpy(words[0..head.len], &head);
-        @memcpy(words[head.len..][0..results.len], results);
-        var bytes: [64]u8 = undefined;
-        for (words[0 .. head.len + results.len], 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .big);
-        try socket.send(io, &c.from, bytes[0 .. (head.len + results.len) * 4]);
-    }
-};
-
-// AGENTS.md, Locking, Grace period: "only lock reclaims, ...; only when
-// hosts were monitored before the start, unlike Linux's lockd, as only
-// told hosts reclaim".
-test "root: the grace period opens only when hosts were monitored before the start" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    var pm = try startPortmap(r, &.{});
-    defer pm.deinit();
-    errdefer pm.showLog();
-    const exported = try shareExport(r);
-    {
-        // hal held locks before, at an address where nothing answers, so
-        // its notices go unanswered and the grace period stays open.
-        try r.write("state", "# written by hand\nstate 5\nmonitor hal 127.0.0.3\n");
-        var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{exported} });
-        defer d.deinit();
-        errdefer d.showLog();
-        const file = try newFile(&d, "recovering");
-        try testing.expectEqual(cl.NlmStat.denied_grace_period, try nlmLock(&d, file, false));
-        try testing.expectEqual(cl.NlmStat.granted, try nlmLock(&d, file, true));
-        try d.stop();
-    }
-    {
-        // No host monitored: no grace period, so a lock is granted at once.
-        try Io.Dir.cwd().deleteFile(r.io, r.state);
-        var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{exported} });
-        defer d.deinit();
-        errdefer d.showLog();
-        const file = try newFile(&d, "fresh");
-        try testing.expectEqual(cl.NlmStat.granted, try nlmLock(&d, file, false));
-        try d.stop();
-    }
-    try stopPortmap(&pm);
-}
-
-// AGENTS.md, Locking, Restart: "once every service is bound and
-// registered, send SM_NOTIFY to monitored hosts"; and Network and
-// portmapper, Outgoing calls: "replies count only from the address
-// called".
-test "root: a host monitored before a start is sent SM_NOTIFY with the new state number" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    var pm = try startPortmap(r, &.{});
-    defer pm.deinit();
-    errdefer pm.showLog();
-    // hal's statd at 127.0.0.2, over UDP as notices go: a portmapper on
-    // port 111 answering GETPORT, and NSM on a port of its own.
-    const pmap_at = try net.IpAddress.parse("127.0.0.2", 111);
-    const pmap = try pmap_at.bind(r.io, .{ .mode = .dgram, .protocol = .udp });
-    defer pmap.close(r.io);
-    const statd_at = try net.IpAddress.parse("127.0.0.2", 0);
-    const statd = try statd_at.bind(r.io, .{ .mode = .dgram, .protocol = .udp });
-    defer statd.close(r.io);
-    const statd_port = statd.address.getPort();
-
-    try r.write("state", "# written by hand\nstate 5\nmonitor hal 127.0.0.2\n");
-    var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{try shareExport(r)} });
-    defer d.deinit();
-    errdefer d.showLog();
-    const number = try stateNumber(r);
-    try testing.expect(number > 5 and number % 2 == 1);
-
-    // Notice rounds come 2 s apart, so answer GETPORTs as they come
-    // until the notice does.
-    var buf: [2048]u8 = undefined;
-    var notice: ?struct { name: []const u8, state: u32 } = null;
-    var waited: u32 = 0;
-    while (notice == null and waited < 20_000) : (waited += 200) {
-        if (try Received.next(r.io, pmap, &buf, 100)) |c| {
-            try testing.expectEqual(@as(u32, 100000), c.prog);
-            try testing.expectEqual(@as(u32, 3), c.proc); // GETPORT
-            var args = c.args;
-            try testing.expectEqual(@as(u32, 100024), try args.u32_());
-            try testing.expectEqual(@as(u32, 1), try args.u32_());
-            try testing.expectEqual(@as(u32, 17), try args.u32_()); // UDP
-            try c.reply(r.io, pmap, &.{statd_port});
-        }
-        if (try Received.next(r.io, statd, &buf, 100)) |c| {
-            try testing.expectEqual(@as(u32, 100024), c.prog);
-            try testing.expectEqual(@as(u32, 1), c.vers);
-            try testing.expectEqual(@as(u32, 6), c.proc); // SM_NOTIFY
-            var args = c.args;
-            const name = try r.arena.allocator().dupe(u8, try args.string(1024));
-            notice = .{ .name = name, .state = try args.u32_() };
-            try c.reply(r.io, statd, &.{});
-        }
-    }
-    const got = notice orelse return error.NoNotice;
-    try testing.expectEqual(number, got.state);
-    try testing.expect(got.name.len > 0);
-    try d.stop();
-    try stopPortmap(&pm);
-}
-
-// AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
-// root once bound, giving USER nothing".
-test "root: portmap --run-as drops root once bound, and still serves" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    const user = try nobody();
-    var pm = try startPortmap(r, &.{ "--run-as", "nobody" });
-    defer pm.deinit();
-    errdefer pm.showLog();
-    // Bound before it drops root, so it may still be root at first.
-    var ids = try Ids.of(r, pm.pid);
-    for (0..40) |_| {
-        if (ids.all(user)) break;
-        try r.io.sleep(.fromMilliseconds(50), .awake);
-        ids = try Ids.of(r, pm.pid);
-    }
-    try testing.expectEqual(@as([4]u32, @splat(user.uid)), ids.uids);
-    try testing.expectEqual(@as([4]u32, @splat(user.gid)), ids.gids);
-    for (ids.groups) |g| try testing.expect(g != 0);
-
-    // It still answers on port 111, which it bound as root, and maps
-    // itself.
-    const c = try cl.Conn.connect(testing.allocator, r.io, .{ .ip4 = .loopback(111) }, .nfs, null, reply_timeout_ms, "process test");
-    defer c.deinit();
-    const null_reply = try c.callRaw(100000, 2, 0, null, "");
-    defer null_reply.deinit();
-    try testing.expect(null_reply.outcome == .success);
-    var args: cl.Args = .init(testing.allocator);
-    defer args.deinit();
-    for ([_]u32{ 100000, 2, 6, 0 }) |w| try args.u32_(w);
-    const getport = try c.callRaw(100000, 2, 3, null, args.bytes());
-    defer getport.deinit();
-    try testing.expect(getport.outcome == .success);
-    var dec = getport.decoder();
-    try testing.expectEqual(@as(u32, 111), try dec.u32_());
-    try stopPortmap(&pm);
-}
-
-// AGENTS.md, Daemon and commands, Socket peers and claim: "the daemon
-// answers only its user and root".
-test "root: the control socket refuses a peer that's neither the daemon's user nor root" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    const user = try nobody();
-    var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)} });
-    defer d.deinit();
-    errdefer d.showLog();
-    // Opened to all, as if its mode changed, so only the peer check
-    // stands in nobody's way.
-    try chmod(r, std.fs.path.dirname(r.socket).?, 0o755);
-    try chmod(r, r.socket, 0o666);
-    const res = try commandAs(r, user, &.{"activity"});
-    if (res.code != 1) std.debug.print("as nobody: exit {?d}\n{s}\n", .{ res.code, res.output });
-    try testing.expectEqual(@as(?u8, 1), res.code);
-    try testing.expect(std.mem.indexOf(u8, res.output, "\"clients\"") == null);
-    const log = try r.read(std.fs.path.basename(d.log));
-    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(r.arena.allocator(), "refused a peer running as uid {d}", .{user.uid})) != null);
-    // Root is still answered.
-    try (try r.command(&.{"activity"})).expectCode(0);
-    try d.stop();
-}
-
-// AGENTS.md, Config and state files, Edits: "under an exclusive `flock` of
-// `CONFIG.lock` beside it (mode 0600, its user's, never a link, made by
-// root for the directory's owner)"; and File writes: "mode kept ..., and
-// as root its owner".
-test "root: root's edit keeps the config file's owner and mode, and gives its lock file to the directory's owner" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    const user = try nobody();
-    const etc = try r.path("etc");
-    try Io.Dir.cwd().createDir(r.io, etc, .default_dir);
-    try chown(r, etc, user);
-    r.config = try r.path("etc/znfsd.conf");
-    try r.write("etc/znfsd.conf", "# nobody's\n");
-    try chown(r, r.config, user);
-    try chmod(r, r.config, 0o640);
-
-    // No daemon runs, so the command edits the file.
-    try (try r.command(&.{ "export", "add", r.share, "127.0.0.1" })).expectCode(0);
-    const conf = try Owner.of(r, r.config);
-    try testing.expectEqual(@as(u32, std.os.linux.S.IFREG), conf.kind);
-    try testing.expectEqual(@as(u32, 0o640), conf.mode);
-    try testing.expectEqual(user.uid, conf.uid);
-    try testing.expectEqual(user.gid, conf.gid);
-    try testing.expect(std.mem.indexOf(u8, try r.read("etc/znfsd.conf"), "export ") != null);
-    const lock = try Owner.of(r, try r.path("etc/znfsd.conf.lock"));
-    try testing.expectEqual(@as(u32, std.os.linux.S.IFREG), lock.kind);
-    try testing.expectEqual(@as(u32, 0o600), lock.mode);
-    try testing.expectEqual(user.uid, lock.uid);
-    try testing.expectEqual(user.gid, lock.gid);
-}
-
-// AGENTS.md, Daemon and commands, `--run-as USER`: "drops root after
-// binding low ports, then accesses the host as USER; ... gives USER the
-// state and config files and each one's directory (made if missing)";
-// and its Limit: "every new file and directory belongs to USER".
-test "root: serve --run-as drops root once bound, serves as the user, and gives it its files" {
-    const r = try Run.init();
-    defer r.deinit();
-    try requireIsolatedRoot(r.io);
-    const user = try nobody();
-    // Directories holding only znfsd's files, which it may give away.
-    r.config = try r.path("etc/znfsd.conf");
-    r.state = try r.path("var/state");
-    r.socket = try r.path("etc/znfsd.conf.sock");
-    var d = try Daemon.start(r, .{ .globals = &.{ "--run-as", "nobody" }, .args = &.{try shareExport(r)} });
-    defer d.deinit();
-    errdefer d.showLog();
-    const ids = try Ids.of(r, d.pid);
-    try testing.expectEqual(@as([4]u32, @splat(user.uid)), ids.uids);
-    try testing.expectEqual(@as([4]u32, @splat(user.gid)), ids.gids);
-    for (ids.groups) |g| try testing.expect(g != 0);
-    for ([_][]const u8{ "etc", "var", "var/state", "etc/znfsd.conf.sock" }) |name| {
-        const o = try Owner.of(r, try r.path(name));
-        if (o.uid != user.uid) std.debug.print("{s} belongs to {d}\n", .{ name, o.uid });
-        try testing.expectEqual(user.uid, o.uid);
-    }
-    // A caller's new file is the user's, as acting as callers needs root.
-    _ = try newFile(&d, "made");
-    try testing.expectEqual(user.uid, (try Owner.of(r, try r.path("share/made"))).uid);
-    try d.stop();
-}
