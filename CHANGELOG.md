@@ -48,6 +48,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * [tools/stop/loop.sh](tools/stop/README.md) starts and stops the daemon repeatedly, unprivileged, counting `stop`s that fail or hang
 * libnfsd's `callback.Caller.forgetHost`, forgetting every callback port remembered for a host, as when it restarts
 * [tools/locktest](tools/locktest/README.md)'s `locker` (`zig build locktest`) times a blocked `fcntl` lock's grant from a client VM; with it, macOS 27.2 and Linux 7.2 clients took znfsd's `GRANTED_MSG` within milliseconds, settling a review finding that macOS refuses them
+* libnfsd: a test lists every name its [guide](src/libnfsd/README.md) gives (types, calls, and fields embedders set), failing when one is renamed or removed, or when the guide names one it doesn't list
 
 ### Changed
 

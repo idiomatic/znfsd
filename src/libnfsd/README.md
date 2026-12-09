@@ -235,7 +235,7 @@ A program of your own is a `server.Program`: its number, lowest and highest vers
 | `sys` | the file-system calls, identity switching (`become`, `revert`, `pause`, `resume`), and `canonical` |
 | `uncancelable` | `Allocator` and `groupConcurrent`: allocating and starting tasks with cancelation blocked, as a task canceled to stop must in Zig 0.17.1, whose `DebugAllocator` can swallow a cancelation; `Swallowing`, an allocator that does, for tests |
 
-Everything public is reachable, but the types and calls this guide names are the ones meant for embedders; the rest serve the protocols and tests, and may change.
+Everything public is reachable, but the types, calls, and fields this guide names are the ones meant for embedders; the rest serve the protocols and tests, and may change. A test in [root.zig](root.zig) ("everything the guide names exists, and the guide names nothing else") lists each name the guide gives, failing when one is renamed or removed, or when the guide names one it doesn't list. A root re-exporting only these, with the rest under `libnfsd.internal`, is planned for before libnfsd's first tagged release.
 
 ## Limits
 
