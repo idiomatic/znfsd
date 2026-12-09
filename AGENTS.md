@@ -5,7 +5,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 ## Requirements
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
 * **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
-* **`libnfsd`:** embeddable implementation ([guide](src/libnfsd/README.md)); `znfsd`, the CLI daemon, is built on it
+* **`libnfsd`:** embeddable implementation ([guide](src/libnfsd/README.md)), whose export options default to empty UID lists, sharing nothing until the embedder says, and which takes UIDs only, leaving names to its embedder; `znfsd`, the CLI daemon, is built on it
 * **Adopted connections:** libnfsd's `server.serveConnection` serves a stream the embedder accepted (any address family), every given program on it, until the peer closes it or the task is canceled, then closes it; AUTH_SYS taken as given
 * **Trust:** untrusted: network hosts, their AUTH_SYS claims (UID lists hold only as far as host rules admit, as any admitted host can claim any UID), hosts answering the server's calls, mount points' names, and local users other than the daemon's user and root; trusted: those two, the command line, embedders, and the kernel; [SECURITY.md](SECURITY.md) lists each parser of untrusted input with its bounds and fuzz target
 * **Agent hazards:** on the Mac, run znfsd on its fixed ports or register with its `rpcbind` only under the `nfs-ports` lock (`.coordination/README.md`); kernel clients and root portmappers run in VMs or containers ([DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)), prepared clients saved as new layers
@@ -18,7 +18,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Entry points:** `zig build`, `zig build test`, `zig build process` (the process tests alone, which `test` runs too) and `zig build process-build` (their binary, for containers), `zig build torture`, `zig build perf` (`perf-server` and `perf-client`, the performance baseline's guest tools), `zig build interop` (`interop`, the interoperability tests' guest tool), and `zig build check`, which type-checks libnfsd, znfsd, `znfst`, and their tests, the process tests, and the guest tools, for macOS and Linux (musl and glibc) on x86_64 and aarch64; Windows and Android aren't hosts
 * **Protocol tests:** `znfst` ([test/torture/](test/torture/README.md)), whose cases each cite the line or RFC section they check, sees libnfsd only through [wire.zig](src/libnfsd/wire.zig); `--target` requires `--profile` (`znfsd` or `linux`); judging znfsd, open findings' cases ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run (§14)
 * **Process tests:** [test/process/](test/process/README.md), run by `zig build test`: the built `znfsd` as processes of its own, unprivileged, on loopback ports the OS reports free, with `--no-portmap` and a run directory under `/tmp`, for what needs a real `serve` (signals, restarts, UID lists, the descriptor limit); never the fixed ports, nor registering with a portmapper; every daemon stopped and reaped (§14)
-* **Root process tests:** only on Linux as root with `ZNFSD_PROCESS_ROOT=1`, set only in throwaway containers (CI's, and [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)'s command), and while nothing answers at `127.0.0.1:111`, else skipped (saying why only when opted in): `serve` refusing root, and `portmap --run-as` on port 111; never on macOS
+* **Root process tests:** only on Linux as root with `ZNFSD_PROCESS_ROOT=1`, set only in throwaway containers (CI's, and [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)'s command), and while nothing answers at `127.0.0.1:111`, else skipped (saying why only when opted in): `serve` refusing root without `--run-as`, `serve --run-as`, and `portmap --run-as` on port 111; never on macOS
 * **Interoperability tests:** `interop` ([test/interop/](test/interop/README.md)), a guest tool run as root on Linux, the workloads (`mount`, `cp`, `rsync`, `git`, `dd`, `ip`) as commands with timeouts: a real znfsd, run as an unprivileged user, with `znfsd portmap` in a network namespace, driven by the kernel's NFS client and `znfst`; kernel groups skip without an NFS client, or fail with `INTEROP_REQUIRE_KERNEL=1` (§14)
 * **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml): Fedora and Alpine (x86_64 and aarch64) as root, the interoperability tests' kernel groups required; macOS; fuzzing, `--fuzz=100K` per push and `20M` weekly (stopped at 5 hours); docs-only changes skip it, save [ARCHITECTURE.md](ARCHITECTURE.md) and this file, which tests read, and tags never do (§14); actions pinned by commit, container images by digest, Zig by SHA-256 per platform in [.github/zig.sh](.github/zig.sh) (minisign-checked when pinned); the token is read-only outside the release job
 * **Version:** semantic, in [build.zig.zon](build.zig.zon) only, read as `build_options.version` by `znfsd --version` and `znfst --version`
@@ -39,9 +39,14 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Outgoing calls** (to the portmapper): random XIDs; replies count only from the address called
 
 ### Identity and access
-* **One user:** `serve` runs as the user who starts it, and every file access is that user's; it never acts as a caller; prior art: Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership"
-* **Not root:** `serve` as root exits 2, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`); its ports are above 1024, so it needs no privilege
-* **UID lists:** each rule's `writers` and `readers` list client UIDs (AUTH_SYS), or `*` for all; default no writers, `readers=*`; a writer is a reader too; UID 0 is an ordinary UID; GIDs are ignored
+* **One user:** `serve` runs as the user who starts it, or as `--run-as`'s USER, and every file access is that user's; it never acts as a caller; prior art: Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership"
+* **Not root:** `serve` as root exits 2 unless given `--run-as USER`, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or with `--run-as`; its ports are above 1024, so it needs no privilege
+* **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability; `--run-as` not as root, or naming no user, exits 2
+* **UID lists:** each rule's `writers` and `readers` list client UIDs (AUTH_SYS) or user names, joined by `+`, `*` for all, or nothing (`readers=`) for none, as a keyword could be a user's name; default `writers` the daemon's user's UID (after `--run-as`) and `readers` empty, so an export is its user's alone; a writer is a reader too; UID 0 is an ordinary UID; GIDs are ignored
+* **User names:** an ID of digits only is a UID, any other a name, looked up once, at start, in the server's user database (`getpwnam`: macOS's Directory Services, Linux's NSS), and taken as that UID; a name no user has exits 2, naming it
+* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
+* **Limit:** a name stands for its UID on the server, matched against the UID the client sends, so it means the same user only where hosts share UIDs (one directory, or accounts made alike); macOS numbers users from 501 and Linux from 1000
+* **Limit:** Linux's static musl builds look names up in `/etc/passwd` alone, without NSS, so directory users (LDAP, `sssd`) are found only by the glibc builds
 * **Procedures:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF answer any caller the host rule admits, as clients mount as root; LOOKUP, READ, READLINK, READDIR, and READDIRPLUS need a reader; SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, LINK, and COMMIT need a writer; else ACCES
 * **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each only as the daemon's own access to the file allows; nothing for other callers
 * **Owners:** shown as stored; new files and directories belong to the daemon's user, with the mode the client sent; SETATTR of an owner or group other than the file's answers PERM, so `cp -p` and `rsync -a` keep working where owners already match
@@ -88,7 +93,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Filesystem ID:** from the file system's UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number (§7)
 * **Resolution:** confined to the handle's export, by last-known path, export root, or the kernel (§7); else `NFS3ERR_STALE`
 * **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each (§7)
-* **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as a service manager can grant it alone (systemd's `AmbientCapabilities=`), never by running as root
+* **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as a service manager can grant it alone (systemd's `AmbientCapabilities=`), never by running as root, which `--run-as` gives up whole
 * **Limit:** on macOS, volumes that reuse inode numbers (FAT, exFAT) let a handle to a removed file reach a new one given its number, as they have no generation
 * **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
 * **Remounts:** a file system unmounted and mounted again under another device number keeps its ID, the earlier device's being forgotten once it's no longer mounted; on macOS, which keys file systems by device number alone, those of devices no longer mounted are forgotten when a handle is made, at most once a second, so a volume reusing one is learned afresh
@@ -113,7 +118,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0 once they've unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
-* **Exit status:** 0 on success, 1 on failure (a port taken, no portmapper), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; a bad value (a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `portmap --run-as` not as root or naming no user) exits 2 naming it, without the synopsis
+* **Exit status:** 0 on success, 1 on failure (a port taken, no portmapper), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; a bad value (a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` not as root or naming no user, a user name no user has) exits 2 naming it, without the synopsis
 
 ## Usage
 
@@ -121,18 +126,20 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 znfsd --version | --help
 znfsd [--bind ADDR ...]
     serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
+          [--run-as USER]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
           PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
 CLIENT   CIDR | @GROUP | *                   # host and *.domain: to do
-OPTION   writers=UID[+UID ...]|*             # default none: read-only
-         readers=UID[+UID ...]|*             # default *
+OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
+         readers=[ID[+ID ...]|*]             # default: none, save writers
+ID       UID | user name
 ```
 
 ## Status
 * **Status:** built, save host-name matching ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)); results in [ARCHITECTURE.md](ARCHITECTURE.md) §15
 * **Deferred, supported by design:** NFS v4.0, v4.1, and v4.2 (whose locking is in the protocol); pluggable file-system backends in libnfsd, the local file system being one
-* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, and `serve --run-as`; see [CHANGELOG.md](CHANGELOG.md)
+* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, and `ro` and `rw`; see [CHANGELOG.md](CHANGELOG.md)
 * **Unresolved:** none
