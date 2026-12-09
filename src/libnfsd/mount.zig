@@ -260,8 +260,10 @@ pub const Mount = struct {
     fn mnt(m: *Mount, ctx: server.Context, host: []const u8, path: []const u8, out: *[fh.size]u8) !Status {
         // Callers learn what exists only inside exports that admit them,
         // reached without following links, as NFS reaches files. Strangers
-        // are refused first: resolving can block.
-        if (!m.currentTable().admits(ctx.from)) return .acces;
+        // are refused first: resolving can block. One table throughout, as
+        // `setTable` may replace it mid-call.
+        const table = m.currentTable();
+        if (!table.admits(ctx.from)) return .acces;
         var canonical_buf: [sys.max_path]u8 = undefined;
         var canonical: []const u8 = undefined;
         var z: [sys.max_path + 1]u8 = undefined;
@@ -271,7 +273,7 @@ pub const Mount = struct {
             const dotdot = while (parts.next()) |p| {
                 if (std.mem.eql(u8, p, "..")) break true;
             } else false;
-            if (dotdot or m.currentTable().match(path, ctx.from) == null) return .acces;
+            if (dotdot or table.match(path, ctx.from) == null) return .acces;
             return switch (sys.lstatSafe(sys.toZ(&z, path) orelse return .acces, &attr)) {
                 // A link whose target is missing, or a path changed since
                 // resolving: ACCES, as for a link whose target exists.
@@ -284,7 +286,6 @@ pub const Mount = struct {
         }
         // Export roots are matched as their rules spell them, whatever
         // spelling a case-insensitive file system took.
-        const table = m.currentTable();
         var spelled_buf: [sys.max_path]u8 = undefined;
         const spelled = table.respell(canonical, &spelled_buf);
         const match = table.match(spelled, ctx.from) orelse return .acces;
