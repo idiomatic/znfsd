@@ -10,7 +10,7 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[AGENTS.md](AGENTS.md) is the authoritative specification, and this page explains it. Everything in it works except matching clients by host name, which is planned in [DEVELOPMENT.md](DEVELOPMENT.md). The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
+[AGENTS.md](AGENTS.md) is the authoritative specification, and this page explains it. Everything in it works. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
 
 ## What it is
 
@@ -70,12 +70,11 @@ znfsd --version | --help
 znfsd [--bind ADDR ...]
     serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
           [--run-as USER]
-          [--group GROUP:CLIENT[,CLIENT ...] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
-CLIENT   CIDR | @GROUP | *                   # host and *.domain: to do
+CLIENT   CIDR | *                            # an address: a /32 or /128
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
 ID       UID | user name
@@ -111,20 +110,18 @@ This is the model of Samba's `force user` with `write list` and `read list`, and
 
 UID lists trust what the client says. Any host a rule admits can claim any UID, so the host rule is the real boundary, as for every NFS v3 server using AUTH_SYS. The UID lists keep honest clients' users apart.
 
-## Exports and groups
+## Exports
 
 An export is `PATH[:OPTIONS[:CLIENTS]]`. Options and clients are comma-separated, and clients default to `*`. Clients come last so that IPv6 addresses need no escaping; only a `:` in the path needs `\:`. Give several exports, or several rules for one path, at once:
 
 ```sh
-znfsd serve --group lab:10.1.0.0/16,fd00:1::/64 \
-            ~/projects:writers=501:@lab \
+znfsd serve ~/projects:writers=501:10.1.0.0/16,fd00:1::/64 \
             ~/projects:readers=501:10.9.0.0/16 \
             ~/media
 ```
 
-* **Clients:** a CIDR or address, a `@GROUP`, or `*`. Host names and `*.domain` aren't matched yet, so `serve` refuses them.
-* **Groups:** `--group NAME:CLIENT,...` defines a group, and repeating it adds to the group. A group may contain groups (`--group staff:@lab,@ops`), matching every client they hold; groups containing one another in a cycle exit 2, naming them.
-* **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `@GROUP`, then `*`. Its options aren't merged with other rules'.
+* **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. To give several exports the same clients, repeat the list in each.
+* **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
 * **Fixed options:** every export is synchronous, crosses mount points, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
 * **No exports:** `serve` with none runs anyway, refusing every mount, and says so at start.
@@ -133,7 +130,7 @@ Clients learn nothing about what they can't mount:
 
 * **Strangers:** a host no rule covers is refused by mountd, and for any file handle, before znfsd looks anything up.
 * **Mounting:** mountd refuses any path that isn't inside an export admitting the client, so its errors don't reveal what exists elsewhere. UID lists don't apply to mounting, as clients mount as root.
-* **`showmount`:** shows a client only the exports it may mount, and its own mounts.
+* **`showmount`:** shows a client only the exports it may mount, and its own mounts. znfsd speaks MOUNT version 3 alone, so on macOS, whose `showmount` asks version 1 by default, give `-3` (`showmount -3 -e SERVER`).
 * **Above the root:** `..` at an export's root leads back to the root.
 * **Symbolic links:** clients' paths never follow a link out of an export.
 

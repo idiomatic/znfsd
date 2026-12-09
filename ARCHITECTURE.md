@@ -36,7 +36,7 @@ Left out to keep the server small; each is a decision in [AGENTS.md](AGENTS.md).
 
 ![Process overview: znfsd serve, run as one user, with its listeners, programs, and the host file system, registering with the portmapper](docs/images/process-overview.svg)
 
-`serve` ([daemon.zig](src/znfsd/daemon.zig)) parses its exports and groups into an export table, logs each rule as resolved, and starts libnfsd's service ([service.zig](src/libnfsd/service.zig)): a TCP and a UDP listener for NFS and MOUNT at each `--bind` address, registered with the host's portmapper if one answers, dropping root for `--run-as`'s user once they are. It serves until SIGINT or SIGTERM, then unregisters and exits 0; SIGHUP is ignored, as there's nothing to reload.
+`serve` ([daemon.zig](src/znfsd/daemon.zig)) parses its exports into an export table, logs each rule as resolved, and starts libnfsd's service ([service.zig](src/libnfsd/service.zig)): a TCP and a UDP listener for NFS and MOUNT at each `--bind` address, registered with the host's portmapper if one answers, dropping root for `--run-as`'s user once they are. It serves until SIGINT or SIGTERM, then unregisters and exits 0; SIGHUP is ignored, as there's nothing to reload.
 
 `znfsd portmap` is a process of its own, for hosts without `rpcbind`: libnfsd's `portmap.Server` served by `service.Portmapper`, sharing nothing with `serve` but the binary.
 
@@ -61,14 +61,14 @@ src/
     sys.zig          file-system calls through libc
     quota.zig        per-address and total limits
     uncancelable.zig allocating with cancelation blocked
-    exports.zig      rules, clients, groups, UID lists
+    exports.zig      rules, clients, UID lists
     fh.zig           the file-handle format
     volumes.zig      file systems by stable ID
     files.zig        handles to files and back
     server.zig       dispatch over TCP and UDP
     portmap.zig      portmapper server and client
     service.zig      listeners and registrations
-    mount.zig        MOUNT v1 to v3
+    mount.zig        MOUNT v3
     nfs.zig          NFS v3
     fuzz.zig         fuzz targets
   znfsd/
@@ -76,7 +76,7 @@ src/
     cli.zig          argument parsing
     usage.txt        help output
     users.zig        user names, dropping root
-    arguments.zig    serve's exports and groups
+    arguments.zig    serve's exports
     daemon.zig       serve
     portmapper.zig   znfsd portmap
 test/
@@ -89,7 +89,6 @@ tools/
 docs/
   specifications/    the specifications followed
   images/            figures for this document
-  traceability.md    each AGENTS.md claim's code and checks
 .github/
   workflows/ci.yml   CI and releases
   dist.sh, zig.sh    archives; a pinned Zig
@@ -136,9 +135,9 @@ znfsd/main: arguments, cli, daemon, portmapper, users
 | --- | --- | --- | --- |
 | Portmapper (`znfsd portmap`, or the host's) | 100000 | 2 | 111 |
 | NFS | 100003 | 3 | 2049 |
-| MOUNT | 100005 | 1–3 (MNT in 3 only) | 20048 |
+| MOUNT | 100005 | 3 | 20048 |
 
-Each program listens on TCP and UDP at every `--bind` address. When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services. The ports are above 1024, so `serve` needs no privilege to bind them; `--nfs-port` and `--mount-port` move them, so several users can each run a `serve`, only one of which can register (below).
+Each program listens on TCP and UDP at every `--bind` address, and is registered in its version alone; a call in another version answers PROG_MISMATCH naming it (MOUNT's 1 and 2 too, whose MNT can't carry NFS v3's 64-byte handles; macOS's `showmount` asks version 1 unless given `-3`). When both `0.0.0.0` and `::` are requested, as by default, znfsd binds one dual-stack `::` socket instead, which also serves IPv4: Zig 0.17 can't make a TCP listener IPv6-only, and on Linux the two would collide. Any existing registration or bound port that znfsd needs is fatal, which keeps it from silently sharing duties with the host's own NFS services. The ports are above 1024, so `serve` needs no privilege to bind them; `--nfs-port` and `--mount-port` move them, so several users can each run a `serve`, only one of which can register (below).
 
 Embedders can also adopt connections they accepted themselves (vsock, say): `server.serveConnection` serves each with every program given, dispatched by program number, with no listener or portmapper. An adopted connection's address is unspecified, standing for other address families, and counts in no per-address limit.
 
@@ -174,11 +173,9 @@ Per-address limits count IPv6 by /64 and IPv4-mapped addresses as IPv4. Many add
 
 ### Export rules
 
-A rule is (path, client, options), the options two UID lists, `writers` and `readers`, each `exports.Uids`, either all UIDs or a list, perhaps empty; libnfsd defaults both to empty, so a rule shares nothing until its embedder says. They come from `serve`'s arguments ([arguments.zig](src/znfsd/arguments.zig)), which default `writers` to the daemon's user (§8) and `readers` to none, and are checked as `exports.Table.check` checks any table: a second rule for one path and client, an unknown `@GROUP`, or groups holding one another in a cycle refuses the start, naming the arguments or the groups (§9). Groups may hold groups: matching goes through them, at most as many groups deep as there are, so even a cycle, which `check` reports, ends; znfsd flattens each group to the clients it holds, each group taken once, so its matching never goes through a group. For each request, the most specific matching client wins, among the rules of the longest exported path holding the file. CLIENT keys are canonical, as `Client.format` writes them, CIDRs with their host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule or group member.
+A rule is (path, client, options), the options two UID lists, `writers` and `readers`, each `exports.Uids`, either all UIDs or a list, perhaps empty; libnfsd defaults both to empty, so a rule shares nothing until its embedder says. They come from `serve`'s arguments ([arguments.zig](src/znfsd/arguments.zig)), which default `writers` to the daemon's user (§8) and `readers` to none, and are checked as `exports.Table.check` checks any table: a second rule for one path and client refuses the start, naming both arguments (§9). A client is a CIDR, an address standing for a /32 or /128, or `*`; for each request, the most specific matching client wins, the longest prefix and then `*`, among the rules of the longest exported path holding the file. CLIENT keys are canonical, as `Client.format` writes them, CIDRs with their host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` name one rule.
 
 Paths in the cache spell export roots as their rules do: wherever a path is built from a name (MNT, LOOKUP, READDIRPLUS, creation), an entry whose device and inode are an export root's, statted fresh, takes the rule's path, so a case-insensitive file system's other spellings can't put a nested export under its parent's rules. Names filter first (a root's name must equal the entry's ignoring ASCII case, unless either isn't ASCII), so the stats are rare. Since paths decide exports, clients can't move or remove an export root, or a directory holding one, or put a file in a root's place.
-
-Host and `*.domain` clients need the caller's name, to be found by forward-confirmed reverse DNS and cached; until that's built, no caller has a name, so those rules would match no one, and they're refused.
 
 ### Access by UID
 
@@ -268,9 +265,9 @@ znfsd opens files whose mode denies their owner, as Linux's kernel server's owne
 
 ## 9. Exports on the command line: [arguments.zig](src/znfsd/arguments.zig), [daemon.zig](src/znfsd/daemon.zig)
 
-`serve`'s arguments are its whole configuration: each export `PATH[:OPTIONS[:CLIENTS]]`, split at unescaped colons (so IPv6 clients, last, need no escaping), and `--group GROUP:CLIENT,...`, repeated groups merging by name. Paths are made canonical with `realpath` once, at start, so a missing path exits 2, naming the argument.
+`serve`'s arguments are its whole configuration: each export `PATH[:OPTIONS[:CLIENTS]]`, split at unescaped colons (so IPv6 clients, last, need no escaping); a client that isn't a CIDR, an address, or `*` exits 2, naming the argument. Paths are made canonical with `realpath` once, at start, so a missing path exits 2, naming the argument.
 
-UID lists are parsed by libnfsd (`Uids.parse`), the one grammar: nothing, or IDs joined by `+`, an ID `*` (all, whatever else is listed), digits only a UID, and any other a user name, which libnfsd hands to znfsd's `Uids.Names` to look up in the server's user database (`getpwnam`: Directory Services on macOS, NSS with glibc, `/etc/passwd` alone in static musl builds), once, at start, before anything is bound; a name no user has exits 2, naming it. No keyword means "none", as a user could be named it, so an empty list is written as nothing. An export without `writers=` gets the daemon's user's UID (`--run-as`'s, else `geteuid`), and without `readers=`, none. Once the table is built, `serve` logs each rule as resolved (`arguments.writeRules`): `znfsd: PATH CLIENT: writers LIST; readers LIST`, `all` for `*`, `none` for nothing, each UID beside its name where the database has one. The table is checked whole before anything is bound: a repeated rule (path and canonical client), or an unknown group, a rule's or a group member's, exits 2, naming the argument and, for a repeat, the earlier one, and groups holding one another in a cycle exit 2 naming them (`Table.check`'s `group_cycle`); then each group is flattened to the clients it holds. With no exports at all, `serve` logs that it exports nothing and serves, refusing every MNT. Nothing is written anywhere: there's no config file, state file, lock file, or socket, so no stored state can disagree with a running daemon, and several `serve`s on one host, each its user's, keep apart by their ports alone (§4).
+UID lists are parsed by libnfsd (`Uids.parse`), the one grammar: nothing, or IDs joined by `+`, an ID `*` (all, whatever else is listed), digits only a UID, and any other a user name, which libnfsd hands to znfsd's `Uids.Names` to look up in the server's user database (`getpwnam`: Directory Services on macOS, NSS with glibc, `/etc/passwd` alone in static musl builds), once, at start, before anything is bound; a name no user has exits 2, naming it. No keyword means "none", as a user could be named it, so an empty list is written as nothing. An export without `writers=` gets the daemon's user's UID (`--run-as`'s, else `geteuid`), and without `readers=`, none. Once the table is built, `serve` logs each rule as resolved (`arguments.writeRules`): `znfsd: PATH CLIENT: writers LIST; readers LIST`, `all` for `*`, `none` for nothing, each UID beside its name where the database has one. The table is checked whole before anything is bound: a repeated rule (path and canonical client) exits 2, naming the argument and the earlier one. With no exports at all, `serve` logs that it exports nothing and serves, refusing every MNT. Nothing is written anywhere: there's no config file, state file, lock file, or socket, so no stored state can disagree with a running daemon, and several `serve`s on one host, each its user's, keep apart by their ports alone (§4).
 
 Changing exports means restarting `serve`. Clients see the server go and come back, retrying in the meantime (hard mounts, the default, wait; soft ones fail calls after their timeout); handles survive (§7), as does data written UNSTABLE, which the new write verifier makes clients resend (§6). Mount records start empty, as RFC 1813 §5.2.2 allows. A service manager restarts it in a second or two; registering again with the portmapper is part of that.
 
@@ -310,7 +307,7 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 - **File-system errors:** each call in [sys.zig](src/libnfsd/sys.zig) returns an errno, mapped to an NFS status (`Status.fromErrno`); a failed sync answers IO.
 - **Refusals:** strangers, paths outside admitting exports, and callers not in a rule's UID lists get ACCES; owner changes the OS refuses PERM; full mount records SERVERFAULT.
 - **Connections:** framing errors, records past their limit, and timeouts close one connection; accepting backs off while descriptors or memory run out.
-- **CLI:** exit 0 on success, 1 on failure (a port taken, a registration refused, and errors no command reports itself, such as running out of memory), 2 on a usage error with that command's synopsis, its lines of the usage text (`cli.writeUsageError`), or a bad value (an export, a cycle of groups, a `--bind`, `--run-as` naming no user or, without root, another) naming it.
+- **CLI:** exit 0 on success, 1 on failure (a port taken, a registration refused, and errors no command reports itself, such as running out of memory), 2 on a usage error with that command's synopsis, its lines of the usage text (`cli.writeUsageError`), or a bad value (an export, a `--bind`, `--run-as` naming no user or, without root, another) naming it.
 
 ---
 
@@ -354,7 +351,7 @@ The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) 
 
 ## 15. Status
 
-Everything in sections 2 to 13 is built, except matching clients by host name ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)). Deferred work (NFS v4 and file-system backends) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was taken at; those before `60fb088` ran a root daemon acting as each caller, with network locking, and are kept where they still bear on serving, until rerun.
+Everything in sections 2 to 13 is built. Deferred work (NFS v4 and file-system backends) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was taken at; those before `60fb088` ran a root daemon acting as each caller, with network locking, and are kept where they still bear on serving, until rerun.
 
 | Check | Result |
 | --- | --- |
@@ -366,4 +363,4 @@ Everything in sections 2 to 13 is built, except matching clients by host name ([
 | Windows 11, by hand | At `0f1ba9f`: mounted, wrote, copied, renamed, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole |
 | Crash consistency | Audited at `84486ca`, findings fixed; its tool is to be rebuilt ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
-| Spec traceability | At `9ce5d1f`: each claim with its code and checks ([docs/traceability.md](docs/traceability.md)); [findings](DEVELOPMENT.md#traceability-findings) open |
+| Spec traceability | At `9ce5d1f`: each claim's code and checks reviewed; [findings](DEVELOPMENT.md#traceability-findings) open |

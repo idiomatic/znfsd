@@ -2,7 +2,7 @@
 
 How to work on znfsd, for contributors and agents. [AGENTS.md](AGENTS.md) is the specification and wins any conflict; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the mechanisms.
 
-Everything [AGENTS.md](AGENTS.md) specifies is built, save host-name matching ([To do](#to-do)). znfsd took its present design (one daemon user, UID lists, exports on the command line, nothing stored) at `60fb088`, on 2026-12-08; results from earlier commits below are marked *before `60fb088`*, and were of a root-run server with locking.
+Everything [AGENTS.md](AGENTS.md) specifies is built. znfsd took its present design (one daemon user, UID lists, exports on the command line, nothing stored) at `60fb088`, on 2026-12-08; results from earlier commits below are marked *before `60fb088`*, and were of a root-run server with locking.
 
 ## Requirements
 
@@ -18,12 +18,12 @@ Each routine covers only what changed since the commit it last looked at; update
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `f9ff801` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-08 | `f9ff801` |
-| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), [docs/](docs/traceability.md), and this file, against the code and [AGENTS.md](AGENTS.md) | 2026-12-08 | `123f5ff` |
+| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), and this file, against the code and [AGENTS.md](AGENTS.md) | 2026-12-08 | `123f5ff` |
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers) | 2026-12-08 | `0f1ba9f` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-08 | `2569968` |
-| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it, in [docs/traceability.md](docs/traceability.md); behavior with no line | 2026-12-08 | `9ce5d1f` |
+| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
 
 Every row but Spec traceability and Documentation audit last looked at a commit before `60fb088`, so its next run covers the whole of the present design. The Interoperability routine's `interop` part ran at `9ce5d1f` ([Test tiers](#test-tiers)); its Connectathon, macOS, and Windows parts haven't run since `60fb088`.
@@ -33,7 +33,7 @@ Every row but Spec traceability and Documentation audit last looked at a commit 
 | Path | Contents |
 | --- | --- |
 | [src/libnfsd/](src/libnfsd) | Embeddable server: RPC, XDR, NFS v3, MOUNT, portmapper, export rules with UID lists, and limits; file-system calls in [sys.zig](src/libnfsd/sys.zig), fuzz targets in [fuzz.zig](src/libnfsd/fuzz.zig); [guide](src/libnfsd/README.md) |
-| [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), `serve`'s exports and groups ([arguments.zig](src/znfsd/arguments.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), and `znfsd portmap` ([portmapper.zig](src/znfsd/portmapper.zig)) |
+| [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), `serve`'s exports ([arguments.zig](src/znfsd/arguments.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), and `znfsd portmap` ([portmapper.zig](src/znfsd/portmapper.zig)) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help`'s text, identical to [AGENTS.md](AGENTS.md)'s Usage block, as [layering.zig](src/layering.zig) checks |
 | [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, and [usage.txt](src/znfsd/usage.txt) to [AGENTS.md](AGENTS.md)'s Usage block |
 | [test/torture/](test/torture/README.md) | `znfst`, the protocol test client, and its suites |
@@ -43,7 +43,6 @@ Every row but Spec traceability and Documentation audit last looked at a commit 
 | [tools/guest.zig](tools/guest.zig) | What the guest tools share: commands with timeouts, timing, and dropping to the test user |
 | [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), and release archives ([dist.sh](.github/dist.sh)) |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
-| [docs/traceability.md](docs/traceability.md) | Each [AGENTS.md](AGENTS.md) claim with its code and what checks it ([Traceability](#traceability)) |
 
 ## Building and testing
 
@@ -323,17 +322,9 @@ The same VM crash, rerun on 2026-12-08 at `4c9e0fc` with the client holding 700 
 
 Unverified: a host power loss (the host's cache under the VM's disk); macOS and Windows clients; ext4 or XFS under a VM crash; an unprivileged `serve`.
 
-## Traceability
-
-[docs/traceability.md](docs/traceability.md) splits each [AGENTS.md](AGENTS.md) bullet into its claims, each with the code that implements it (file and symbol), what checks it (a unit test's name, a znfst case, an interop test, or a routine), and a status. Traced at `9ce5d1f`: 134 claims, 95 tested, 4 only by routines, 13 partly, 4 untested, 2 missing (host-name matching, deferred), and 16 not code (agents' rules and `Limit:` lines); no code contradicted the spec. znfst's UID-list cases were each shown to fail under a mutation of libnfsd (writers taken as readers, ACCESS ignoring the lists, SETATTR's owner check removed).
-
-* **With each change:** a change adding, changing, or removing an [AGENTS.md](AGENTS.md) claim changes its row in the same commit, as tests and code move; rows cite symbols and test names, not line numbers, so only renames move them.
-* **The routine:** from the commit in the [Routine](#routine) table, `git diff COMMIT -- AGENTS.md` gives the claims to retrace and `git diff --stat COMMIT -- src test` the code to read for behavior no line states; check each changed row's code and test still exist (`grep -n`), then recount the summary: `awk -F'|' '/^\| / && NF>=6 {s=$5; gsub(/^ +| +$/,"",s); split(s,a,":"); st=a[1]; sub(/ .*/,"",st); c[st]++} END{for(k in c) print k, c[k]}' docs/traceability.md` (less its header rows).
-* **A row's status:** `tested` needs an automated test that fails if the claim breaks; prove a new one with a temporary mutation of what it checks.
-
 ## Traceability findings
 
-Found by the [Traceability](#traceability) routine at `9ce5d1f`; each leaves this list when the spec, a test, or the code settles it.
+Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each leaves this list when the spec, a test, or the code settles it.
 
 * **Untested, worth a test:** a failed sync answering IO for directory changes and SETATTR (needs a failing sync in [sys.zig](src/libnfsd/sys.zig)); znfst's `--target` without `--profile` and an XPASS failing the run; GIDs ignored by the UID lists; `serve` writing no file; two `serve`s at one portmapper, the second refused registration; `portmap`'s TCP limits
 * **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest, and macOS and Windows not since `60fb088`; Linux's kernel resolution under an ambient `CAP_DAC_READ_SEARCH` (at `9ce5d1f`, in a Fedora 45 VM); release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
@@ -350,11 +341,6 @@ From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's
 
 * **High: Humboldt doesn't build against libnfsd:** [`Mount.init`](src/libnfsd/mount.zig:94) takes the `Files`, and Humboldt's `agent/nfs.zig` still calls `.init(gpa, n.table)` (checked with `zig build agent` there, which also fails on two zsmbd changes); it also uses `MapEntry`, `Ids`, `Table.maps`, and `Options.read_only`, which libnfsd doesn't have (its rules want `writers` and `readers`). Proposed: Humboldt's to fix, with nothing in libnfsd; libnfsd's own test of the guide stands in for an embedder to catch the next break.
 * **Low: `service.Config` and `server.ConnectionOptions` differ:** [`Config`](src/libnfsd/service.zig:28) copies `max_record`, `max_calls`, and `observer` but can't set the timeouts or `pool` that adopted connections can, and `serveUdp` takes an observer alone. Proposed: `Config.connections: server.ConnectionOptions` in their place (breaks znfsd's [daemon.zig](src/znfsd/daemon.zig) and [portmapper.zig](src/znfsd/portmapper.zig), not Humboldt).
-* **Considered, unchanged:** `Table.groups` as a `std` hash map, which embedders fill directly.
-
-## To do
-
-* **Host-name matching:** forward-confirmed reverse DNS, cached and resolved asynchronously, for `host` and `*.domain` clients, which `serve` refuses until then.
 
 ## Opening by handle
 
@@ -391,6 +377,6 @@ Deferred. File-system calls pass through one narrow layer, [sys.zig](src/libnfsd
 
 ## Documentation
 
-* **With each change:** update [AGENTS.md](AGENTS.md), [README.md](README.md), this file, [ARCHITECTURE.md](ARCHITECTURE.md), [CHANGELOG.md](CHANGELOG.md), and [docs/traceability.md](docs/traceability.md) as it touches them.
+* **With each change:** update [AGENTS.md](AGENTS.md), [README.md](README.md), this file, [ARCHITECTURE.md](ARCHITECTURE.md), and [CHANGELOG.md](CHANGELOG.md) as it touches them.
 * **Specifications:** copy each external specification the code relies on into [docs/specifications/](docs/specifications/README.md) and index it there.
 * **Findings:** a routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line; a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
