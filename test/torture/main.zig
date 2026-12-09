@@ -26,7 +26,7 @@ const usage =
     \\             --rw PATH [target options] [options]
     \\       znfst --version | --help
     \\
-    \\  --server PATH       start this znfsd, as yourself (never root), on
+    \\  --server PATH       start this znfsd, as yourself, on
     \\                      loopback ports of its own, exports in var/torture/
     \\  --target ADDR       test a server that is running, at this IPv4 address
     \\  --profile NAME      znfsd or linux: whose behavior is expected
@@ -198,9 +198,6 @@ const Fixture = struct {
     const Paths = struct { rw: []const u8, nested: []const u8, ro: []const u8, lists: []const u8, v4only: []const u8, hidden: []const u8 };
 
     fn start(arena: Allocator, gpa: Allocator, io: Io, exe: []const u8) !Fixture {
-        // As root, znfsd would serve with root's access, which file modes
-        // never refuse, and the cases judging --server expect them to.
-        if (std.c.geteuid() == 0) return error.RunAsRoot;
         var rnd: [4]u8 = undefined;
         io.random(&rnd);
         const rel = try std.fmt.allocPrint(arena, "var/torture/{x}", .{&rnd});
@@ -232,6 +229,8 @@ const Fixture = struct {
             const ports: h.Ports = .{ .nfs = base, .mount = base + 1 };
             var child = try spawn(arena, io, exe, log, p, ports, has_v6);
             if (try ready(gpa, io, ports, p.rw)) {
+                // As root, znfsd's access is root's, which file modes never
+                // refuse, so the cases needing them skip.
                 return .{ .child = child, .dir = dir, .log = log, .env = .{
                     .gpa = gpa,
                     .io = io,
@@ -240,6 +239,7 @@ const Fixture = struct {
                     .ports = ports,
                     .exports = .{ .rw = p.rw, .nested = p.nested, .ro = p.ro, .lists = p.lists, .v4only = p.v4only, .hidden = p.hidden },
                     .profile = .znfsd,
+                    .server_root = std.c.geteuid() == 0,
                     .cred = .{ .uid = std.c.getuid(), .gid = std.c.getgid() },
                 } };
             }
@@ -406,9 +406,7 @@ fn run(init: std.process.Init) !u8 {
     var env: h.Env = undefined;
     if (o.server) |exe| {
         fixture = Fixture.start(arena, gpa, io, exe) catch |e| {
-            if (e == error.RunAsRoot) {
-                std.debug.print("znfst: --server runs znfsd as yourself, which mustn't be root; run znfst as another user\n", .{});
-            } else std.debug.print("znfst: could not start {s}: {t}\n", .{ exe, e });
+            std.debug.print("znfst: could not start {s}: {t}\n", .{ exe, e });
             return 1;
         };
         env = fixture.?.env;

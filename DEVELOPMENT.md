@@ -324,8 +324,6 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line.
 
-* **Known, from the tidy:** `znfst --server` refuses root, a reason gone since `serve` runs as root
-
 ### For the next security audit
 
 Raised by the review, inferred, and not yet assessed:
