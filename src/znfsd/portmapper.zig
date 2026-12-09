@@ -9,8 +9,6 @@ const service = libnfsd.service;
 const cli = @import("cli.zig");
 const daemon = @import("daemon.zig");
 
-pub const synopsis = "znfsd [--run-as USER] [--bind ADDR ...] portmap [--port PORT]\n";
-
 /// Runs the portmapper until SIGINT or SIGTERM.
 pub fn run(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Writer) !u8 {
     var table: libnfsd.portmap.Server = .init(gpa);
@@ -49,18 +47,16 @@ const Start = union(enum) {
 /// Parses `portmap`'s arguments, binds its ports, and drops root for
 /// --run-as.
 fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, table: *libnfsd.portmap.Server, stderr: *Io.Writer) !Start {
-    const options = cli.parsePortmap(invocation.command.args) catch |err| {
-        try stderr.print("znfsd: portmap: {s}\nusage: {s}", .{ switch (err) {
-            error.UnknownOption => "unknown option",
-            error.MissingValue => "option needs a value",
-            error.BadPort => "port not a number from 0 to 65535",
-            error.OutOfMemory => return error.OutOfMemory,
-        }, synopsis });
-        return .{ .exit = 2 };
+    const options = cli.parsePortmap(invocation.command.args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try cli.writeCommandError(stderr, .portmap, err);
+            return .{ .exit = 2 };
+        },
     };
     const binds = try daemon.parseBinds(arena, invocation.globals, stderr) orelse return .{ .exit = 2 };
     var user: ?User = null;
-    if (invocation.globals.run_as) |name| {
+    if (options.run_as) |name| {
         if (!libnfsd.sys.isRoot()) {
             try stderr.writeAll("znfsd: --run-as needs root\n");
             return .{ .exit = 2 };
@@ -80,7 +76,7 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         }
         return .{ .exit = 1 };
     };
-    if (user) |u| if (!daemon.become(u.name, u.uid, u.gid, &diag)) {
+    if (user) |u| if (!become(u.name, u.uid, u.gid, &diag)) {
         pmap.deinit(io);
         try stderr.print("znfsd: {s}\n", .{diag.message()});
         return .{ .exit = 1 };
@@ -99,6 +95,22 @@ const User = struct {
         return .{ .name = z, .uid = pw.uid, .gid = pw.gid };
     }
 };
+
+/// Drops root for the user `name`, for good: its groups, then its GID and
+/// UID; checks that root can't be taken back.
+fn become(name: [:0]const u8, uid: u32, gid: u32, diag: *service.Diagnostic) bool {
+    if (initgroups(name, @bitCast(gid)) != 0 or std.c.setgid(gid) != 0 or std.c.setuid(uid) != 0) {
+        diag.set("--run-as {s}: can't drop root", .{name});
+        return false;
+    }
+    if (std.c.setuid(0) == 0) {
+        diag.set("--run-as {s}: root wasn't dropped", .{name});
+        return false;
+    }
+    return true;
+}
+
+extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 
 /// Serves until canceled; if it stops on its own, wakes `run`'s `sigwait`.
 fn serve(pmap: *service.Portmapper, io: Io, gpa: std.mem.Allocator, failure: *?anyerror) void {
@@ -131,10 +143,16 @@ test "portmap's usage errors print its synopsis" {
     var buf: [512]u8 = undefined;
     var err: Io.Writer = .fixed(&buf);
     try testing.expectEqual(2, try startTest(&.{ "portmap", "--port", "skynet" }, &err));
-    try testing.expectEqualStrings("znfsd: portmap: port not a number from 0 to 65535\nusage: " ++ synopsis, err.buffered());
+    try testing.expectStringStartsWith(err.buffered(), "znfsd: portmap: port not a number from 0 to 65535\nusage: znfsd portmap [--port PORT] [--run-as USER]");
     err.end = 0;
     try testing.expectEqual(2, try startTest(&.{ "--bind", "hal", "portmap" }, &err));
     try testing.expectEqualStrings("znfsd: --bind hal: not an IP address\n", err.buffered());
+    // --run-as: only root can drop to a user, and only to one that exists.
+    err.end = 0;
+    const user = if (libnfsd.sys.isRoot()) "znfsd-no-such-user" else "nobody";
+    try testing.expectEqual(2, try startTest(&.{ "portmap", "--port", "0", "--run-as", user }, &err));
+    try testing.expectStringStartsWith(err.buffered(), "znfsd: --run-as ");
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "usage") == null);
 }
 
 test "portmap refuses to start where a portmapper answers" {

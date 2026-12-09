@@ -1,41 +1,11 @@
 znfsd --version | --help
-znfsd [--socket PATH|none] [--run-as USER] [--bind ADDR ...]
-      [--config PATH] [--state PATH]
-    serve [--{nfs,mount,stat,lock}-port PORT]
-          [--no-portmap]
+znfsd [--bind ADDR ...]
+    serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
-          [--map MAP:LOCAL=[REMOTE[,REMOTE ...]] ...]
-          [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
-    portmap [--port PORT]                      # for hosts without rpcbind
-    stop
-    activity                                   # live activity, as JSON
-
-    export list [PATH]
-    export add  PATH CLIENT [OPTION ...]
-    export set  PATH CLIENT OPTION ...
-    export del  PATH [CLIENT]
-
-    group  list [GROUP]
-    group  add  GROUP CLIENT ...
-    group  del  GROUP [CLIENT ...]
-
-    map    list [MAP]
-    map    add  MAP LOCAL [REMOTE ...]         # no REMOTE: anon
-    map    del  MAP [REMOTE ...]
-
-    mount  list [PATH]
-    mount  del  HOST [PATH]                    # forgets mount records
-
-    lock   list [PATH]
-    lock   del  HOST [PATH]                    # releases locks
-
+          PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
+    portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
-Aliases  list: ls    del: delete, rm
-
-CLIENT   host | *.domain | CIDR | @GROUP | *
-OPTION   rw | ro                               # default rw
-         squash=root|all|none                  # default root
-         map=MAP
-LOCAL    [UID|USER][:GID|:GROUP]
-REMOTE   [UID][:GID]
+CLIENT   CIDR | @GROUP | *                   # host and *.domain: to do
+OPTION   writers=UID[+UID ...]|*             # default none: read-only
+         readers=UID[+UID ...]|*             # default *

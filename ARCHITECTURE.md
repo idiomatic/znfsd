@@ -125,16 +125,10 @@ libnfsd/nfs: exports, fh, files, mount, rpc, server, sys, xdr
 libnfsd/fuzz: exports, fh, files, mount, nfs, portmap, rpc, server, sys, xdr
 libnfsd/root: exports, fh, files, fuzz, mount, nfs, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
 znfsd/cli:
-znfsd/durable: libnfsd
-znfsd/activity: libnfsd
-znfsd/control: libnfsd, durable
-znfsd/config: libnfsd, durable
-znfsd/state: libnfsd, durable
-znfsd/ephemeral: libnfsd, config
-znfsd/commands: libnfsd, cli, config
-znfsd/daemon: libnfsd, activity, cli, commands, config, control, durable, ephemeral, state
+znfsd/arguments: libnfsd
+znfsd/daemon: libnfsd, arguments, cli
 znfsd/portmapper: libnfsd, cli, daemon
-znfsd/main: libnfsd, activity, cli, commands, config, control, daemon, durable, ephemeral, portmapper, state
+znfsd/main: arguments, cli, daemon, portmapper
 ```
 
 ---

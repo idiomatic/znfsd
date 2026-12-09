@@ -42,8 +42,6 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             },
         }),
     });
-    // For config.zig's test that the example parses.
-    znfsd.root_module.addAnonymousImport("example_config", .{ .root_source_file = b.path("examples/znfsd.conf") });
     // znfst (test/torture) sees libnfsd only through its wire module, XDR
     // and RPC; Zig keeps its files from importing outside test/torture.
     const wire = b.createModule(.{ .root_source_file = b.path("src/libnfsd/wire.zig") });
