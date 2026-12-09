@@ -1228,6 +1228,33 @@ test "root: serve --run-as root keeps root and serves" {
     try d.stop();
 }
 
+// AGENTS.md, Identity and access, `--run-as USER`: "takes USER's UID,
+// primary GID, and supplementary groups for good", GID 0 included.
+test "root: serve --run-as a user whose group is root's drops root and serves" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    // Alpine's and Fedora's `sync` (UID 5, GID 0); skipped where it's
+    // missing or otherwise.
+    const pw = std.c.getpwnam("sync") orelse return error.SkipZigTest;
+    if (pw.uid == 0 or pw.gid != 0) return error.SkipZigTest;
+    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{ "--run-as", "sync", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
+    defer d.deinit();
+    errdefer d.showLog();
+    var t = d.case();
+    defer end(&t);
+    for (try Ids.tasks(r, d.pid)) |ids| {
+        try testing.expectEqual(@as([4]u32, @splat(pw.uid)), ids.uids);
+        try testing.expectEqual(@as([4]u32, @splat(0)), ids.gids);
+        try testing.expectEqual(@as(u64, 0), ids.cap_prm);
+        try testing.expectEqual(@as(u64, 0), ids.cap_eff);
+    }
+    const root = try t.root(r.share);
+    const n = try t.nfsAs(.{ .uid = pw.uid, .gid = 0 });
+    _ = try make(n, root, "made");
+    try d.stop();
+}
+
 // AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
 // root once bound, giving USER nothing".
 test "root: portmap --run-as drops root once bound, and still serves" {

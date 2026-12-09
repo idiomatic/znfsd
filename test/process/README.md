@@ -30,6 +30,7 @@ zig build process-build                         # zig-out/bin/process-test
 | root: `serve` as root | `serve` as root without `--run-as` answers as root (every thread's UIDs 0); UID 0, the default writer (as its log shows), creates a file and gives it to 1001:1001, which the file then has; UID 1001 can't create |
 | root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; SIGTERM unregisters both programs |
 | root: `serve --run-as root` | keeps root (every thread's UIDs 0), and UID 0, the default writer, creates a file |
+| root: `--run-as` a GID-0 user | `serve --run-as sync` (UID 5, GID 0; skipped where `sync` is missing or otherwise) starts, every thread's UIDs 5 and GIDs 0, with no permitted or effective capability, and `sync`, the default writer, creates a file |
 | root: registration | `serve` (as `nobody`) registers NFS and MOUNT with `znfsd portmap` on port 111 at its ports, and neither NLM nor NSM, and unregisters both as SIGTERM stops it |
 | root: `portmap --run-as` | `portmap --run-as nobody` on port 111 runs as `nobody` (`/proc/PID/status`: every UID and GID, no group 0) and still answers GETPORT |
 

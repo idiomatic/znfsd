@@ -324,7 +324,6 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line.
 
-* **Low: `--run-as` refuses a user whose primary GID is 0:** `become`'s check that root is gone tries `setgid(0)` ([users.zig:100](src/znfsd/users.zig:100)), a no-op success for such a user (Alpine's `sync`, `operator`), so `serve` and `portmap` exit 1 with "root wasn't dropped". Fix: try `setgid(0)` only when USER's GID isn't 0. Proven in Alpine as root
 * **Low: tests missing:**
   * that a root `serve --run-as`'s registrations are the superuser's (UNSET from an unreserved port answering false) ([process.zig:1143](test/process/process.zig:1143));
   * `portmap --run-as` keeping no capability, in every thread ([process.zig:1173](test/process/process.zig:1173));
