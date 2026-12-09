@@ -877,7 +877,7 @@ const Request = struct {
             defer sys.closeFd(fd);
             e = sys.truncateFd(fd, size);
             // Synced below otherwise, with the rest.
-            if (e == .SUCCESS and !more) e = sys.sync(fd);
+            if (e == .SUCCESS and !more) e = syncChange(fd);
             if (e != .SUCCESS) return .fromErrno(e);
         }
         if (!more) return .ok;
@@ -925,6 +925,18 @@ const Request = struct {
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
         return sys.sync(fd);
+    }
+
+    /// A failed sync, after its change was made, as IO, whatever its
+    /// error (ACCES, NOSPC, DQUOT): the change is done, but whether it
+    /// reached storage isn't known.
+    fn asIo(e: sys.E) sys.E {
+        return if (e == .SUCCESS) .SUCCESS else .IO;
+    }
+
+    /// `sys.sync` of a file just changed, failing as IO.
+    fn syncChange(fd: sys.Fd) sys.E {
+        return asIo(sys.sync(fd));
     }
 
     /// Opens the directory holding `f`, for lookups only, so its search
@@ -1037,8 +1049,9 @@ const Request = struct {
         /// asks of every change before its reply, else, lacking read
         /// permission there (Linux), through its file system.
         fn sync(w: *const Where) sys.E {
-            const e = sys.syncDir(w.fd);
-            return if (e == .ACCES) sys.syncFileSystem(w.fd) else e;
+            var e = sys.syncDir(w.fd);
+            if (e == .ACCES) e = sys.syncFileSystem(w.fd);
+            return asIo(e);
         }
     };
 
@@ -1151,7 +1164,7 @@ const Request = struct {
         if (e != .SUCCESS) return e;
         defer sys.closeFd(fd);
         e = sys.truncateFd(fd, to);
-        return if (e == .SUCCESS) sys.sync(fd) else e;
+        return if (e == .SUCCESS) syncChange(fd) else e;
     }
 
     /// Creates a new regular file, applies `s`, and flushes the file and
@@ -1161,7 +1174,7 @@ const Request = struct {
         var e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
         if (e != .SUCCESS) return e;
         e = settleFile(w, fd, s);
-        if (e == .SUCCESS) e = sys.sync(fd);
+        if (e == .SUCCESS) e = syncChange(fd);
         sys.closeFd(fd);
         return synced(w, e);
     }
@@ -1196,7 +1209,7 @@ const Request = struct {
         if (e == .SUCCESS) {
             e = sys.setTimesFd(fd, .{ .at = atime }, .{ .at = mtime });
             if (e == .SUCCESS) e = settle(w, .{}, .reg);
-            if (e == .SUCCESS) e = sys.sync(fd);
+            if (e == .SUCCESS) e = syncChange(fd);
             sys.closeFd(fd);
             if (e == .SUCCESS) e = w.sync();
         }
@@ -1220,7 +1233,7 @@ const Request = struct {
         e = sys.openDirIn(w.fd, w.name, &fd);
         if (e != .SUCCESS) return r.made(&w, e);
         e = settle(&w, s, .dir);
-        if (e == .SUCCESS) e = sys.sync(fd);
+        if (e == .SUCCESS) e = syncChange(fd);
         sys.closeFd(fd);
         if (e == .SUCCESS) e = w.sync();
         return r.made(&w, e);
@@ -2451,18 +2464,32 @@ test "directory changes reach stable storage before their replies" {
     _ = try expectStatus(.noent, try f.call(nfs, @backingInt(Proc.rmdir), a.bytes()));
     try expectSynced(&.{});
 
-    // A failed sync answers IO, with the directory's wcc data.
-    for ([_]Proc{ .remove, .mkdir }) |proc| {
+    // A failed sync answers IO, whatever its error, with the directory's
+    // wcc data: the directory's sync (REMOVE, SYMLINK) or the new file's
+    // (MKDIR, CREATE).
+    for ([_]Proc{ .remove, .mkdir, .symlink, .create }) |proc| {
         e = a.start(dir);
-        try e.string("hal9000");
-        if (proc == .mkdir) try sattrMode(e, null);
-        sys.sync_log.fail_next = true;
+        try e.string(if (proc == .remove or proc == .mkdir) "hal9000" else "new");
+        switch (proc) {
+            .mkdir, .symlink => try sattrMode(e, null),
+            else => {
+                try e.u32_(1); // GUARDED
+                try sattrMode(e, null);
+            },
+        }
+        if (proc == .symlink) try e.string("art");
+        sys.sync_log.fail_next = .NOSPC;
         var d = try expectStatus(.io, try f.call(nfs, @backingInt(proc), a.bytes()));
         try testing.expect(try d.boolean());
         _ = try d.fixedOpaque(24);
         try testing.expect(try d.boolean());
-        try testing.expect(!sys.sync_log.fail_next);
+        try testing.expectEqual(null, sys.sync_log.fail_next);
         sys.sync_log = .{};
+        if (proc == .symlink) {
+            e = a.start(dir);
+            try e.string("new");
+            _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.remove), a.bytes()));
+        }
     }
 }
 
@@ -2522,16 +2549,25 @@ test "attribute changes reach stable storage before their replies" {
     _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
     try expectSynced(&.{share_ino});
 
-    // A failed sync answers IO, with wcc data.
-    e = a.start(art);
-    try sattrMode(e, 0o600);
-    try e.boolean(false);
-    sys.sync_log.fail_next = true;
-    var d = try expectStatus(.io, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
-    try testing.expect(try d.boolean());
-    _ = try d.fixedOpaque(24);
-    try testing.expect(try d.boolean());
-    try testing.expect(!sys.sync_log.fail_next);
+    // A failed sync answers IO, whatever its error, with wcc data: of a
+    // mode, or of a size alone.
+    for ([_]bool{ false, true }) |size| {
+        e = a.start(art);
+        if (size) {
+            for (0..3) |_| try e.boolean(false); // mode, uid, gid
+            try e.boolean(true);
+            try e.u64_(0);
+            try e.u32_(0);
+            try e.u32_(0);
+        } else try sattrMode(e, 0o600);
+        try e.boolean(false);
+        sys.sync_log.fail_next = .NOSPC;
+        var d = try expectStatus(.io, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+        try testing.expect(try d.boolean());
+        _ = try d.fixedOpaque(24);
+        try testing.expect(try d.boolean());
+        try testing.expectEqual(null, sys.sync_log.fail_next);
+    }
 }
 
 test "SETATTR, LINK, and the owner override need only search permission on the directory" {

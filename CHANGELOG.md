@@ -16,7 +16,7 @@ The first release.
 * AUTH_NONE calls count as UID 65534 (`nobody`), as with Linux's server; other credential flavors are refused as too weak
 * `serve` logs each rule at start as resolved: path, client, writers, and readers, names beside UIDs
 * Confinement: paths are reached without following links in any component, `..` stops at an export root, each export stays on its root's file system, nested exports keep their own rules, export roots can't be moved, removed, or replaced, and hosts no rule covers are refused before anything is resolved; MOUNT's EXPORT and DUMP show a caller only its own
-* Durability: directory changes, new files, and SETATTR reach storage before their replies, as RFC 1813 asks; UNSTABLE writes by COMMIT, under a write verifier that changes at each start
+* Durability: directory changes, new files, and SETATTR reach storage before their replies, as RFC 1813 asks, a failed sync answering IO; UNSTABLE writes by COMMIT, under a write verifier that changes at each start
 * File handles that survive renames and restarts, name file systems by UUID so they survive reboots and device renumbering, and go stale when their file is removed, even if its inode number is reused; found by the kernel when their last-known path fails (on Linux with only `CAP_DAC_READ_SEARCH` granted, as systemd's `AmbientCapabilities=` does; on macOS with no privilege)
 * Owner override: a writer keeps writing a file it made read-only, as with Linux's server
 * Owner changes: SETATTR of an owner or group goes to the OS, so a root daemon gives files away and a user's changes a group to one of its own, and setting the ones a file has changes nothing, so `cp -p` and `rsync -a` work where owners match

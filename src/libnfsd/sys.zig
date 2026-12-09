@@ -290,12 +290,12 @@ pub fn readFd(fd: Fd, offset: u64, out: []u8, n: *usize) E {
     return .SUCCESS;
 }
 
-/// In tests, the inodes this thread's syncs flushed, in order, and whether
-/// the next fails, as a failing drive would.
+/// In tests, the inodes this thread's syncs flushed, in order, and the
+/// error the next answers, if any, as a failing or full drive would.
 pub const SyncLog = struct {
     inodes: [8]u64 = @splat(0),
     count: usize = 0,
-    fail_next: bool = false,
+    fail_next: ?E = null,
 
     fn add(l: *SyncLog, ino: u64) void {
         if (l.count < l.inodes.len) l.inodes[l.count] = ino;
@@ -389,11 +389,8 @@ fn logSync(fd: Fd) ?E {
     if (!builtin.is_test) return null;
     var a: Attr = undefined;
     sync_log.add(if (fstat(fd, &a) == .SUCCESS) a.ino else 0);
-    if (sync_log.fail_next) {
-        sync_log.fail_next = false;
-        return .IO;
-    }
-    return null;
+    defer sync_log.fail_next = null;
+    return sync_log.fail_next;
 }
 
 pub fn truncateFd(fd: Fd, size: u64) E {
