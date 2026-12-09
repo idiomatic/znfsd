@@ -13,8 +13,8 @@
 name: CI
 
 # Pushes and pull requests changing only documentation skip the builds;
-# ARCHITECTURE.md and AGENTS.md aren't only that, as `zig build test`
-# reads them. Tags always build: GitHub doesn't apply path filters to
+# ARCHITECTURE.md, AGENTS.md, and libnfsd's guide aren't only that, as
+# `zig build test` reads them. Tags always build: GitHub doesn't apply path filters to
 # tag pushes.
 on:
   push:
@@ -25,6 +25,7 @@ on:
       - "!LICENSE"
       - "ARCHITECTURE.md"
       - "AGENTS.md"
+      - "src/libnfsd/README.md"
   pull_request:
     paths:
       - "**"
@@ -33,6 +34,7 @@ on:
       - "!LICENSE"
       - "ARCHITECTURE.md"
       - "AGENTS.md"
+      - "src/libnfsd/README.md"
   schedule:
     - cron: "23 5 * * 1" # weekly, for a longer fuzz run
 
