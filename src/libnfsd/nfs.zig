@@ -337,9 +337,6 @@ const Request = struct {
     n: *Nfs,
     /// The export table when the request arrived.
     table: *const exports.Table,
-    /// The device of the export root covering the last file found, if
-    /// it could be read.
-    root_dev: ?u64 = null,
     ctx: server.Context,
     auth: rpc.AuthSys,
     d: xdr.Decoder,
@@ -376,36 +373,16 @@ const Request = struct {
         }
     }
 
-    /// Attributes as the client sees them: owners as stored, and the
-    /// fileid made unique across file systems.
-    fn outward(r: *Request, a: sys.Attr) Error!Outward {
-        var out = a;
-        out.ino = try r.fileid(a.dev, a.ino);
-        return .{ .attr = out };
-    }
-
-    /// A file's fileid: its inode on the export root's own file system;
-    /// elsewhere (crossmnt), its inode with bits of the file system's
-    /// stable ID folded in (its device number until one is known), since
-    /// clients report one device for the whole mount.
-    fn fileid(r: *Request, dev: u64, ino: u64) Error!u64 {
-        const root = r.root_dev orelse return ino;
-        if (dev == root) return ino;
-        const id = try r.n.files.volumes.idOfDev(r.ctx.io, dev) orelse dev;
-        const salt = std.hash.Wyhash.hash(0, std.mem.asBytes(&id)) << 40 | 1 << 63;
-        return ino ^ salt;
-    }
-
     fn fattrOut(r: *Request, a: sys.Attr) Error!void {
-        try fattr(r.e, try r.outward(a));
+        try fattr(r.e, a);
     }
 
     fn postOp(r: *Request, a: ?sys.Attr) Error!void {
-        try postOpAttr(r.e, if (a) |x| try r.outward(x) else null);
+        try postOpAttr(r.e, a);
     }
 
     fn wccData(r: *Request, pre: ?sys.Attr, post: ?sys.Attr) Error!void {
-        try wcc(r.e, pre, if (post) |x| try r.outward(x) else null);
+        try wcc(r.e, pre, post);
     }
 
     fn status(r: *Request, s: Status) Error!void {
@@ -445,7 +422,6 @@ const Request = struct {
             .writer => match.rule.options.mayWrite(r.auth.uid),
         };
         if (!allowed) return .{ .failed = .acces };
-        r.root_dev = rootDev(match.path);
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
     }
 
@@ -497,6 +473,9 @@ const Request = struct {
         e = sys.statAt(parent.fd, parent.name, &attr);
         if (e != .SUCCESS) return fail(r, .fromErrno(e), dir.attr);
         const root = if (dot) null else r.table.rootAt(name, attr);
+        // A mount point of another file system, but an export's root: the
+        // export covers its root's alone, as Linux's does without crossmnt.
+        if (root == null and !files_.sameFileSystem(dir.attr, attr)) return fail(r, .acces, dir.attr);
         const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse dir.match.path), parent.fd, parent.name, attr);
         if (root) |p| target = copyZ(&target_buf, p);
         try r.n.files.remember(r.ctx.io, h, target);
@@ -641,8 +620,11 @@ const Request = struct {
             var path_buf: [sys.max_path + 1]u8 = undefined;
             const dot = std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..");
             const joined = if (dot) null else join(&path_buf, l.dir.path, entry.name);
-            if (joined != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS) {
-                const root = r.table.rootAt(entry.name, attr);
+            const statted = joined != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS;
+            const root = if (statted) r.table.rootAt(entry.name, attr) else null;
+            // An entry LOOKUP would refuse (a mount point of another file
+            // system, but an export's root) is listed as one it can't reach.
+            if (statted and (root != null or files_.sameFileSystem(l.dir.attr, attr))) {
                 const path = root orelse joined.?;
                 const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse l.dir.match.path), l.fd, entry.name, attr);
                 try entries.append(arena_state.allocator(), .{
@@ -714,7 +696,7 @@ const Request = struct {
         /// Encodes an entry's fileid, name, and cookie.
         fn encode(l: *const Listing, r: *Request, e: sys.DirReader.Entry) Error!void {
             try r.e.boolean(true);
-            try r.e.u64_(try r.fileid(l.dir.attr.dev, e.ino));
+            try r.e.u64_(e.ino);
             try r.e.string(e.name);
             try r.e.u64_(l.index);
         }
@@ -1554,12 +1536,8 @@ fn decodeTime(d: *xdr.Decoder) xdr.DecodeError!sys.Timespec {
     return .{ .sec = try d.u32_(), .nsec = try d.u32_() };
 }
 
-/// Attributes ready for a reply, made only by `Request.outward`, so none
-/// goes out with host owners or fileids.
-const Outward = struct { attr: sys.Attr };
-
 /// wcc_data: attributes before (size and times) and after a change.
-fn wcc(e: xdr.Encoder, pre: ?sys.Attr, post: ?Outward) Error!void {
+fn wcc(e: xdr.Encoder, pre: ?sys.Attr, post: ?sys.Attr) Error!void {
     try e.boolean(pre != null);
     if (pre) |a| {
         try e.u64_(a.size);
@@ -1567,14 +1545,6 @@ fn wcc(e: xdr.Encoder, pre: ?sys.Attr, post: ?Outward) Error!void {
         try time(e, a.ctime);
     }
     try postOpAttr(e, post);
-}
-
-/// The device of an export's root.
-fn rootDev(path: []const u8) ?u64 {
-    var buf: [sys.max_path + 1]u8 = undefined;
-    var attr: sys.Attr = undefined;
-    if (path.len > sys.max_path or sys.lstatSafe(copyZ(&buf, path), &attr) != .SUCCESS) return null;
-    return attr.dev;
 }
 
 /// Whether `name` is an ordinary directory entry name.
@@ -1606,9 +1576,8 @@ fn time(e: xdr.Encoder, t: sys.Timespec) Error!void {
     try e.u32_(t.nsec);
 }
 
-/// fattr3: 84 bytes.
-fn fattr(e: xdr.Encoder, out: Outward) Error!void {
-    const a = out.attr;
+/// fattr3: 84 bytes; owners as stored, and the inode as the fileid.
+fn fattr(e: xdr.Encoder, a: sys.Attr) Error!void {
     try e.enumeration(ftype(a.mode));
     try e.u32_(a.mode & 0o7777);
     try e.u32_(a.nlink);
@@ -1631,7 +1600,7 @@ fn devParts(rdev: u64) struct { u32, u32 } {
     return .{ @truncate(rdev >> 32), @truncate(rdev) };
 }
 
-fn postOpAttr(e: xdr.Encoder, attr: ?Outward) Error!void {
+fn postOpAttr(e: xdr.Encoder, attr: ?sys.Attr) Error!void {
     try e.boolean(attr != null);
     if (attr) |a| try fattr(e, a);
 }
@@ -2976,26 +2945,101 @@ test "FSINFO offers 1 MiB transfers, preferring 64 KiB writes" {
     try testing.expectEqual(0, d.rest().len);
 }
 
-test "fileids stay inodes on the export root's file system, and differ elsewhere" {
-    const table: exports.Table = .{};
-    var files: Files = .init(testing.allocator);
-    defer files.deinit();
-    var nfs: Nfs = .init(testing.allocator, &table, &files, @splat(0));
-    var r: Request = undefined;
-    r.n = &nfs;
-    r.ctx = .{ .io = testing.io, .from = try .parse("10.1.2.3", 800), .protocol = .tcp };
-    r.root_dev = 5;
-    try testing.expectEqual(2, try r.fileid(5, 2));
-    const b = try r.fileid(6, 2);
-    const c = try r.fileid(7, 2);
-    try testing.expect(b != 2 and c != 2 and b != c);
-    // Distinct inodes on one other file system stay distinct.
-    try testing.expect(try r.fileid(6, 3) != b);
-    // Folded by the file system's stable ID, once known, not its device.
-    try files.volumes.by_dev.put(testing.allocator, 6, 7);
-    try testing.expectEqual(c, try r.fileid(6, 2));
-    r.root_dev = null;
-    try testing.expectEqual(2, try r.fileid(6, 2));
+/// A directory, the name in it of a mount point of another file system,
+/// and that mount point's path, reachable without privilege: `/` and
+/// `proc` on Linux, `/System/Volumes` and `Preboot` on macOS (not `Data`,
+/// which shares its volume group's device); null where they aren't on
+/// two file systems.
+fn mountPointBeneath() ?struct { parent: [:0]const u8, name: []const u8, point: [:0]const u8 } {
+    const parent: [:0]const u8, const name: []const u8, const point: [:0]const u8 = switch (builtin.os.tag) {
+        .linux => .{ "/", "proc", "/proc" },
+        .macos => .{ "/System/Volumes", "Preboot", "/System/Volumes/Preboot" },
+        else => return null,
+    };
+    var a: sys.Attr = undefined;
+    var b: sys.Attr = undefined;
+    if (sys.lstat(parent, &a) != .SUCCESS or sys.lstat(point, &b) != .SUCCESS) return null;
+    if (files_.sameFileSystem(a, b)) return null;
+    return .{ .parent = parent, .name = name, .point = point };
+}
+
+/// MNT's handle for `path`.
+fn mntHandle(f: *Fixture, path: []const u8) ![fh.size]u8 {
+    var args: [sys.max_path + 8]u8 = undefined;
+    var w: Io.Writer = .fixed(&args);
+    try xdr.Encoder.init(&w).string(path);
+    var d: xdr.Decoder = .init(try f.call(f.mount.program(), 1, w.buffered()));
+    try testing.expectEqual(0, try d.u32_());
+    return (try d.opaque_(64))[0..fh.size].*;
+}
+
+const Listed = struct { attributes: bool, handle: bool };
+
+/// Lists `dir` whole by READDIRPLUS, or READDIR if not `plus`, and
+/// returns whether `name` was listed, and for READDIRPLUS whether with
+/// attributes and a handle.
+fn listed(f: *Fixture, dir: [fh.size]u8, name: []const u8, plus: bool) !?Listed {
+    var cookie: u64 = 0;
+    var verf: [8]u8 = @splat(0);
+    var found: ?Listed = null;
+    while (true) {
+        var a: Args = .{};
+        const e = a.start(dir);
+        try e.u64_(cookie);
+        try e.fixedOpaque(&verf);
+        if (plus) try e.u32_(32768); // dircount
+        try e.u32_(32768); // maxcount, or READDIR's count
+        const proc: Proc = if (plus) .readdirplus else .readdir;
+        var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(proc), a.bytes()));
+        if (try d.boolean()) _ = try d.fixedOpaque(84);
+        verf = (try d.fixedOpaque(8))[0..8].*;
+        while (try d.boolean()) {
+            _ = try d.u64_();
+            const here = std.mem.eql(u8, try d.string(max_name), name);
+            cookie = try d.u64_();
+            var attributes = false;
+            var handle = false;
+            if (plus) {
+                attributes = try d.boolean();
+                if (attributes) _ = try d.fixedOpaque(84);
+                handle = try d.boolean();
+                if (handle) _ = try d.opaque_(64);
+            }
+            if (here) found = .{ .attributes = attributes, .handle = handle };
+        }
+        if (try d.boolean()) return found;
+    }
+}
+
+test "a mount point of another file system inside an export is listed, not reached, unless exported" {
+    const pair = mountPointBeneath() orelse return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const options = f.rules[0].options;
+    var rules = [_]exports.Rule{
+        .{ .path = pair.parent, .client = .any, .options = options },
+        .{ .path = pair.point, .client = try .parse("10.9.9.9"), .options = options },
+    };
+    // Only the parent's export.
+    f.table = .{ .rules = rules[0..1] };
+    const parent = try mntHandle(&f, pair.parent);
+    try testing.expectEqual(Status.acces, (try f.lookup(parent, pair.name)).err);
+    try testing.expectEqual(Status.acces, try mntStatus(&f, pair.point));
+    // Listed: READDIR by name, READDIRPLUS without attributes or handle.
+    try testing.expect(try listed(&f, parent, pair.name, false) != null);
+    const plus = (try listed(&f, parent, pair.name, true)).?;
+    try testing.expect(!plus.attributes and !plus.handle);
+
+    // Exported itself, it's reached under its own rule: this host's.
+    rules[1].client = .any;
+    f.table = .{ .rules = &rules };
+    const point = (try f.lookup(parent, pair.name)).ok;
+    try testing.expectEqual(Status.ok, try f.getattr(point));
+    try testing.expectEqual(exportId(pair.point), (try fh.Handle.decode(&point)).export_id);
+    try testing.expectEqual(Status.ok, try mntStatus(&f, pair.point));
+    const shown = (try listed(&f, parent, pair.name, true)).?;
+    try testing.expect(shown.attributes and shown.handle);
 }
 
 test "WRITE replies carry post-op attributes but no pre-op ones, written or refused" {
@@ -3527,7 +3571,7 @@ test "handles outlive the server, and changes made on it, but not their files" {
     try testing.expectEqual(Status.stale, try f.getattr(art));
 }
 
-test "handles to files on a file system mounted in an export outlive the server" {
+test "a file system mounted in an export is refused, and its handles, exported, outlive the server" {
     if (builtin.os.tag != .linux or !kernelResolves()) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
@@ -3539,9 +3583,22 @@ test "handles to files on a file system mounted in an export outlive the server"
     if (linux.errno(linux.mount("none", point, "tmpfs", 0, 0)) != .SUCCESS) return error.SkipZigTest;
     defer _ = linux.umount2(point, linux.MNT.DETACH);
     try f.tmp.dir.writeFile(io, .{ .sub_path = "share/dir/hal", .data = "9000" });
+    try testing.expectEqual(Status.acces, (try f.lookup(try f.rootHandle(), "dir")).err);
+    // A bind mount of the export's own file system is another mount.
+    var bind_buf: [sys.max_path + 1]u8 = undefined;
+    const bind = try std.fmt.bufPrintSentinel(&bind_buf, "{s}/spare", .{f.root}, 0);
+    try f.tmp.dir.createDirPath(io, "share/spare");
+    var root_buf: [sys.max_path + 1]u8 = undefined;
+    const root_z = try std.fmt.bufPrintSentinel(&root_buf, "{s}", .{f.root}, 0);
+    if (linux.errno(linux.mount(root_z, bind, null, linux.MS.BIND, 0)) == .SUCCESS) {
+        defer _ = linux.umount2(bind, linux.MNT.DETACH);
+        try testing.expectEqual(Status.acces, (try f.lookup(try f.rootHandle(), "spare")).err);
+    }
+
+    var rules = [_]exports.Rule{ f.rules[0], .{ .path = point, .client = .any, .options = f.rules[0].options } };
+    f.table = .{ .rules = &rules };
     const dir = (try f.lookup(try f.rootHandle(), "dir")).ok;
     const hal = (try f.lookup(dir, "hal")).ok;
-    try testing.expect(!std.mem.eql(u8, dir[8..16], (try f.lookup(try f.rootHandle(), "hal")).ok[8..16]));
 
     var r: Restarted = undefined;
     r.init(&f);

@@ -108,7 +108,7 @@ libnfsd/rpc: xdr
 libnfsd/wire: rpc, xdr
 libnfsd/exports: sys
 libnfsd/fh: sys
-libnfsd/volumes: exports, sys
+libnfsd/volumes: sys
 libnfsd/files: exports, fh, sys, volumes
 libnfsd/server: quota, rpc, uncancelable, xdr
 libnfsd/portmap: rpc, server, xdr

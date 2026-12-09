@@ -916,88 +916,18 @@ pub fn volumeOf(dir: Fd, out: *Volume) E {
     return .SUCCESS;
 }
 
-/// The mount points, in the order mounted: Linux's `/proc/self/mountinfo`,
-/// macOS's `getfsstat`. Owned by `gpa`.
-pub fn mountPoints(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![][:0]u8 {
-    var out: std.ArrayList([:0]u8) = .empty;
-    errdefer {
-        for (out.items) |p| gpa.free(p);
-        out.deinit(gpa);
-    }
-    if (builtin.os.tag == .linux) {
-        const text = try mountInfo(gpa);
-        defer gpa.free(text);
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            // ID, parent ID, major:minor, root, mount point, ...
-            var fields = std.mem.splitScalar(u8, line, ' ');
-            for (0..4) |_| _ = fields.next() orelse break;
-            const escaped = fields.next() orelse continue;
-            const point = try unescapeMountPoint(gpa, escaped);
-            out.append(gpa, point) catch |err| {
-                gpa.free(point);
-                return err;
-            };
-        }
-    } else if (builtin.os.tag.isDarwin()) {
-        const all = try fileSystems(gpa);
-        defer gpa.free(all);
-        for (all) |*s| {
-            const point = try gpa.dupeSentinel(u8, std.mem.sliceTo(&s.mntonname, 0), 0);
-            out.append(gpa, point) catch |err| {
-                gpa.free(point);
-                return err;
-            };
-        }
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-/// The device numbers of the mounted file systems, as `Attr.dev` gives
-/// them: Linux's `/proc/self/mountinfo`, macOS's `getfsstat` (`f_fsid`'s
-/// first word). Owned by `gpa`.
+/// The device numbers of macOS's mounted file systems, as `Attr.dev`
+/// gives them: `getfsstat`'s `f_fsid`'s first word. Owned by `gpa`; none
+/// elsewhere, where nothing needs them.
 pub fn mountedDevices(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u64 {
     var out: std.ArrayList(u64) = .empty;
     errdefer out.deinit(gpa);
-    if (builtin.os.tag == .linux) {
-        const text = try mountInfo(gpa);
-        defer gpa.free(text);
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            var fields = std.mem.splitScalar(u8, line, ' ');
-            for (0..2) |_| _ = fields.next() orelse break;
-            const dev = fields.next() orelse continue;
-            const colon = std.mem.indexOfScalar(u8, dev, ':') orelse continue;
-            const major = std.fmt.parseInt(u32, dev[0..colon], 10) catch continue;
-            const minor = std.fmt.parseInt(u32, dev[colon + 1 ..], 10) catch continue;
-            try out.append(gpa, @as(u64, major) << 32 | minor);
-        }
-    } else if (builtin.os.tag.isDarwin()) {
+    if (builtin.os.tag.isDarwin()) {
         const all = try fileSystems(gpa);
         defer gpa.free(all);
         for (all) |s| try out.append(gpa, @as(u32, @bitCast(s.fsid[0])));
     }
     return out.toOwnedSlice(gpa);
-}
-
-/// Linux's `/proc/self/mountinfo`, whole. Owned by `gpa`.
-fn mountInfo(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]u8 {
-    const fd = c.open("/proc/self/mountinfo", .{ .CLOEXEC = true }, @as(c.mode_t, 0));
-    if (fd < 0) return error.Unexpected;
-    defer closeFd(fd);
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(gpa);
-    while (true) {
-        try text.ensureUnusedCapacity(gpa, 16384);
-        const r = c.read(fd, text.unusedCapacitySlice().ptr, text.unusedCapacitySlice().len);
-        if (r < 0) {
-            if (errno() == .INTR) continue;
-            return error.Unexpected;
-        }
-        if (r == 0) break;
-        text.items.len += @intCast(r);
-    }
-    return text.toOwnedSlice(gpa);
 }
 
 /// macOS's mounted file systems, from `getfsstat`. Owned by `gpa`.
@@ -1019,26 +949,6 @@ fn fileSystems(gpa: std.mem.Allocator) error{ OutOfMemory, Unexpected }![]MacSta
 
 const getfsstat_symbol = if (builtin.os.tag.isDarwin() and builtin.cpu.arch == .x86_64) "getfsstat$INODE64" else "getfsstat";
 const getfsstat = @extern(*const fn (?[*]MacStatfs, c_int, c_int) callconv(.c) c_int, .{ .name = getfsstat_symbol });
-
-/// A mount point as `/proc/self/mountinfo` writes it, its spaces, tabs,
-/// newlines, and backslashes as octal escapes.
-pub fn unescapeMountPoint(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![:0]u8 {
-    var out: std.ArrayList(u8) = try .initCapacity(gpa, text.len + 1);
-    errdefer out.deinit(gpa);
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] == '\\' and i + 4 <= text.len) {
-            if (std.fmt.parseInt(u8, text[i + 1 .. i + 4], 8)) |b| {
-                out.appendAssumeCapacity(b);
-                i += 4;
-                continue;
-            } else |_| {}
-        }
-        out.appendAssumeCapacity(text[i]);
-        i += 1;
-    }
-    return out.toOwnedSliceSentinel(gpa, 0);
-}
 
 extern "c" fn realpath(noalias path: [*:0]const u8, noalias resolved: [*]u8) ?[*:0]u8;
 
@@ -1311,10 +1221,4 @@ test "lstat a directory and a missing path" {
     try testing.expectEqual(posix.S.IFDIR, attr.mode & posix.S.IFMT);
     try testing.expect(attr.ino != 0);
     try testing.expectEqual(E.NOENT, lstat("/skynet/does/not/exist", &attr));
-}
-
-test "mount points unescape as mountinfo escapes them" {
-    const p = try unescapeMountPoint(testing.allocator, "/srv/hal\\0409000\\134x\\");
-    defer testing.allocator.free(p);
-    try testing.expectEqualStrings("/srv/hal 9000\\x\\", p);
 }

@@ -242,17 +242,19 @@ pub const Files = struct {
 
     pub const ResolveError = error{Stale} || Io.Cancelable;
 
-    /// Finds `h`'s file in its export in `table`, copying its path into
-    /// `out`, NUL-terminated, and statting it into `attr` without following
-    /// links: its last-known path, if it's still there; else, if it's an
-    /// export root, the rule's path; else where the
-    /// kernel finds it by handle (`byKernel`), if that lies in the export.
+    /// Finds `h`'s file in its export in `table`, on the file system its
+    /// root is on, copying its path into `out`, NUL-terminated, and
+    /// statting it into `attr` without following links: its last-known
+    /// path, if it's still there; else, if it's an export root, the rule's
+    /// path; else where the kernel finds it by handle (`byKernel`), if that
+    /// lies in the export.
     pub fn resolve(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
+        const root = table.exportWithId(h.export_id) orelse return error.Stale;
         if (try f.cached(io, h, out)) |path| {
-            if (try f.isHandles(io, h, path, attr)) return path;
+            if (try f.isHandles(io, h, path, attr) and onFileSystemOf(root, attr.*)) return path;
         }
         if (try f.exportRoot(io, h, table, out, attr)) |path| return path;
-        if (try f.byKernel(io, h, table, out)) |found| {
+        if (byKernel(h, root, out)) |found| {
             // The kernel spells names as the disk does; export roots are
             // matched as their rules spell them, so a case-insensitive
             // volume's nested export keeps its own rules.
@@ -262,7 +264,7 @@ pub const Files = struct {
             out[spelled.len] = 0;
             const path = out[0..spelled.len :0];
             const in = table.exportOf(path);
-            if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr)) {
+            if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr) and onFileSystemOf(root, attr.*)) {
                 try f.cacheQuietly(io, h, path);
                 return path;
             }
@@ -303,42 +305,66 @@ pub const Files = struct {
         }
         return null;
     }
-
-    /// Where the kernel finds `h`'s file now: on Linux by its kernel handle
-    /// (`open_by_handle_at`, which needs `CAP_DAC_READ_SEARCH`), then its
-    /// path from `/proc/self/fd`; on macOS by inode (`fsgetpath`). Unchecked: the caller checks it lies
-    /// in the export and is the file.
-    fn byKernel(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
-        switch (builtin.os.tag) {
-            .linux => if (h.kernel == null) return null,
-            .macos, .ios, .tvos, .watchos, .visionos => {},
-            else => return null,
-        }
-        const root = table.exportWithId(h.export_id) orelse return null;
-        return f.byKernelAt(io, h, table.rules, root, out);
-    }
-
-    fn byKernelAt(f: *Files, io: Io, h: fh.Handle, rules: []const exports.Rule, root: []const u8, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
-        var candidates: [4]Volumes.Candidate = undefined;
-        const n = try f.volumes.candidates(io, h.fsid, rules, root, &candidates);
-        defer for (candidates[0..n]) |c| if (c.fd >= 0) sys.closeFd(c.fd);
-        for (candidates[0..n]) |c| {
-            var path: [:0]const u8 = undefined;
-            if (builtin.os.tag == .linux) {
-                var fd: sys.Fd = undefined;
-                if (sys.openByHandle(c.fd, &h.kernel.?, &fd) != .SUCCESS) continue;
-                defer sys.closeFd(fd);
-                if (sys.fdPath(fd, out, &path) != .SUCCESS) continue;
-            } else if (sys.pathById(c.fsid, h.inode, out, &path) != .SUCCESS) continue;
-            if (std.mem.endsWith(u8, path, " (deleted)")) continue;
-            return path;
-        }
-        return null;
-    }
 };
 
+/// Whether a file statted as `attr` is on the file system the export root
+/// `root` is on: its device, and on Linux its mount, so a bind mount is
+/// another. False if the root can't be statted.
+pub fn onFileSystemOf(root: []const u8, attr: sys.Attr) bool {
+    var buf: [sys.max_path + 1]u8 = undefined;
+    if (root.len > sys.max_path) return false;
+    @memcpy(buf[0..root.len], root);
+    buf[root.len] = 0;
+    var r: sys.Attr = undefined;
+    if (sys.lstatSafe(buf[0..root.len :0], &r) != .SUCCESS) return false;
+    return sameFileSystem(r, attr);
+}
+
+/// Whether two files statted as `a` and `b` are on one file system, in
+/// one mount (Linux).
+pub fn sameFileSystem(a: sys.Attr, b: sys.Attr) bool {
+    return a.dev == b.dev and a.mnt == b.mnt;
+}
+
+/// Where the kernel finds `h`'s file now, through its export root `root`:
+/// on Linux by its kernel handle (`open_by_handle_at`, which needs
+/// `CAP_DAC_READ_SEARCH`) through the root, opened for each lookup so it
+/// stays free to unmount, then its path from `/proc/self/fd`; on macOS by
+/// inode (`fsgetpath`) on the root's volume. Unchecked: the caller checks
+/// it lies in the export and is the file.
+fn byKernel(h: fh.Handle, root: []const u8, out: *[sys.max_path + 1]u8) ?[:0]const u8 {
+    switch (builtin.os.tag) {
+        .linux => if (h.kernel == null) return null,
+        .macos, .ios, .tvos, .watchos, .visionos => {},
+        else => return null,
+    }
+    if (root.len > sys.max_path) return null;
+    var z: [sys.max_path + 1]u8 = undefined;
+    @memcpy(z[0..root.len], root);
+    z[root.len] = 0;
+    const root_z = z[0..root.len :0];
+    var dir: sys.Fd = undefined;
+    var path: [:0]const u8 = undefined;
+    if (builtin.os.tag == .linux) {
+        if (sys.openSafe(root_z, .{ .DIRECTORY = true }, 0, &dir) != .SUCCESS) return null;
+        defer sys.closeFd(dir);
+        var fd: sys.Fd = undefined;
+        if (sys.openByHandle(dir, &h.kernel.?, &fd) != .SUCCESS) return null;
+        defer sys.closeFd(fd);
+        if (sys.fdPath(fd, out, &path) != .SUCCESS) return null;
+    } else {
+        if (sys.openDirSafe(root_z, &dir) != .SUCCESS) return null;
+        defer sys.closeFd(dir);
+        var vol: sys.Volume = undefined;
+        if (sys.volumeOf(dir, &vol) != .SUCCESS) return null;
+        if (sys.pathById(vol.fsid, h.inode, out, &path) != .SUCCESS) return null;
+    }
+    if (std.mem.endsWith(u8, path, " (deleted)")) return null;
+    return path;
+}
+
 const testing = std.testing;
-/// No exports, so nothing resolves but through the path cache.
+/// No exports, so nothing resolves.
 const no_exports: exports.Table = .{};
 
 test "the cache stays bounded, keeping what's used" {
@@ -418,15 +444,20 @@ test "resolve while the inode matches, and go stale after replacement" {
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{root_buf[0..root_len]}, 0);
     defer testing.allocator.free(path);
 
+    const rules = [_]exports.Rule{.{ .path = root_buf[0..root_len], .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    const id = exports.exportId(rules[0].path);
+
     var files: Files = .init(testing.allocator);
     defer files.deinit();
     var attr: sys.Attr = undefined;
     var h: fh.Handle = undefined;
-    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, 1, path, &attr, &h));
+    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, id, path, &attr, &h));
     var out: [sys.max_path + 1]u8 = undefined;
-    try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
+    // Outside any export, nothing resolves.
     try files.remember(io, h, path);
-    try testing.expectEqualStrings(path, try files.resolve(io, h, &no_exports, &out, &attr));
+    try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
+    try testing.expectEqualStrings(path, try files.resolve(io, h, &table, &out, &attr));
 
     // A new file at the same path is a different file.
     try tmp.dir.deleteFile(io, "hal");
@@ -434,7 +465,37 @@ test "resolve while the inode matches, and go stale after replacement" {
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
     var now: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
-    if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
+    if (now.ino != h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &table, &out, &attr));
+}
+
+test "a file on another file system than its export root's is stale" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{root_buf[0..root_len]}, 0);
+    defer testing.allocator.free(path);
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var attr: sys.Attr = undefined;
+    var h: fh.Handle = undefined;
+    // `/dev` (devfs, devtmpfs, or a container's tmpfs) stands in for an
+    // export root on another file system than the file's.
+    var dev: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat("/dev", &dev));
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
+    if (sameFileSystem(dev, attr)) return error.SkipZigTest;
+    try testing.expect(!onFileSystemOf("/dev", attr));
+    try testing.expect(onFileSystemOf(root_buf[0..root_len], attr));
+    // Its path known, as if it had been in the export once.
+    const rules = [_]exports.Rule{.{ .path = "/dev", .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, exports.exportId("/dev"), path, &attr, &h));
+    try files.remember(io, h, path);
+    var out: [sys.max_path + 1]u8 = undefined;
+    try testing.expectError(error.Stale, files.resolve(io, h, &table, &out, &attr));
 }
 
 test "a file remade with its inode number reused is a different file" {
@@ -445,6 +506,8 @@ test "a file remade with its inode number reused is a different file" {
     const root_len = try tmp.dir.realPath(io, &root_buf);
     const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hal", .{root_buf[0..root_len]}, 0);
     defer testing.allocator.free(path);
+    const rules = [_]exports.Rule{.{ .path = root_buf[0..root_len], .client = .any, .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
     var files: Files = .init(testing.allocator);
     defer files.deinit();
     var out: [sys.max_path + 1]u8 = undefined;
@@ -454,13 +517,14 @@ test "a file remade with its inode number reused is a different file" {
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
     var attr: sys.Attr = undefined;
     var h: fh.Handle = undefined;
-    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, 1, path, &attr, &h));
+    try testing.expectEqual(sys.E.SUCCESS, try files.handleOf(io, exports.exportId(rules[0].path), path, &attr, &h));
     try files.remember(io, h, path);
+    try testing.expectEqualStrings(path, try files.resolve(io, h, &table, &out, &attr));
     try tmp.dir.deleteFile(io, "hal");
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "skynet" });
     var now: sys.Attr = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &now));
-    if (now.ino == h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &no_exports, &out, &attr));
+    if (now.ino == h.inode) try testing.expectError(error.Stale, files.resolve(io, h, &table, &out, &attr));
 }
 
 test "a file keeps a path per export" {

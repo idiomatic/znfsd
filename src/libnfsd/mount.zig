@@ -12,7 +12,8 @@ const exports = @import("exports.zig");
 const fh = @import("fh.zig");
 const sys = @import("sys.zig");
 const quota = @import("quota.zig");
-const Files = @import("files.zig").Files;
+const files_ = @import("files.zig");
+const Files = files_.Files;
 
 pub const prog: u32 = 100005;
 pub const vers: u32 = 3;
@@ -307,6 +308,8 @@ pub const Mount = struct {
             else => return .acces,
         }
         if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
+        // An export covers the file system its root is on, without crossmnt.
+        if (!files_.onFileSystemOf(match.path, attr)) return .acces;
         // The handle first, so a failure records nothing, and its path
         // kept, so it's found where the kernel can't find it by handle.
         var h: fh.Handle = undefined;
@@ -624,16 +627,18 @@ test "MNT keeps the path of the handle it makes" {
     var out: [512]u8 = undefined;
     const from = try net.IpAddress.parse("10.0.0.1", 700);
 
-    // Without the kernel (no export it could search), the handle resolves
-    // by the path MNT kept, as on Linux without `CAP_DAC_READ_SEARCH`.
+    // Kept, the handle resolves without the kernel, as on Linux without
+    // `CAP_DAC_READ_SEARCH`.
     const r = try callMount(&m, .mnt, pathArg(&args_buf, sub), from, &out);
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
     try testing.expectEqual(1, m.records.items.len);
     const h: fh.Handle = try .decode(r[8 .. 8 + fh.size]);
-    const nothing: exports.Table = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings(sub, (try files.pathOf(testing.io, arena.allocator(), h.fsid, h.inode)).?);
     var p: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
-    try testing.expectEqualStrings(sub, try files.resolve(testing.io, h, &nothing, &p, &attr));
+    try testing.expectEqualStrings(sub, try files.resolve(testing.io, h, &table, &p, &attr));
 }
 
 test "a stranger's UMNT removes its record without resolving the path" {
