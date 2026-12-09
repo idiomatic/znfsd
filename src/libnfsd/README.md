@@ -83,8 +83,8 @@ An `exports.Table` holds `rules`, and the `groups` they name. Each `Rule` is a c
 
 * **`Client.parse`:** an address or CIDR (an IPv4-mapped address matches as IPv4), `@GROUP`, `*`, or a `host` or `*.domain`, which nothing matches yet.
 * **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: host, longest `Cidr`, longest domain, group, then `*`.
-* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS). The defaults are no writers, so read-only, and `.all` readers. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
-* **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each `*` or `UID[+UID …]` (`Uids.parse`), into an arena you pass.
+* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`). Both default to empty, so a rule shares nothing until you say who may read or write. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
+* **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each `*`, nothing (none), or `ID[+ID …]` (`Uids.parse`), into an arena you pass. An ID of digits only is a UID; any other is a user name, which libnfsd, having no user database, leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
 
 Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
@@ -96,7 +96,7 @@ Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
 Files as the process sees them:
 
-* **One user:** run the process as the exports' owner. As root, it reaches everything, which is why znfsd refuses root.
+* **One user:** run the process as the exports' owner. As root, it reaches everything, which is why znfsd refuses root unless told whom to drop to; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
 * **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's answers PERM, and of its own changes nothing, so `cp -p` works where they match.
 * **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.

@@ -24,7 +24,7 @@ Exports `--server` makes, and `--target` takes:
 | --- | --- | --- |
 | `--rw` | `writers=*` | both addresses |
 | `--nested` | `writers=*`, `rw/outer/nested`: inside `--rw`, two levels down | both |
-| `--ro` | no writers (the default), holding a regular file | both |
+| `--ro` | `writers=,readers=*`: no writers, every reader, holding a regular file | both |
 | `--lists` | `writers=4242,readers=4243` (znfsd only) | both |
 | `--v4only` | `writers=*` | `127.0.0.1` only |
 | `--hidden` | `writers=*` | neither (`192.0.2.1`) |

@@ -8,12 +8,12 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 
 | Status | Claims |
 | --- | ---: |
-| tested | 95 |
+| tested | 99 |
 | routine | 4 |
 | partial | 13 |
 | untested | 4 |
 | missing | 2 |
-| n/a | 16 |
+| n/a | 18 |
 
 `missing` is host-name matching, deferred in AGENTS.md's Status. No code contradicts the spec.
 
@@ -27,6 +27,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Clients macOS 15.8+, Linux 6.12+, Windows 10+ | n/a | Interoperability routine (at `0f1ba9f`, before `60fb088`: macOS 27.2, Linux 7.2, Windows 11); interop (Linux 7.2, at `9ce5d1f`) | partial: the oldest versions, and macOS and Windows since `60fb088`, unchecked |
 | Clients mount without network locks | n/a (the client's) | interop `kernel-local-locks` (`local_lock=all`) | partial: macOS's `locallocks` and Windows's `-o nolock` by hand only |
 | libnfsd embeddable | [root]; [libnfsd guide](../src/libnfsd/README.md) | [root] "the guide's minimal server binds and serves until canceled", "everything the guide names exists, and the guide names nothing else" | tested |
+| libnfsd: options default to empty UID lists; UIDs only, names the embedder's | [exports] `Options`, `Uids.parse`, `Uids.Names` | [exports] "options: UID lists" (empty defaults; a name without `Names` refused), "options: names, looked up in the embedder's database; digits a UID" | tested |
 | Adopted connections: any family, every program, until closed or canceled, then closed | [server] `serveConnection` | [nfs] "a connection the embedder accepted carries MOUNT and NFS"; [fuzz] "fuzz connection" | tested |
 | Adopted connections' AUTH_SYS taken as given | [server] `serveConnection` (unspecified address) | [quota] "peers count IPv4 whole, IPv6 by /64, and unspecified addresses not at all" | partial: an adopted call's identity not asserted |
 | Trust boundaries | [SECURITY.md](../SECURITY.md) | Security review routine | n/a |
@@ -48,7 +49,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | `--target` requires `--profile` | [torture-main] `parseArgs` | | untested |
 | Open findings XFAIL; XPASS fails the run | [torture-main]; [known] | [selftest] "every expected failure names a case" | partial: XPASS failing the run unchecked |
 | Process tests: the built znfsd unprivileged, OS-chosen loopback ports, `--no-portmap`, a `/tmp` run directory; never the fixed ports nor a portmapper; every daemon stopped and reaped | [process] `Daemon` | `zig build test`, on macOS and in CI | tested |
-| Root process tests: only on Linux as root with `ZNFSD_PROCESS_ROOT=1` and nothing at `127.0.0.1:111`, else skipped; `serve` refusing root, `portmap --run-as` on 111; never on macOS | [process] (the `root:` tests) | CI (Fedora, Alpine) sets the opt-in; skipped on macOS | tested |
+| Root process tests: only on Linux as root with `ZNFSD_PROCESS_ROOT=1` and nothing at `127.0.0.1:111`, else skipped; `serve` refusing root without `--run-as`, `serve --run-as`, `portmap --run-as` on 111; never on macOS | [process] (the `root:` tests) | CI (Fedora, Alpine) sets the opt-in; skipped on macOS | tested |
 | interop: root on Linux; the server unprivileged, in a namespace with `znfsd portmap`; timeouts | [interop] `Ctx.startNamespace`, `startServer`, `asUser` | CI Fedora and Alpine; a Fedora 45 VM at `9ce5d1f` | tested |
 | Kernel groups skip, or fail with `INTEROP_REQUIRE_KERNEL=1` | [interop] `requireKernel`, `skipKernel` | [interop] "INTEROP_REQUIRE_KERNEL takes only 0 and 1"; CI (required) | tested |
 | CI: Fedora, Alpine (x86_64, aarch64) as root; macOS; fuzzing 100K and 20M weekly, 5 h | [ci] | CI | tested |
@@ -83,7 +84,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | `portmap`'s TCP limited as the daemon's | [service] `serveAll` (the process pool) | | untested |
 | Owners: reserved port is the superuser's, else `unknown`; on macOS always `unknown` | [portmap] `Owner.of`, `ReservedPorts` | [portmap] "only local callers change the table…", "on macOS, where any user binds a reserved port…" | tested |
 | SET over any mapping false; UNSET of another's false unless superuser | [portmap] `Server.set`, `unset` | [portmap] "other local users can't unset or replace…" | tested |
-| Limit: `serve`'s registrations are `unknown`'s | | | n/a: a Limit |
+| Limit: `serve`'s registrations, started as its user, are `unknown`'s | | | n/a: a Limit |
 | Limit: a restarted `portmap` forgets registrations | [portmap] `Server` (memory only) | | n/a: a Limit |
 | Outgoing calls: random XIDs, replies only from the address called | [portmap] `Client.call` | [portmap] "GETPORT replies count only from the portmapper"; [fuzz] "fuzz replies" | tested |
 
@@ -91,10 +92,15 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 
 | Claim | Code | Checked by | Status |
 | --- | --- | --- | --- |
-| One user: every access the daemon's; never acting as a caller | [nfs] (no credential changes); [sys] | [nfs] "procedures answer by class…"; znfst `exports.new-files-daemons`; [process] "UID lists: a writer writes…" | tested |
-| Not root: `serve` as root exits 2, naming `User=` and `UserName` | [daemon] `serve` (`sys.isRoot`) | [process] "root: serve refuses root, exit 2, saying whom to run it as"; interop `serve-refuses-root` | tested |
+| One user: every access the daemon's (its starter's or `--run-as`'s); never acting as a caller | [nfs] (no credential changes); [sys] | [nfs] "procedures answer by class…"; znfst `exports.new-files-daemons`; [process] "UID lists: a writer writes…" | tested |
+| Not root: `serve` as root without `--run-as` exits 2, naming `User=`, `UserName`, and `--run-as` | [daemon] `runAs` (`sys.isRoot`) | [process] "root: serve refuses root without --run-as, exit 2, saying whom to run it as"; [daemon] "serve's usage errors print its synopsis, and bad values name themselves without it" (as root); interop `serve-refuses-root` | tested |
+| `--run-as USER`: binds, then takes USER's UID, GID, and groups for good before serving, keeping no capability; not as root, or no such user, exits 2 | [daemon] `runAs`, `Drop`; [users] `lookup`, `become`; [service] `Config.after_bind` | [process] "root: serve --run-as drops root once bound, serves as its user, and unregisters" (every thread's IDs, groups, and capabilities); [daemon] "serve's usage errors…" (not root; no such user; root itself) | tested |
 | Ports above 1024, no privilege needed | [service] `Ports` | every [process] and znfst `--server` run, unprivileged | tested |
-| UID lists: `writers`, `readers`, `*`; defaults none and `*`; a writer reads; UID 0 ordinary; GIDs ignored | [exports] `Uids`, `Options.mayRead`, `mayWrite`, `apply`; [arguments] | [exports] "options: UID lists"; [arguments] "options: writers and readers only, as UIDs joined by + or *"; [process] "UID lists: writers=* admits every UID, and UID 0 only as listed"; znfst `exports.uid-zero` | partial: GIDs ignored not asserted |
+| UID lists: `writers`, `readers`, IDs joined by `+`, `*`, nothing for none; defaults the daemon's user's UID and none; a writer reads; UID 0 ordinary; GIDs ignored | [exports] `Uids`, `Options.mayRead`, `mayWrite`, `apply`; [arguments] `parseExport` | [exports] "options: UID lists"; [arguments] "exports: path only, options, clients, and escapes", "options: writers and readers only, as IDs joined by +, *, or nothing"; [daemon] "serve's default writer is its own user, and names are the system's"; [process] "by default, an export is the daemon's own UID's alone, as its log says", "empty lists admit no one, not even the daemon's own UID", "UID lists: writers=* admits every UID, and UID 0 only as listed", "root: serve --run-as drops root…" (the default writer `--run-as`'s); znfst `exports.uid-zero` | partial: GIDs ignored not asserted |
+| User names: digits a UID, others a name, looked up once at start (`getpwnam`); an unknown name exits 2, naming it | [exports] `Uids.parse`; [arguments] `Context`, `table`; [users] `System` | [exports] "options: names, looked up in the embedder's database; digits a UID"; [arguments] "options: user names, looked up as their UIDs; digits a UID; an unknown name named"; [users] "the system's database: root by name, and back"; [process] "a user name in writers stands for its UID", "a bad export exits 2, naming it, without the synopsis or binding a port" | tested |
+| Start: each rule logged as resolved, names beside UIDs | [arguments] `writeRules`; [daemon] `serve` | [arguments] "each rule logged as resolved: defaults, names beside UIDs, all, and none"; [process] "by default, an export is the daemon's own UID's alone, as its log says", "a user name in writers stands for its UID" | tested |
+| Limit: a name means its server UID; hosts must share UIDs | | | n/a: a Limit |
+| Limit: static musl builds read `/etc/passwd` alone | | | n/a: a Limit |
 | Procedures by class: any admitted caller, readers, writers; else ACCES | [nfs] `Class`, `classOf`, `find` | [nfs] "procedures answer by class: any admitted caller, readers, or writers", "RENAME's and LINK's second handle needs a writer under its own rule"; znfst `exports.writer`, `exports.reader`, `exports.other-uid`, `exports.ro-refusals`; [process] "UID lists: a writer writes, a reader reads but can't write, and others can't look up"; interop `kernel-uid-lists` | tested |
 | ACCESS: by list, within the daemon's own access; nothing for others | [nfs] `accessFor` | [nfs] "ACCESS grants by UID list, as far as the daemon's own access goes"; znfst `exports.access-by-list`, `exports.other-uid`, `exports.ro-access` | tested |
 | Owners shown as stored; new files the daemon's with the client's mode | [nfs] `create`, `mkdir` | [nfs] "SETATTR changes no owner…" (new files); znfst `exports.new-files-daemons`; interop `kernel-rename` | tested |
@@ -163,7 +169,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Filesystem ID from the UUID, else the device | [volumes] `idOf`; [sys] `volumeOf` | [volumes] "a file system's ID is stable, and found by scanning"; Interoperability routine (Btrfs renumbering) | tested |
 | Resolution confined to the export; else STALE | [files] `resolve` | znfst `handle.wrong-export`, `handle.forged-inode`; [fuzz] "fuzz dispatch" (forged handles) | tested |
 | Last-known paths: memory, moved by renames, two generations of 65536 paths and 16 MiB | [files] `Generations` (`max_paths`, `max_bytes`), `moveDir` | [files] "the cache stays bounded, keeping what's used", "renaming a directory moves the paths beneath it" | partial: the values themselves unasserted |
-| Kernel resolution: macOS needs nothing; Linux uses `CAP_DAC_READ_SEARCH` when granted, never by root | [files] `byKernel`; [sys] `openByHandle`, `pathById` | [nfs] "handles outlive the server…" (as root in CI; unprivileged on macOS); by hand at `9ce5d1f` (a Fedora 45 VM, `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and without) | routine: the ambient capability by hand only |
+| Kernel resolution: macOS needs nothing; Linux uses `CAP_DAC_READ_SEARCH` when granted, never by root, which `--run-as` gives up whole | [files] `byKernel`; [sys] `openByHandle`, `pathById` | [nfs] "handles outlive the server…" (as root in CI; unprivileged on macOS); by hand at `9ce5d1f` (a Fedora 45 VM, `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and without) | routine: the ambient capability by hand only |
 | Limits: FAT/exFAT reuse, clock tick, UUID clones, no capability, connectable handles | | the no-capability Limit seen by hand at `9ce5d1f` | n/a: Limits |
 | Remounts keep their ID; macOS forgets unmounted devices at most once a second | [volumes] `pruneUnmounted`, `forgetIfUnmounted` | [volumes] "a file system remounted under another device number keeps its ID", "a device number mounted again is learned again" | tested |
 | Limit: macOS device numbers reused within a second | | | n/a: a Limit |
@@ -194,7 +200,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Limit: SIGINT kept ignored when started ignored | | | n/a: a Limit |
 | Storage: none | [daemon] (writes no file) | [cli] "removed options and commands are unknown" (`--config`, `--state`, `--socket`) | partial: the absence of writes not asserted |
 | Exit 0, 1, 2; a usage error prints the command's synopsis, the globals', or the whole usage | [main] `runReporting`; [cli] `writeUsageError`, `writeSynopsis` | [main] "failures exit 1, and usage errors 2 with the command's synopsis"; [cli] "usage errors show the command's synopsis, or the global options'"; [daemon] "serve's usage errors print its synopsis…"; [portmapper] "portmap's usage errors print its synopsis" | tested |
-| A bad value exits 2 naming it, without the synopsis (`--bind`, an export, `portmap --run-as`) | [daemon] `serve`, `parseBinds`; [arguments]; [portmapper] `start` | [daemon] "serve's usage errors print its synopsis, and bad values name themselves without it"; [process] "a bad export exits 2, naming it, without the synopsis or binding a port"; [portmapper] "portmap's usage errors print its synopsis" (`--bind hal`) | tested |
+| A bad value exits 2 naming it, without the synopsis (`--bind`, an export, `--run-as`, a user name) | [daemon] `prepare`, `runAs`, `parseBinds`; [arguments]; [portmapper] `start` | [daemon] "serve's usage errors print its synopsis, and bad values name themselves without it"; [process] "a bad export exits 2, naming it, without the synopsis or binding a port"; [portmapper] "portmap's usage errors print its synopsis" (`--bind hal`) | tested |
 
 ## Usage and status
 
@@ -204,7 +210,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Host-name matching | | | missing: deferred ([DEVELOPMENT.md](../DEVELOPMENT.md#to-do)) |
 | `host` and `*.domain` CLIENTs matched | | | missing: refused until built |
 | Deferred: NFS v4, file-system backends | | | n/a |
-| Removed (2026-12-08): NLM, NSM, stored state, the socket and commands, acting as callers, squash, maps, `ro`/`rw`, `serve --run-as` | (deleted) | [cli] "removed options and commands are unknown"; znfst `rpc.no-locking`; [arguments] "options: writers and readers only…" | tested |
+| Removed (2026-12-08): NLM, NSM, stored state, the socket and commands, acting as callers, squash, maps, `ro`/`rw` | (deleted) | [cli] "removed options and commands are unknown"; znfst `rpc.no-locking`; [arguments] "options: writers and readers only…" | tested |
 
 [arguments]: ../src/znfsd/arguments.zig
 [build.zig]: ../build.zig
@@ -235,5 +241,6 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 [torture-main]: ../test/torture/main.zig
 [uncancelable]: ../src/libnfsd/uncancelable.zig
 [usage.txt]: ../src/znfsd/usage.txt
+[users]: ../src/znfsd/users.zig
 [volumes]: ../src/libnfsd/volumes.zig
 [zig.sh]: ../.github/zig.sh

@@ -12,24 +12,28 @@ zig build process-build                         # zig-out/bin/process-test
 | --- | --- |
 | SIGHUP is ignored | SIGHUP leaves the daemon serving |
 | SIGINT and SIGTERM | each ends `serve` with exit 0, three starts each |
-| UID lists | with `writers=W,readers=R`: W gets every ACCESS bit asked, creates, writes, commits, and reads; R gets READ and LOOKUP, reads, and is refused WRITE, COMMIT, and CREATE with ACCES; another UID mounts and gets GETATTR, no ACCESS bits, and ACCES for LOOKUP and CREATE; with the defaults, every UID reads and none writes; refused calls change nothing on disk |
+| UID lists | with `writers=W,readers=R`: W gets every ACCESS bit asked, creates, writes, commits, and reads; R gets READ and LOOKUP, reads, and is refused WRITE, COMMIT, and CREATE with ACCES; another UID mounts and gets GETATTR, no ACCESS bits, and ACCES for LOOKUP and CREATE; with `writers=,readers=*`, every UID reads and none writes; refused calls change nothing on disk |
 | the owner override | a writer sets a file it made to mode 0444 and still writes, commits, and reads it; SETATTR of another owner or group answers PERM; a reader's WRITE and SETATTR answer ACCES |
 | `writers=*` and UID 0 | `writers=*` lets any UID, 0 included, create; `readers=0` lets UID 0 look up but not create, and no other UID look up |
 | the write verifier | UNSTABLE WRITE and COMMIT carry one verifier through a run, and another after a restart, where the earlier run's root handle still works |
-| a bad export | a missing path, `rw`, and `writers=art` each exit 2, naming the argument, without the synopsis |
+| a bad export | a missing path, `rw`, and `writers=1+znfsd-no-such-user` each exit 2, naming the argument, without the synopsis, the last naming the user no one is |
+| the defaults | with no options, the daemon's own UID gets every ACCESS bit, reads, creates, writes, and commits; UIDs 1001 to 1003 and 0 get no ACCESS bits and ACCES for LOOKUP and CREATE; the log shows `writers UID` and `readers none` |
+| a user name | `writers=nobody` lets `nobody`'s UID create, as the daemon's own UID, no longer the default, can't look up; the log shows `writers UID (nobody)` |
+| empty lists | `writers=,readers=` admits no UID, the daemon's own and 0 included, to LOOKUP or CREATE, though GETATTR answers; the log shows `writers none; readers none` |
 | `portmap` | SIGINT and SIGTERM end `znfsd portmap` (on a spare port) with exit 0 |
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
 | accepting backs off | with `RLIMIT_NOFILE` 12, descriptors run out before the cap; queued connections then neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one), and serving resumes once they close |
 | no portmapper | `serve` without `--no-portmap` fails, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`; Linux only, and only where nothing answers at `127.0.0.1:111` |
-| root: `serve` refuses root | `serve` as root exits 2, naming root, `User=`, and `UserName`, without the synopsis, binding nothing |
+| root: `serve` refuses root | `serve` as root without `--run-as` exits 2, naming root, `User=`, `UserName`, and `--run-as`, without the synopsis, binding nothing |
+| root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; SIGTERM unregisters both programs |
 | root: registration | `serve` (as `nobody`) registers NFS and MOUNT with `znfsd portmap` on port 111 at its ports, and neither NLM nor NSM, and unregisters both as SIGTERM stops it |
 | root: `portmap --run-as` | `portmap --run-as nobody` on port 111 runs as `nobody` (`/proc/PID/status`: every UID and GID, no group 0) and still answers GETPORT |
 
 ## How it runs
 
 * **Isolation:** each daemon gets loopback ports the OS reports free for TCP and UDP (never the fixed ones), `--no-portmap`, and a directory of its own to export, under `/tmp/znfsd-` and 12 hex digits; a start that loses a port to another process retries with others, so test binaries can run at once
-* **Callers:** AUTH_SYS UIDs 1001 (writer), 1002 (reader), and 1003 (neither), which need not exist, as `serve` checks them only against its lists
-* **As root:** `serve` refuses root, so where the tests run as root (Linux containers) each `serve` runs as `nobody` (`setgroups`, `setgid`, and `setuid` between `fork` and `exec`), exporting a directory of mode 0777; as root elsewhere, the tests skip
+* **Callers:** AUTH_SYS UIDs 1001 (writer), 1002 (reader), and 1003 (neither), which need not exist, as `serve` checks them only against its lists; and the daemon's own UID (the tests', or `nobody`'s as root), the default writer
+* **As root:** `serve` refuses root without `--run-as`, so where the tests run as root (Linux containers) each `serve` but the root cases' runs as `nobody` (`setgroups`, `setgid`, and `setuid` between `fork` and `exec`), exporting a directory of mode 0777, the default writer `nobody`'s UID; as root elsewhere, the tests skip
 * **Never:** the Mac's fixed NFS ports, its `rpcbind`, or any portmapper: the no-portmapper test skips on macOS, whose `rpcbind` starts on demand, and wherever one answers
 * **Root cases** (named `root: ...`): only on Linux, as root, with `ZNFSD_PROCESS_ROOT=1`, and while nothing answers at `127.0.0.1:111`; otherwise they skip, saying why only when `ZNFSD_PROCESS_ROOT=1` is set, as `zig build` shows a passing test's output as a failed command's. Set it only where root touches nothing shared: CI's containers and the command below, never the Mac. Those needing a portmapper start `znfsd portmap` on `127.0.0.1:111` and stop it
 * **Spawning:** by `fork` and `execve`, as `std.process.spawn` can't lower a child's `RLIMIT_NOFILE`, which znfsd raises to its hard limit, nor change its user; the child's SIGINT, SIGTERM, and SIGHUP are reset to their defaults and unblocked, as a shell running the tests in the background ignores SIGINT, and `nohup` SIGHUP, which znfsd would inherit
