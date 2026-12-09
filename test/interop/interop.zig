@@ -1,8 +1,8 @@
-//! interop: the interoperability tests. A real znfsd, in a network
-//! namespace of its own with `znfsd portmap`, driven by Linux's own NFS
-//! client, the CLI through the control socket, and znfst. Run as root on
-//! Linux (Fedora or Alpine, in a privileged container or a VM); see
-//! README.md in this directory.
+//! interop: the interoperability tests. A real znfsd, run as an
+//! unprivileged user with UID lists, in a network namespace of its own
+//! with `znfsd portmap`, driven by Linux's own NFS client and znfst. Run as
+//! root on Linux (Fedora or Alpine, in a privileged container or a VM);
+//! see README.md in this directory.
 //!
 //! Usage: interop [PATH/TO/znfsd [PATH/TO/znfst]]
 //!
@@ -13,6 +13,7 @@
 //! that a failure instead.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const guest = @import("guest");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -21,11 +22,11 @@ const c = std.c;
 const usage =
     \\usage: interop [PATH/TO/znfsd [PATH/TO/znfst]]
     \\
-    \\Interoperability tests, as root on Linux: Linux's NFS client, the CLI,
-    \\and znfst against a running znfsd. Defaults: ./zig-out/bin/znfsd, and
-    \\znfst beside it. INTEROP_REQUIRE_KERNEL=1 fails, rather than skips,
-    \\the kernel client's groups where it can't run; 0 or unset skips them;
-    \\other values are refused.
+    \\Interoperability tests, as root on Linux: Linux's NFS client and znfst
+    \\against a running znfsd, run as an unprivileged user. Defaults:
+    \\./zig-out/bin/znfsd, and znfst beside it. INTEROP_REQUIRE_KERNEL=1
+    \\fails, rather than skips, the kernel client's groups where it can't
+    \\run; 0 or unset skips them; other values are refused.
     \\
 ;
 
@@ -52,6 +53,17 @@ const veth_ours = "zi0";
 const veth_theirs = "zi1";
 const ns_server = "10.99.0.1";
 const ns_client = "10.99.0.2";
+
+/// The user `serve` and `znfst --server` run as, numeric (no account
+/// needed): the exports' owner, and the kernel client's workloads' user,
+/// so `cp -a` and `rsync -a` find owners matching. `other_uid` is in no
+/// export's `writers`.
+const server_uid: c.uid_t = 4321;
+const server_gid: c.gid_t = 4321;
+const other_uid: c.uid_t = 4322;
+/// The kernel client's export: root (in-process checks) and the server's
+/// user write; everyone reads.
+const exp_options = std.fmt.comptimePrint("writers=0+{d}", .{server_uid});
 
 /// Seconds a command may take unless it says otherwise.
 const default_timeout = 600;
@@ -80,6 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len >= 2 and std.mem.eql(u8, args[1], fcntl_probe)) return fcntlProbe(io, args[2..]);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], as_user)) return asUser(io, init.environ_map, args[2..]);
     if (args.len >= 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) {
         try Io.File.stdout().writeStreamingAll(io, usage);
         return 0;
@@ -153,8 +166,8 @@ fn absolute(arena: Allocator, cwd: []const u8, p: []const u8) ![]const u8 {
 }
 
 /// A new directory under TMPDIR (else /tmp), canonical, as exports are
-/// named, and mode 0755, as callers other than root (znfst's 4242) must
-/// reach the exports in it.
+/// named, and mode 0755, as the server's user must reach the exports in
+/// it, and the binaries, which may lie in it too.
 fn makeWorkDir(io: Io, arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
     const tmp = env.get("TMPDIR") orelse "/tmp";
     var rnd: [6]u8 = undefined;
@@ -199,18 +212,34 @@ const Ran = struct {
     }
 };
 
+/// Whose credentials a command runs with.
+const As = enum {
+    root,
+    /// The server's user (`server_uid`), HOME in the work directory.
+    server,
+    /// `other_uid`, in no export's `writers`.
+    other,
+
+    fn uid(a: As) ?c.uid_t {
+        return switch (a) {
+            .root => null,
+            .server => server_uid,
+            .other => other_uid,
+        };
+    }
+};
+
 const RunOptions = struct {
     timeout: u32 = default_timeout,
     /// In the server's network namespace, if there is one.
     server_side: bool = false,
+    as: As = .root,
     cwd: ?[]const u8 = null,
     environ: ?*const std.process.Environ.Map = null,
     /// stderr kept apart in `Ran.stderr`.
     split: bool = false,
     /// Left out of the test's log (setup and cleanup).
     quiet: bool = false,
-    /// Logged as a command only, its output left out (`activity`'s JSON).
-    log_output: bool = true,
 };
 
 const Ctx = struct {
@@ -222,7 +251,7 @@ const Ctx = struct {
     bin: []const u8,
     znfst: []const u8,
     self: []const u8,
-    /// The work directory: config, state, socket, exports, logs.
+    /// The work directory: exports, logs, the users' homes.
     w: []const u8,
     m: []const u8 = "",
     m2: []const u8 = "",
@@ -232,15 +261,13 @@ const Ctx = struct {
     cli: []const u8 = ns_client,
     /// Set once the namespace is up.
     ns: ?[]const u8 = null,
-    /// This side's portmapper, if we started it.
+    /// A portmapper on this side, if we started it (the server on
+    /// loopback, without a namespace).
     cpm: ?Proc = null,
-    cpm_up: bool = false,
     /// The server side's `znfsd portmap`.
     pmp: ?Proc = null,
     /// znfsd serve.
     sp: ?Proc = null,
-    /// Whether we started rpc.statd.
-    statd: bool = false,
     kernel: bool = false,
 
     npass: usize = 0,
@@ -282,15 +309,26 @@ const Ctx = struct {
         if (interrupted.load(.monotonic)) return error.Interrupted;
     }
 
+    /// `argv` as it runs: in the server's namespace if `server_side`
+    /// (`ip netns exec`, which needs root), then as `as` (this tool's
+    /// `as-user`, which drops root and execs it).
+    fn wrap(x: *Ctx, argv_in: []const []const u8, server_side: bool, as: As) ![]const []const u8 {
+        var argv = argv_in;
+        if (as.uid()) |uid| argv = try std.mem.concat(x.arena, []const u8, &.{
+            &.{ x.self, as_user, try x.fmt("{d}", .{uid}), try x.fmt("{d}", .{uid}), try x.path("home") },
+            argv,
+        });
+        if (server_side and x.ns != null)
+            argv = try std.mem.concat(x.arena, []const u8, &.{ &.{ "ip", "netns", "exec", x.ns.? }, argv });
+        return argv;
+    }
+
     /// Runs `argv` to its end or its timeout, its output in a file of the
     /// work directory (not a pipe, which a daemonizing child would hold
     /// open), and logs both unless quiet.
     fn run(x: *Ctx, argv_in: []const []const u8, o: RunOptions) !Ran {
-        const argv = if (o.server_side and x.ns != null)
-            try std.mem.concat(x.arena, []const u8, &.{ &.{ "ip", "netns", "exec", x.ns.? }, argv_in })
-        else
-            argv_in;
-        if (!o.quiet) x.note("$ {f}", .{fmtArgv(argv)});
+        const argv = try x.wrap(argv_in, o.server_side, o.as);
+        if (!o.quiet) x.note("$ {f}", .{fmtArgv(argv_in)});
         const out_path = try x.path(".cmd.out");
         const err_path = try x.path(".cmd.err");
         const cwd = Io.Dir.cwd();
@@ -322,13 +360,11 @@ const Ctx = struct {
         const outcome = try x.waitFor(pid, o.timeout);
         const output = try readTail(x.io, x.arena, out_path);
         const stderr = if (o.split) try readTail(x.io, x.arena, err_path) else "";
-        if (!o.quiet and o.log_output) {
+        if (!o.quiet) {
             try x.log.appendSlice(x.gpa, output);
             if (output.len > 0 and output[output.len - 1] != '\n') try x.log.append(x.gpa, '\n');
             try x.log.appendSlice(x.gpa, stderr);
             if (stderr.len > 0 and stderr[stderr.len - 1] != '\n') try x.log.append(x.gpa, '\n');
-        }
-        if (!o.quiet) {
             switch (outcome) {
                 .exited => |code| if (code != 0) x.note("(exit {d})", .{code}),
                 .signaled => |sig| x.note("(signal {d})", .{sig}),
@@ -342,6 +378,11 @@ const Ctx = struct {
     /// Whether `argv` ran and exited 0.
     fn ok(x: *Ctx, argv: []const []const u8) !bool {
         return (try x.run(argv, .{})).ok();
+    }
+
+    /// Whether `argv` ran as the server's user and exited 0.
+    fn okAs(x: *Ctx, argv: []const []const u8) !bool {
+        return (try x.run(argv, .{ .as = .server })).ok();
     }
 
     /// Waits for `pid` up to `timeout` seconds, then kills its group.
@@ -361,12 +402,10 @@ const Ctx = struct {
     }
 
     /// Starts `argv` in the background, its output to `log`.
-    fn background(x: *Ctx, argv_in: []const []const u8, log: []const u8, server_side: bool) !?Proc {
-        // ip netns exec execs the command, so the pid is the command's.
-        const argv = if (server_side and x.ns != null)
-            try std.mem.concat(x.arena, []const u8, &.{ &.{ "ip", "netns", "exec", x.ns.? }, argv_in })
-        else
-            argv_in;
+    fn background(x: *Ctx, argv_in: []const []const u8, log: []const u8, server_side: bool, as: As) !?Proc {
+        // ip netns exec and as-user exec the command, so the pid is the
+        // command's.
+        const argv = try x.wrap(argv_in, server_side, as);
         const f = try Io.Dir.cwd().createFile(x.io, log, .{});
         defer f.close(x.io);
         var ch = std.process.spawn(x.io, .{
@@ -400,16 +439,6 @@ const Ctx = struct {
         _ = reap(p.pid, true);
     }
 
-    /// `znfsd --config W/znfsd.conf --state W/state ARGS...`.
-    fn z(x: *Ctx, args: []const []const u8) !Ran {
-        return x.zWith(args, .{ .timeout = 30 });
-    }
-
-    fn zWith(x: *Ctx, args: []const []const u8, o: RunOptions) !Ran {
-        const head: []const []const u8 = &.{ x.bin, "--config", try x.path("znfsd.conf"), "--state", try x.path("state") };
-        return x.run(try std.mem.concat(x.arena, []const u8, &.{ head, args }), o);
-    }
-
     fn nfsMount(x: *Ctx, export_path: []const u8, mountpoint: []const u8, opts: []const u8) !Ran {
         return x.run(&.{
             "mount",                                      "-t",                                          "nfs",      "-o",
@@ -423,13 +452,6 @@ const Ctx = struct {
 
     fn writeFile(x: *Ctx, p: []const u8, data: []const u8) !void {
         try Io.Dir.cwd().writeFile(x.io, .{ .sub_path = p, .data = data });
-    }
-
-    /// Appends `data` to the file at `p`, as `>>`.
-    fn appendFile(x: *Ctx, p: []const u8, data: []const u8) !void {
-        const f = try Io.Dir.cwd().openFile(x.io, p, .{ .mode = .write_only });
-        defer f.close(x.io);
-        try f.writePositionalAll(x.io, data, (try f.stat(x.io)).size);
     }
 
     fn exists(x: *Ctx, p: []const u8) bool {
@@ -461,6 +483,15 @@ const Ctx = struct {
         };
         const got = @divFloor(st.mtime.nanoseconds, std.time.ns_per_s);
         return x.check(got == seconds, "{s} modified at {d}, not {d}", .{ p, got, seconds });
+    }
+
+    /// Gives the tree at `p` to the server's user, as `chown -R`.
+    fn giveTree(x: *Ctx, p: []const u8) !void {
+        const r = try x.run(&.{ "chown", "-R", std.fmt.comptimePrint("{d}:{d}", .{ server_uid, server_gid }), p }, .{ .quiet = true, .timeout = 60 });
+        if (!r.ok()) {
+            x.say("chown -R {s} failed: {s}", .{ p, std.mem.trimEnd(u8, r.output, "\n") });
+            return error.Setup;
+        }
     }
 
     // ------------------------------------------------------------ tests
@@ -507,13 +538,16 @@ const Ctx = struct {
 
     /// znfst's run: its failures (and expected ones) noted, then its
     /// summary, its expected failures counted.
-    fn znfstRun(x: *Ctx, args: []const []const u8) !bool {
-        const r = try x.run(try std.mem.concat(x.arena, []const u8, &.{ &.{x.znfst}, args }), .{ .cwd = x.w, .timeout = znfst_timeout, .quiet = true });
+    fn znfstRun(x: *Ctx, args: []const []const u8, o: RunOptions) !bool {
+        var ro = o;
+        ro.timeout = znfst_timeout;
+        ro.quiet = true;
+        const r = try x.run(try std.mem.concat(x.arena, []const u8, &.{ &.{x.znfst}, args }), ro);
         x.note("$ {f}", .{fmtArgv(args)});
         var it = std.mem.splitScalar(u8, r.output, '\n');
         while (it.next()) |line| {
             if (std.mem.startsWith(u8, line, "FAIL ") or std.mem.startsWith(u8, line, "XPASS ") or
-                std.mem.startsWith(u8, line, "XFAIL ")) x.note("{s}", .{line});
+                std.mem.startsWith(u8, line, "XFAIL ") or std.mem.startsWith(u8, line, "znfst: ")) x.note("{s}", .{line});
         }
         var last = tailLines(r.output, 1);
         if (last.next()) |line| x.note("{s}", .{line});
@@ -527,25 +561,48 @@ const Ctx = struct {
         return r.ok();
     }
 
+    /// znfst starts a znfsd of its own, as the user running it, which
+    /// mustn't be root.
     fn znfstOwnServer(x: *Ctx) !bool {
-        if (x.cpm_up) return x.znfstRun(&.{ "--server", x.bin, "--locking" });
-        return x.znfstRun(&.{ "--server", x.bin });
+        return x.znfstRun(&.{ "--server", x.bin }, .{ .as = .server, .cwd = try x.path("home") });
     }
 
     fn znfstTarget(x: *Ctx) !bool {
-        const nobody = if (c.getpwnam("nobody")) |pw| pw.uid else 65534;
         return x.znfstRun(&.{
-            "--target",   x.srv,                       "--profile",    "znfsd",
-            "--nfs-port", "2049",                      "--mount-port", "20048",
-            "--nlm-port", "32803",                     "--nsm-port",   "32765",
-            "--rw",       try x.path("t/rw"),          "--nested",     try x.path("t/rw/outer/nested"),
-            "--ro",       try x.path("t/ro"),          "--all",        try x.path("t/all"),
-            "--v4only",   try x.path("t/v4only"),      "--hidden",     try x.path("t/hidden"),
-            "--uid",      "4242",                      "--gid",        "4242",
-            "--nobody",   try x.fmt("{d}", .{nobody}),
-        });
+            "--target",   x.srv,                  "--profile",    "znfsd",
+            "--nfs-port", "2049",                 "--mount-port", "20048",
+            "--rw",       try x.path("t/rw"),     "--nested",     try x.path("t/rw/outer/nested"),
+            "--ro",       try x.path("t/ro"),     "--lists",      try x.path("t/lists"),
+            "--v4only",   try x.path("t/v4only"), "--hidden",     try x.path("t/hidden"),
+            "--uid",      "4242",                 "--gid",        "4242",
+        }, .{ .cwd = x.w });
     }
 
+    /// `serve` refuses root, exiting 2, before binding anything.
+    fn serveRefusesRoot(x: *Ctx) !bool {
+        const r = try x.run(&.{ x.bin, "serve", "--no-portmap", "--nfs-port", "12049", "--mount-port", "12048", try x.path("exp") }, .{ .timeout = 30 });
+        return x.check(r.outcome == .exited and r.outcome.exited == 2, "serve as root didn't exit 2", .{});
+    }
+
+    /// The portmapper holds NFS and MOUNT, and neither NLM nor NSM.
+    fn registersNfsAndMountOnly(x: *Ctx) !bool {
+        const r = try x.run(&.{ "rpcinfo", "-p", x.srv }, .{ .timeout = 30 });
+        if (r.outcome == .not_found) {
+            x.note("no rpcinfo", .{});
+            return false;
+        }
+        if (!r.ok()) return false;
+        if (!x.check(registered(r.output, 100003), "NFS isn't registered", .{}) or
+            !x.check(registered(r.output, 100005), "MOUNT isn't registered", .{})) return false;
+        // On loopback, the portmapper is this host's, where its kernel's
+        // lockd and statd may be.
+        if (x.ns == null) return true;
+        return x.check(!registered(r.output, 100021), "NLM is registered", .{}) and
+            x.check(!registered(r.output, 100024), "NSM is registered", .{});
+    }
+
+    /// The workloads run as the server's user, who owns the source tree,
+    /// so `cp -a` sets owners the files already have.
     fn kernelCpA(x: *Ctx) !bool {
         const src = try x.path("src/a");
         try Io.Dir.cwd().createDirPath(x.io, try x.path("src/a/b"));
@@ -553,28 +610,31 @@ const Ctx = struct {
         const big = try x.arena.alloc(u8, 5_000_000);
         x.io.random(big);
         try x.writeFile(try x.fmt("{s}/big", .{src}), big);
+        try x.giveTree(try x.path("src"));
         const dst = try x.fmt("{s}/cp", .{x.m});
-        if (!try x.ok(&.{ "cp", "-a", src, dst })) return false;
+        if (!try x.okAs(&.{ "cp", "-a", src, dst })) return false;
         return x.treesEqual(src, dst);
     }
 
     fn kernelRsync(x: *Ctx) !bool {
         const dst = try x.fmt("{s}/rs", .{x.m});
-        if (!try x.ok(&.{ "rsync", "-a", try x.path("src/a/"), try x.fmt("{s}/", .{dst}) })) return false;
+        if (!try x.okAs(&.{ "rsync", "-a", try x.path("src/a/"), try x.fmt("{s}/", .{dst}) })) return false;
         return x.treesEqual(try x.path("src/a"), dst);
     }
 
+    /// As the server's user, so git finds the repositories its own.
     fn kernelGitClone(x: *Ctx) !bool {
         const r = try x.path("repo");
         const clone = try x.fmt("{s}/gitc", .{x.m});
-        if (!try x.ok(&.{ "git", "init", "-q", r })) return false;
+        if (!try x.okAs(&.{ "git", "init", "-q", r })) return false;
         try x.writeFile(try x.fmt("{s}/f", .{r}), "x\n");
-        if (!try x.ok(&.{ "git", "-C", r, "add", "f" })) return false;
-        if (!try x.ok(&.{ "git", "-C", r, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x" })) return false;
-        if (!try x.ok(&.{ "git", "clone", "-q", r, clone })) return false;
-        const status = try x.run(&.{ "git", "-C", clone, "status", "--porcelain" }, .{});
+        try x.giveTree(r);
+        if (!try x.okAs(&.{ "git", "-C", r, "add", "f" })) return false;
+        if (!try x.okAs(&.{ "git", "-C", r, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x" })) return false;
+        if (!try x.okAs(&.{ "git", "clone", "-q", r, clone })) return false;
+        const status = try x.run(&.{ "git", "-C", clone, "status", "--porcelain" }, .{ .as = .server });
         if (!status.ok() or !x.check(status.output.len == 0, "the clone has changes", .{})) return false;
-        return x.ok(&.{ "git", "-C", clone, "fsck" });
+        return x.okAs(&.{ "git", "-C", clone, "fsck" });
     }
 
     fn kernelDd(x: *Ctx) !bool {
@@ -582,8 +642,8 @@ const Ctx = struct {
         try x.writeRandom(local, 200);
         const big = try x.fmt("{s}/big", .{x.m});
         const small = try x.fmt("{s}/small", .{x.m});
-        if (!try x.ok(&.{ "dd", try x.fmt("if={s}", .{local}), try x.fmt("of={s}", .{big}), "bs=1M", "conv=fsync" })) return false;
-        if (!try x.ok(&.{ "dd", "if=/dev/urandom", try x.fmt("of={s}", .{small}), "bs=512", "count=4000" })) return false;
+        if (!try x.okAs(&.{ "dd", try x.fmt("if={s}", .{local}), try x.fmt("of={s}", .{big}), "bs=1M", "conv=fsync" })) return false;
+        if (!try x.okAs(&.{ "dd", "if=/dev/urandom", try x.fmt("of={s}", .{small}), "bs=512", "count=4000" })) return false;
         if (!try x.filesEqual(local, big)) return false;
         if (!try x.filesEqual(big, try x.path("exp/big"))) return false;
         return x.ok(&.{ "dd", try x.fmt("if={s}", .{small}), "of=/dev/null", "bs=100" });
@@ -592,13 +652,13 @@ const Ctx = struct {
     fn kernelTruncateTouch(x: *Ctx) !bool {
         const tr = try x.fmt("{s}/tr", .{x.m});
         const tt = try x.fmt("{s}/tt", .{x.m});
-        if (!try x.ok(&.{ "truncate", "-s", "10M", tr }) or !x.sizeIs(tr, 10485760)) return false;
-        if (!try x.ok(&.{ "truncate", "-s", "100", tr }) or !x.sizeIs(tr, 100)) return false;
+        if (!try x.okAs(&.{ "truncate", "-s", "10M", tr }) or !x.sizeIs(tr, 10485760)) return false;
+        if (!try x.okAs(&.{ "truncate", "-s", "100", tr }) or !x.sizeIs(tr, 100)) return false;
         if (!x.sizeIs(try x.path("exp/tr"), 100)) return false;
         // In UTC, so the stamp is one instant wherever this runs.
         var env = try x.environ.clone(x.arena);
         try env.put("TZ", "UTC0");
-        if (!(try x.run(&.{ "touch", "-d", touch_stamp, tt }, .{ .environ = &env })).ok()) return false;
+        if (!(try x.run(&.{ "touch", "-d", touch_stamp, tt }, .{ .environ = &env, .as = .server })).ok()) return false;
         return x.mtimeIs(tt, touch_seconds) and x.mtimeIs(try x.path("exp/tt"), touch_seconds);
     }
 
@@ -612,6 +672,7 @@ const Ctx = struct {
         return df.ok() and x.check(std.mem.indexOf(u8, df.output, try x.fmt("{s}:", .{x.srv})) != null, "df doesn't name {s}:", .{x.srv});
     }
 
+    /// As root, a writer of this export: new files are the server's user's.
     fn kernelRename(x: *Ctx) !bool {
         const d1 = try x.fmt("{s}/d1", .{x.m});
         const d2 = try x.fmt("{s}/d2", .{x.m});
@@ -624,13 +685,16 @@ const Ctx = struct {
         const r1 = try x.fmt("{s}/r1", .{x.m});
         try x.writeFile(r1, "r\n");
         if (!try x.ok(&.{ "mv", r1, try x.fmt("{s}/r2", .{d2}) })) return false;
-        return x.holds(try x.path("exp/d2/r2"), "r\n");
+        if (!x.holds(try x.path("exp/d2/r2"), "r\n")) return false;
+        const owner = try x.run(&.{ "stat", "-c", "%u", try x.path("exp/d2/r2") }, .{ .timeout = 30 });
+        const want = std.fmt.comptimePrint("{d}", .{server_uid});
+        return owner.ok() and x.check(std.mem.eql(u8, std.mem.trim(u8, owner.output, " \n"), want), "root's new file isn't the server's user's", .{});
     }
 
     fn kernelRmRf(x: *Ctx) !bool {
         for (1..5) |n| {
             const g = try x.fmt("{s}/g{d}", .{ x.m, n });
-            if (!try x.ok(&.{ "git", "clone", "-q", try x.path("repo"), g })) return false;
+            if (!try x.okAs(&.{ "git", "clone", "-q", try x.path("repo"), g })) return false;
             if (!try x.ok(&.{ "rm", "-rf", g })) return false;
         }
         if (!try x.ok(&.{ "rm", "-rf", try x.fmt("{s}/cp", .{x.m}), try x.fmt("{s}/rs", .{x.m}), try x.fmt("{s}/gitc", .{x.m}), try x.fmt("{s}/d2", .{x.m}) })) return false;
@@ -640,95 +704,41 @@ const Ctx = struct {
         return true;
     }
 
-    fn kernelUnexportedRefused(x: *Ctx) !bool {
-        return x.check(!(try x.nfsMount(try x.path("late"), x.m2, "nolock")).ok(), "the unexported path mounted", .{});
+    /// A UID in no `writers` reads but can't write: the kernel client
+    /// asks ACCESS, or the call answers ACCES.
+    fn kernelUidLists(x: *Ctx) !bool {
+        const f = try x.fmt("{s}/listed", .{x.m});
+        try x.writeFile(f, "listed\n");
+        try chmod(x.arena, f, 0o666);
+        const read = try x.run(&.{ "dd", try x.fmt("if={s}", .{f}), "of=/dev/null" }, .{ .as = .other });
+        const write = try x.run(&.{ "dd", "if=/dev/zero", try x.fmt("of={s}", .{f}), "bs=1", "count=1", "conv=notrunc" }, .{ .as = .other });
+        const made = try x.run(&.{ "touch", try x.fmt("{s}/by-other", .{x.m}) }, .{ .as = .other });
+        return x.check(read.ok(), "a reader couldn't read", .{}) and
+            x.check(!write.ok(), "a UID not in writers wrote a 0666 file", .{}) and
+            x.check(!made.ok(), "a UID not in writers created a file", .{}) and
+            x.check(!x.exists(try x.path("exp/by-other")), "the file a non-writer made is on the server", .{}) and
+            x.holds(try x.path("exp/listed"), "listed\n");
     }
 
-    /// The daemon's own: `export add` through its control socket, at once.
-    fn exportAddThroughDaemon(x: *Ctx) !bool {
-        const late = try x.path("late");
-        if (!(try x.z(&.{ "export", "add", late, x.cli, "rw", "squash=none" })).ok()) return false;
-        const conf = try x.readFile(try x.path("znfsd.conf"));
-        if (!x.check(hasLineStarting(conf, try x.fmt("export {s} ", .{late})), "no export line in the config file", .{})) return false;
-        return x.inForce(late);
-    }
-
-    /// Whether `activity` names `export_path` (quoted, as JSON).
-    fn inForce(x: *Ctx, export_path: []const u8) !bool {
-        const r = try x.zWith(&.{"activity"}, .{ .timeout = 30, .log_output = false });
-        return x.check(std.mem.indexOf(u8, r.output, try x.fmt("\"{s}\"", .{export_path})) != null, "activity doesn't show {s}", .{export_path});
-    }
-
-    /// A hand edit applies without a restart: `activity` rereads a changed file.
-    fn handEditApplies(x: *Ctx) !bool {
-        const hand = try x.path("hand");
-        try x.appendFile(try x.path("znfsd.conf"), try x.fmt("export {s} {s} rw squash=none # by hand\n", .{ hand, x.cli }));
-        return x.inForce(hand);
-    }
-
-    /// A bad edit is reported with its line, by commands and in the
-    /// daemon's log, and the rules in force stay.
-    fn badEditKeepsRules(x: *Ctx) !bool {
-        const conf = try x.path("znfsd.conf");
-        try x.appendFile(conf, "skynet everything\n");
-        const list = try x.z(&.{ "export", "list" });
-        const kept = try x.inForce(try x.path("hand"));
-        try x.writeFile(conf, try withoutLinesStarting(x.arena, try x.readFile(conf), "skynet"));
-        const log = try x.readFile(try x.path("server.log"));
-        return x.check(list.outcome == .exited and list.outcome.exited == 1, "export list didn't exit 1", .{}) and kept and
-            x.check(namesBadLine(list.output), "export list doesn't name the line", .{}) and
-            x.check(namesBadLine(log), "the server log doesn't name the line", .{}) and
-            x.check(std.mem.indexOf(u8, log, "not put in force; the rules in force stay") != null, "the server log doesn't say the rules stay", .{});
-    }
-
-    fn kernelMountSeesAddedExport(x: *Ctx) !bool {
-        if (!(try x.nfsMount(try x.path("late"), x.m2, "nolock")).ok()) return false;
-        if (!x.holds(try x.fmt("{s}/f", .{x.m2}), "late\n")) return false;
-        try x.writeFile(try x.fmt("{s}/w", .{x.m2}), "w\n");
-        if (!x.holds(try x.path("late/w"), "w\n")) return false;
-        return x.ok(&.{ "umount", x.m2 });
-    }
-
-    fn kernelMountSeesHandEdit(x: *Ctx) !bool {
-        if (!(try x.nfsMount(try x.path("hand"), x.m2, "nolock")).ok()) return false;
-        if (!x.holds(try x.fmt("{s}/f", .{x.m2}), "hand\n")) return false;
-        return x.ok(&.{ "umount", x.m2 });
-    }
-
-    /// Requests reread a changed file too, once a second has passed since
-    /// the last check: the mount's own calls put this export in force.
-    fn kernelMountRereadsHandEdit(x: *Ctx) !bool {
-        const hand2 = try x.path("hand2");
-        try x.appendFile(try x.path("znfsd.conf"), try x.fmt("export {s} {s} rw squash=none\n", .{ hand2, x.cli }));
-        try x.sleep(2000);
-        if (!(try x.nfsMount(hand2, x.m2, "nolock")).ok()) return false;
-        if (!x.holds(try x.fmt("{s}/f", .{x.m2}), "hand2\n")) return false;
-        return x.ok(&.{ "umount", x.m2 });
-    }
-
-    /// flock(2) through NLM: one takes a lock; a second open file of
-    /// this process is refused one the first holds.
-    fn kernelFlock(x: *Ctx) !bool {
+    /// Locks stay on the client (`local_lock=all`): flock and fcntl
+    /// work, and a second owner is refused, with no NLM.
+    fn kernelLocalLocks(x: *Ctx) !bool {
         {
             const f = try x.create(try x.fmt("{s}/lock", .{x.m}));
             defer f.close(x.io);
-            if (!x.check(flock(f, c.LOCK.EX | c.LOCK.NB) == .SUCCESS, "no lock on lock", .{})) return false;
+            if (!x.check(flock(f, c.LOCK.EX | c.LOCK.NB) == .SUCCESS, "no flock on lock", .{})) return false;
         }
         const p = try x.fmt("{s}/lock2", .{x.m});
         const a = try x.create(p);
         defer a.close(x.io);
-        if (!x.check(flock(a, c.LOCK.EX | c.LOCK.NB) == .SUCCESS, "no lock on lock2", .{})) return false;
+        if (!x.check(flock(a, c.LOCK.EX | c.LOCK.NB) == .SUCCESS, "no flock on lock2", .{})) return false;
         const b = try x.create(p);
         defer b.close(x.io);
-        const second = flock(b, c.LOCK.EX | c.LOCK.NB);
-        return x.check(second != .SUCCESS, "a second open file got lock2's lock", .{});
-    }
-
-    /// fcntl(2) locks through NLM: this process holds one, and another
-    /// (this tool, as `fcntl-probe`) is refused it.
-    fn kernelFcntlLock(x: *Ctx) !bool {
-        const p = try x.fmt("{s}/plock", .{x.m});
-        const f = try x.create(p);
+        if (!x.check(flock(b, c.LOCK.EX | c.LOCK.NB) != .SUCCESS, "a second open file got lock2's flock", .{})) return false;
+        // fcntl: this process holds one, and another (this tool, as
+        // `fcntl-probe`) is refused it.
+        const pl = try x.fmt("{s}/plock", .{x.m});
+        const f = try x.create(pl);
         defer f.close(x.io);
         var lock = std.mem.zeroes(c.Flock);
         lock.type = c.F.WRLCK;
@@ -737,22 +747,26 @@ const Ctx = struct {
             x.note("fcntl F_SETLK: {t}", .{c.errno(@as(c_int, -1))});
             return false;
         }
-        const r = try x.run(&.{ x.self, fcntl_probe, p }, .{ .timeout = 60 });
+        const r = try x.run(&.{ x.self, fcntl_probe, pl }, .{ .timeout = 60 });
         return x.check(r.ok(), "another process wasn't refused the lock", .{});
     }
 
-    /// A lock held from the mount shows in `lock list`, and goes when
-    /// released.
-    fn kernelLockListed(x: *Ctx) !bool {
-        const f = try x.create(try x.fmt("{s}/held", .{x.m}));
-        const got = flock(f, c.LOCK.EX);
-        const held = try x.z(&.{ "lock", "list" });
-        f.close(x.io);
-        const after = try x.z(&.{ "lock", "list" });
-        x.note("while held:\n{s}after:\n{s}", .{ held.output, after.output });
-        return x.check(got == .SUCCESS, "no lock on held", .{}) and
-            x.check(std.mem.indexOf(u8, held.output, "held") != null, "lock list doesn't show it held", .{}) and
-            x.check(std.mem.indexOf(u8, after.output, "held") == null, "lock list shows it after release", .{});
+    fn kernelUnexportedRefused(x: *Ctx) !bool {
+        return x.check(!(try x.nfsMount(try x.path("late"), x.m2, "local_lock=all")).ok(), "the unexported path mounted", .{});
+    }
+
+    /// The mount rides out a restart: a file read and one written by
+    /// path once the server is back, as changing exports needs.
+    fn kernelRestart(x: *Ctx) !bool {
+        const before = try x.fmt("{s}/before", .{x.m});
+        try x.writeFile(before, "before\n");
+        if (x.sp) |p| x.stopProc(p);
+        x.sp = null;
+        try x.startServer();
+        if (!x.holds(before, "before\n")) return false;
+        const after = try x.fmt("{s}/after", .{x.m});
+        try x.writeFile(after, "after\n");
+        return x.holds(try x.path("exp/after"), "after\n");
     }
 
     fn create(x: *Ctx, p: []const u8) !Io.File {
@@ -794,52 +808,35 @@ const Ctx = struct {
 
     fn runAll(x: *Ctx) !bool {
         const cwd = Io.Dir.cwd();
-        for ([_][]const u8{ "mnt", "mnt2", "exp", "late", "hand", "hand2", "t/rw/outer/nested", "t/ro", "t/all", "t/v4only", "t/hidden" }) |d|
+        for ([_][]const u8{ "mnt", "mnt2", "exp", "late", "home", "src", "repo", "t/rw/outer/nested", "t/ro", "t/lists", "t/v4only", "t/hidden" }) |d|
             try cwd.createDirPath(x.io, try x.path(d));
         try x.writeFile(try x.path("late/f"), "late\n");
-        try x.writeFile(try x.path("hand/f"), "hand\n");
-        try x.writeFile(try x.path("hand2/f"), "hand2\n");
         try x.writeFile(try x.path("t/ro/file"), "read-only\n");
-        // znfst calls as 4242, who must be able to write in the exports.
-        for ([_][]const u8{ "t/rw", "t/rw/outer", "t/rw/outer/nested", "t/all", "t/v4only", "t/hidden" }) |d|
-            try chmod(x.arena, try x.path(d), 0o777);
-
-        try x.startClientPortmapper();
+        // The server's user owns what it serves, and its home, where
+        // znfst --server keeps its run directory.
+        for ([_][]const u8{ "exp", "home", "src", "repo", "t" }) |d| try x.giveTree(try x.path(d));
 
         x.say("== znfst against a znfsd of its own", .{});
         try x.t("znfst-own-server", znfstOwnServer);
         x.sayLastLine();
 
         try x.startNamespace();
-
-        const exports = [_][]const []const u8{
-            &.{ try x.path("exp"), x.cli, "rw", "squash=none" },
-            &.{ try x.path("t/rw"), "*", "rw" },
-            &.{ try x.path("t/rw/outer/nested"), "*", "rw" },
-            &.{ try x.path("t/ro"), "*", "ro" },
-            &.{ try x.path("t/all"), "*", "rw", "squash=all" },
-            &.{ try x.path("t/v4only"), x.cli, "rw" },
-            &.{ try x.path("t/hidden"), "192.0.2.1", "rw" },
-        };
-        for (exports) |e| {
-            const r = try x.z(try std.mem.concat(x.arena, []const u8, &.{ &.{ "export", "add" }, e }));
-            if (!r.ok()) {
-                x.say("export add failed: {s}", .{std.mem.trimEnd(u8, r.output, "\n")});
-                return error.Setup;
-            }
-        }
         try x.startServer();
+
+        x.say("== exports on the command line", .{});
+        try x.t("serve-refuses-root", serveRefusesRoot);
+        try x.t("registers-nfs-and-mount-only", registersNfsAndMountOnly);
 
         x.say("== znfst against the running server", .{});
         try x.t("znfst-target", znfstTarget);
         x.sayLastLine();
 
-        x.say("== kernel NFS client, nolock", .{});
+        x.say("== kernel NFS client, local_lock=all", .{});
         _ = try x.run(&.{ "modprobe", "nfs" }, .{ .quiet = true });
         if (!x.haveNfsClient()) {
             x.skipKernel("no NFS client here (need root, the host's nfs module, a privileged container, and nfs-utils)");
         } else {
-            const r = try x.nfsMount(try x.path("exp"), x.m, "nolock");
+            const r = try x.nfsMount(try x.path("exp"), x.m, "local_lock=all");
             if (!r.ok()) {
                 x.skipKernel(try x.fmt("mount failed: {s}", .{std.mem.trimEnd(u8, r.output, "\n")}));
             } else {
@@ -852,41 +849,10 @@ const Ctx = struct {
                 try x.t("kernel-ls-l-and-df", kernelLsLAndDf);
                 try x.t("kernel-rename", kernelRename);
                 try x.t("kernel-rm-rf", kernelRmRf);
+                try x.t("kernel-uid-lists", kernelUidLists);
+                try x.t("kernel-local-locks", kernelLocalLocks);
                 try x.t("kernel-unexported-refused", kernelUnexportedRefused);
-                _ = try x.run(&.{ "umount", x.m }, .{ .quiet = true, .timeout = 60 });
-            }
-        }
-
-        x.say("== control socket", .{});
-        try x.t("export-add-through-daemon", exportAddThroughDaemon);
-        try x.t("hand-edit-applies", handEditApplies);
-        try x.t("bad-edit-keeps-rules", badEditKeepsRules);
-        if (x.kernel) {
-            try x.t("kernel-mount-sees-added-export", kernelMountSeesAddedExport);
-            try x.t("kernel-mount-sees-hand-edit", kernelMountSeesHandEdit);
-            try x.t("kernel-mount-rereads-hand-edit", kernelMountRereadsHandEdit);
-        }
-
-        x.say("== kernel NFS client, lock (NLM)", .{});
-        if (!x.kernel) {
-            x.skip("kernel locks", "no kernel client");
-        } else if (x.ns == null) {
-            x.skipKernel("locks need the server in a network namespace of its own");
-        } else if (!x.cpm_up) {
-            x.skipKernel("locks need a portmapper on the client's side");
-        } else {
-            if (try findProcesses(x.io, x.arena, "rpc.statd") == 0) {
-                const st = try x.run(&.{ "rpc.statd", "--no-notify" }, .{ .quiet = true, .timeout = 30 });
-                x.statd = st.ok();
-            }
-            const r = try x.nfsMount(try x.path("exp"), x.m, "lock");
-            if (!r.ok()) {
-                x.nfail += 1;
-                x.say("FAIL kernel-mount-lock: {s}", .{std.mem.trimEnd(u8, r.output, "\n")});
-            } else {
-                try x.t("kernel-flock", kernelFlock);
-                try x.t("kernel-fcntl-lock", kernelFcntlLock);
-                try x.t("kernel-lock-listed", kernelLockListed);
+                try x.t("kernel-restart", kernelRestart);
                 _ = try x.run(&.{ "umount", x.m }, .{ .quiet = true, .timeout = 60 });
             }
         }
@@ -903,29 +869,25 @@ const Ctx = struct {
         return false;
     }
 
-    /// This side's portmapper, for the kernel client's lockd and statd,
-    /// and for znfst --server --locking: the one running, else the host's
-    /// rpcbind, else `znfsd portmap`.
-    fn startClientPortmapper(x: *Ctx) !void {
+    /// A portmapper at 127.0.0.1:111 for a server on loopback: the one
+    /// running, else the host's rpcbind, else `znfsd portmap`.
+    fn startLoopbackPortmapper(x: *Ctx) !bool {
         if (try x.portmapperAnswers()) {
-            x.cpm_up = true;
             x.say("portmapper: the one running", .{});
-        } else if (x.which("rpcbind")) {
-            x.cpm = try x.background(&.{ "rpcbind", "-f" }, try x.path("rpcbind.log"), false);
-            for (0..100) |_| {
-                if (try x.portmapperAnswers()) {
-                    x.cpm_up = true;
-                    break;
-                }
-                try x.sleep(100);
-            } else x.say("rpcbind did not start", .{});
+            return true;
+        }
+        if (x.which("rpcbind")) {
+            x.cpm = try x.background(&.{ "rpcbind", "-f" }, try x.path("rpcbind.log"), false, .root);
             x.say("portmapper: rpcbind", .{});
         } else {
-            x.cpm = try x.background(&.{ x.bin, "portmap" }, try x.path("portmap-client.log"), false);
-            try x.sleep(1000);
-            x.cpm_up = if (x.cpm) |p| alive(p) else false;
+            x.cpm = try x.background(&.{ x.bin, "portmap", "--run-as", "nobody" }, try x.path("portmap.log"), false, .root);
             x.say("portmapper: znfsd portmap", .{});
         }
+        for (0..100) |_| {
+            if (try x.portmapperAnswers()) return true;
+            try x.sleep(100);
+        }
+        return false;
     }
 
     fn portmapperAnswers(x: *Ctx) !bool {
@@ -933,9 +895,8 @@ const Ctx = struct {
         return (try x.run(&.{ "rpcinfo", "-p", "127.0.0.1" }, .{ .quiet = true, .timeout = 10 })).ok();
     }
 
-    /// The server gets a network namespace of its own, so its NLM and NSM
-    /// don't collide with the kernel client's lockd and statd at this
-    /// side's portmapper, and `znfsd portmap` serves it there.
+    /// The server gets a network namespace of its own, so its portmapper
+    /// and ports are its own, and `znfsd portmap` serves it there.
     fn startNamespace(x: *Ctx) !void {
         // A run that was killed may have left them behind.
         _ = try x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 });
@@ -965,7 +926,7 @@ const Ctx = struct {
         }
         if (why == null) {
             const log = try x.path("portmap.log");
-            x.pmp = try x.background(&.{ x.bin, "--bind", "0.0.0.0", "portmap" }, log, true);
+            x.pmp = try x.background(&.{ x.bin, "--bind", "0.0.0.0", "portmap", "--run-as", "nobody" }, log, true, .root);
             try x.sleep(1000);
             if (x.pmp == null or !alive(x.pmp.?)) {
                 x.pmp = null;
@@ -984,18 +945,35 @@ const Ctx = struct {
         x.ns = null;
         x.srv = "127.0.0.1";
         x.cli = "127.0.0.1";
-        if (!x.cpm_up) {
+        if (!try x.startLoopbackPortmapper()) {
             x.say("no portmapper for the server", .{});
             return error.Setup;
         }
     }
 
+    /// `serve`'s arguments: its exports, as the server's user.
+    fn serveArgv(x: *Ctx) ![]const []const u8 {
+        return x.arena.dupe([]const u8, &.{
+            x.bin,                                                                "--bind",                                                           "0.0.0.0",                                                       "serve",
+            try x.fmt("{s}:{s}:{s}", .{ try x.path("exp"), exp_options, x.cli }), try x.fmt("{s}:writers=*", .{try x.path("t/rw")}),                  try x.fmt("{s}:writers=*", .{try x.path("t/rw/outer/nested")}),  try x.fmt("{s}:readers=*", .{try x.path("t/ro")}),
+            try x.fmt("{s}:writers=4242,readers=4243", .{try x.path("t/lists")}), try x.fmt("{s}:writers=*:{s}", .{ try x.path("t/v4only"), x.cli }), try x.fmt("{s}:writers=*:192.0.2.1", .{try x.path("t/hidden")}),
+        });
+    }
+
+    /// Starts `serve` as the server's user, ready once the portmapper
+    /// holds its MOUNT, as clients find it there.
     fn startServer(x: *Ctx) !void {
         const log = try x.path("server.log");
-        x.sp = try x.background(&.{ x.bin, "--config", try x.path("znfsd.conf"), "--state", try x.path("state"), "--bind", "0.0.0.0", "serve" }, log, true);
+        x.sp = try x.background(try x.serveArgv(), log, true, .server);
         for (0..100) |_| {
             if (x.sp == null or !alive(x.sp.?)) break;
-            if ((try x.zWith(&.{"activity"}, .{ .timeout = 30, .quiet = true })).ok()) return;
+            const r = try x.run(&.{ "rpcinfo", "-p", x.srv }, .{ .quiet = true, .timeout = 10 });
+            if (r.outcome == .not_found) {
+                // No rpcinfo: give it a moment.
+                try x.sleep(1000);
+                return;
+            }
+            if (r.ok() and registered(r.output, 100005)) return;
             try x.sleep(100);
         }
         x.say("znfsd did not start:", .{});
@@ -1028,13 +1006,9 @@ const Ctx = struct {
         for ([_][]const u8{ x.m, x.m2 }) |m| {
             if (m.len > 0) _ = x.run(&.{ "umount", "-f", "-l", m }, .{ .quiet = true, .timeout = 30 }) catch {};
         }
-        if (x.sp) |p| {
-            _ = x.z(&.{"stop"}) catch {};
-            x.stopProc(p);
-        }
+        if (x.sp) |p| x.stopProc(p);
         if (x.pmp) |p| x.stopProc(p);
         if (x.cpm) |p| x.stopProc(p);
-        if (x.statd) _ = killProcesses(x.io, x.arena, "rpc.statd") catch {};
         if (x.ns != null) {
             _ = x.run(&.{ "ip", "link", "del", veth_ours }, .{ .quiet = true, .timeout = 30 }) catch {};
             _ = x.run(&.{ "ip", "netns", "del", netns_name }, .{ .quiet = true, .timeout = 30 }) catch {};
@@ -1043,6 +1017,59 @@ const Ctx = struct {
         x.log.deinit(x.gpa);
     }
 };
+
+/// Whether `rpcinfo -p` output lists program `prog`: a line whose first
+/// word is its number.
+fn registered(text: []const u8, prog: u32) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const first = words.next() orelse continue;
+        if ((std.fmt.parseUnsigned(u32, first, 10) catch continue) == prog) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- users
+
+/// The hidden subcommand by which this tool runs a command as another
+/// user: `interop as-user UID GID HOME ARGV...` drops root (groups, GID,
+/// then UID) and execs ARGV with HOME set, after `ip netns exec`, which
+/// needs root, has entered the namespace.
+const as_user = "as-user";
+
+fn asUser(io: Io, environ: *std.process.Environ.Map, args: []const [:0]const u8) u8 {
+    if (args.len < 4) return 2;
+    const uid = std.fmt.parseUnsigned(c.uid_t, args[0], 10) catch return 2;
+    const gid = std.fmt.parseUnsigned(c.gid_t, args[1], 10) catch return 2;
+    if (builtin.os.tag != .linux) return 2;
+    // Per thread, as raw system calls are; exec keeps this thread's.
+    const linux = std.os.linux;
+    const groups = [_]linux.gid_t{gid};
+    if (linux.errno(linux.setgroups(1, &groups)) != .SUCCESS or
+        linux.errno(linux.setgid(gid)) != .SUCCESS or
+        linux.errno(linux.setuid(uid)) != .SUCCESS) return 126;
+    environ.put("HOME", args[2]) catch return 126;
+    const argv = std.heap.page_allocator.alloc([]const u8, args.len - 3) catch return 126;
+    for (args[3..], argv) |a, *b| b.* = a;
+    const err = std.process.replace(io, .{ .argv = argv, .environ_map = environ });
+    std.debug.print("interop as-user: {s}: {t}\n", .{ argv[0], err });
+    return 127;
+}
+
+test "registered finds a program by its number" {
+    const text =
+        \\   program vers proto   port  service
+        \\    100000    2   tcp    111  portmapper
+        \\    100003    3   tcp   2049  nfs
+        \\    100005    3   udp  20048  mountd
+        \\
+    ;
+    try std.testing.expect(registered(text, 100003));
+    try std.testing.expect(registered(text, 100005));
+    try std.testing.expect(!registered(text, 100021));
+    try std.testing.expect(!registered(text, 2049));
+}
 
 // ---------------------------------------------------------------- processes
 
@@ -1061,31 +1088,6 @@ fn reap(pid: c.pid_t, block: bool) ?Outcome {
         if (c.W.IFEXITED(s)) return .{ .exited = c.W.EXITSTATUS(s) };
         return .{ .signaled = @backingInt(c.W.TERMSIG(s)) };
     }
-}
-
-/// Processes whose name (`/proc/PID/comm`) is `name`, as `pidof`; with
-/// `kill`, each sent SIGTERM, as `pkill -x`.
-fn scanProcesses(io: Io, arena: Allocator, name: []const u8, kill: bool) !usize {
-    var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return 0;
-    defer proc.close(io);
-    var it = proc.iterate();
-    var n: usize = 0;
-    while (try it.next(io)) |e| {
-        const pid = std.fmt.parseUnsigned(c.pid_t, e.name, 10) catch continue;
-        const comm = guest.readStreaming(io, arena, try std.fmt.allocPrint(arena, "/proc/{s}/comm", .{e.name}), 256) catch continue;
-        if (!std.mem.eql(u8, std.mem.trimEnd(u8, comm, "\n"), name)) continue;
-        n += 1;
-        if (kill) _ = c.kill(pid, .TERM);
-    }
-    return n;
-}
-
-fn findProcesses(io: Io, arena: Allocator, name: []const u8) !usize {
-    return scanProcesses(io, arena, name, false);
-}
-
-fn killProcesses(io: Io, arena: Allocator, name: []const u8) !usize {
-    return scanProcesses(io, arena, name, true);
 }
 
 // ---------------------------------------------------------------- locks
@@ -1158,40 +1160,6 @@ fn expectedFailures(output: []const u8) usize {
         n = std.fmt.parseUnsigned(usize, head[sp + 1 ..], 10) catch continue;
     }
     return n;
-}
-
-/// Whether some line of `text` starts with `prefix`.
-fn hasLineStarting(text: []const u8, prefix: []const u8) bool {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| if (std.mem.startsWith(u8, line, prefix)) return true;
-    return false;
-}
-
-/// `text` without its lines starting with `prefix`, as `sed '/^P/d'`.
-fn withoutLinesStarting(arena: Allocator, text: []const u8, prefix: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, prefix)) continue;
-        if (!first) try out.append(arena, '\n');
-        try out.appendSlice(arena, line);
-        first = false;
-    }
-    return out.items;
-}
-
-/// Whether `text` holds `znfsd.conf:LINE: skynet`, the bad edit's report.
-fn namesBadLine(text: []const u8) bool {
-    const head = "znfsd.conf:";
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, text, i, head)) |at| {
-        var j = at + head.len;
-        while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
-        if (std.mem.startsWith(u8, text[j..], ": skynet")) return true;
-        i = at + 1;
-    }
-    return false;
 }
 
 /// Whether `word` is one of `text`'s whitespace-separated words.
@@ -1369,23 +1337,9 @@ test "expectedFailures reads znfst's summary" {
     try testing.expectEqual(0, expectedFailures(""));
 }
 
-test "namesBadLine finds the bad edit's line" {
-    try testing.expect(namesBadLine("/tmp/w/znfsd.conf:12: skynet: unknown keyword"));
-    try testing.expect(!namesBadLine("/tmp/w/znfsd.conf:12: export: bad"));
-    try testing.expect(!namesBadLine("skynet everything"));
-}
-
-test "withoutLinesStarting drops only those lines" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqualStrings("a\nc\n", try withoutLinesStarting(arena.allocator(), "a\nskynet b\nc\n", "skynet"));
-}
-
-test "hasWord and hasLineStarting" {
+test "hasWord" {
     try testing.expect(hasWord("nodev\tnfs\nnodev\tnfs4\n", "nfs"));
     try testing.expect(!hasWord("nodev\tnfs4\n", "nfs"));
-    try testing.expect(hasLineStarting("# x\nexport /a * rw\n", "export /a "));
-    try testing.expect(!hasLineStarting("export /ab * rw\n", "export /a "));
 }
 
 test "the touch stamp is 2020-01-02 03:04:05 UTC" {

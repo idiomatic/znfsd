@@ -224,7 +224,6 @@ const Daemon = struct {
         const port = switch (program) {
             .nfs => d.ports.nfs,
             .mount => d.ports.mount,
-            else => return error.NotServed,
         };
         return cl.Conn.connect(testing.allocator, d.run.io, .{ .ip4 = .loopback(port) }, program, cred, timeout_ms, "process test");
     }

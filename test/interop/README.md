@@ -1,6 +1,6 @@
 # Interoperability tests
 
-`interop` ([interop.zig](interop.zig)) starts a real `znfsd serve` and drives it with Linux's own NFS client, the CLI through the control socket, and [znfst](../torture/README.md). It's a guest tool ([DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)), run as root on Linux (Fedora or Alpine); CI runs it on both, x86_64 and aarch64, after the unit tests:
+`interop` ([interop.zig](interop.zig)) starts a real `znfsd serve`, run as an unprivileged user with UID lists, and drives it with Linux's own NFS client and [znfst](../torture/README.md). It's a guest tool ([DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)), run as root on Linux (Fedora or Alpine); CI runs it on both, x86_64 and aarch64, after the unit tests:
 
 ```sh
 zig build && zig build torture && zig build interop
@@ -11,29 +11,28 @@ zig-out/bin/interop               # or: ... PATH/TO/znfsd [PATH/TO/znfst]
 interop [PATH/TO/znfsd [PATH/TO/znfst]]
 ```
 
-PATH/TO/znfsd defaults to `./zig-out/bin/znfsd`, and znfst to the one beside it. Exit status 0 when every test passed or skipped, 1 on any failure (or a setup that couldn't start, or SIGINT or SIGTERM, after which it still cleans up), and 2 on a usage error. `interop fcntl-probe PATH` is its own second process for the `fcntl` test, not for use by hand.
+PATH/TO/znfsd defaults to `./zig-out/bin/znfsd`, and znfst to the one beside it; both must be executable by UID 4321. Exit status 0 when every test passed or skipped, 1 on any failure (or a setup that couldn't start, or SIGINT or SIGTERM, after which it still cleans up), and 2 on a usage error. Two subcommands are its own, not for use by hand: `interop fcntl-probe PATH`, a second process for the lock test, and `interop as-user UID GID HOME ARGV...`, which drops root (groups, GID, then UID), sets HOME, and execs ARGV, after `ip netns exec`, which needs root, has entered the namespace.
 
-The workloads run as commands, each with a timeout (`mount` 60 s, znfst an hour, others 10 minutes), killed past it: `ip` (iproute2), `nfs-utils` (`mount.nfs`, `rpc.statd`, `rpcinfo`), `rsync`, `git`, coreutils' or BusyBox's `cp`, `dd`, `truncate`, `touch`, `ls`, `df`, `mv`, `rm`, and `umount`, `modprobe`, and optionally `rpcbind`. What they did, `interop` checks itself: trees and files compared (as `diff -r` and `cmp`), sizes and times, `flock` and `fcntl` locks taken, `rpc.statd` found and stopped through `/proc`, and its waits. The server keeps its config file, state file, control socket, and exports in a temporary directory (under `TMPDIR`, else `/tmp`), removed at the end.
+`serve` and `znfst --server` run as UID and GID 4321, numeric, needing no account, since znfsd refuses root; that user owns the exports, and the kernel client's workloads (`cp -a`, `rsync -a`, `git`, `dd`, `truncate`, `touch`) run as it too, so the owners `cp -a` and `rsync -a` set are the ones the files have, which znfsd allows. The kernel client's export is `writers=0+4321` (root, for this tool's own file operations, and the server's user), readers all. The workloads run as commands, each with a timeout (`mount` 60 s, znfst an hour, others 10 minutes), killed past it: `ip` (iproute2), `nfs-utils` (`mount.nfs`), `rpcinfo` (from `rpcbind`), `rsync`, `git`, coreutils' or BusyBox's `cp`, `dd`, `truncate`, `touch`, `ls`, `df`, `mv`, `rm`, `chown`, `stat`, and `umount`, `modprobe`, and, only without namespaces, `rpcbind`. What they did, `interop` checks itself: trees and files compared (as `diff -r` and `cmp`), sizes, times, and owners, `flock` and `fcntl` locks taken, and its waits. The exports, logs, and users' homes are in a temporary directory (under `TMPDIR`, else `/tmp`), removed at the end.
 
-The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.1`, joined to this side's `10.99.0.2` by a veth pair), with `znfsd portmap` as its portmapper, so its NLM and NSM don't collide with the kernel client's `lockd` and `rpc.statd` at this side's portmapper: the one running, else the host's `rpcbind`, else another `znfsd portmap`. Without namespaces, the server runs on loopback, sharing this side's portmapper, and the lock group is skipped. A run that was killed may leave the namespace and veth pair behind; the next removes them first.
+The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.1`, joined to this side's `10.99.0.2` by a veth pair), with `znfsd portmap --run-as nobody` as its portmapper, so its registrations are its own. Without namespaces, the server runs on loopback with this side's portmapper (the one running, else the host's `rpcbind`, else another `znfsd portmap`), and the registration test checks only that NFS and MOUNT are there, as the host's lockd and statd may be too. A run that was killed may leave the namespace and veth pair behind; the next removes them first.
 
 | Group | Client | Covers |
 |---|---|---|
-| znfst, own server | `znfst --server` (`--locking` with a portmapper) | every case against a znfsd it starts as root, owners, squashing, and inode reuse included |
-| znfst, running server | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports from the config file: read-write, nested, read-only, `squash=all`, one admitting only this side, and one admitting no one |
-| kernel client, `nolock` | `mount -t nfs -o vers=3,tcp,nolock` | `cp -a`, `rsync`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file, `rm -rf` of clones, each checked on the server's side too; an unexported path refused |
-| control socket | CLI | `export add` through the daemon, in the config file and in force at once; a hand edit in force without a restart; a bad edit reported with its line number, by `export list` and in the daemon's log, the rules in force kept; with the kernel client, mounts of the new exports, one put in force by the mount's own requests rereading the file |
-| kernel client, `lock` | `mount -t nfs -o vers=3,tcp,lock` with `rpc.statd` | `flock` and `fcntl` locks through NLM, a second owner refused; a held lock in `znfsd lock list`, gone once released |
+| znfst, own server | `znfst --server`, as UID 4321 | every case against a znfsd it starts as that user |
+| exports on the command line | the CLI, `rpcinfo` | `serve` as root exits 2; the portmapper holds NFS and MOUNT, and neither NLM nor NSM |
+| znfst, running server | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports on its command line: `writers=*`, nested, read-only, `writers=4242,readers=4243`, one admitting only this side, and one admitting no one |
+| kernel client | `mount -t nfs -o vers=3,tcp,local_lock=all` | `cp -a`, `rsync -a`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file (root's new file the server's user's), `rm -rf` of clones, each checked on the server's side too; UID 4322, in no `writers`, reading but neither writing nor creating; `flock` and `fcntl` locks kept on the client, a second owner refused; an unexported path refused; a restart of `serve` under the mount, files read and written by path after it |
 
 Kernel tests need root, the host's `nfs` module, and a privileged container (`--privileged`, or `--cap-add ALL` for Apple's `container`). Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1` (as in CI, whose runners load `nfs` and `nfsv3` on the host first); `0`, or leaving it unset, skips, and any other value is a usage error (exit 2).
 
-Apple's `container` kernel has no NFS client (6.18, `CONFIG_NFS_FS` unset, no modules), so there the kernel groups skip and only znfst's and the control socket's run; the kernel groups run only in CI's VMs, or in a Linux VM (terrarium). On a Mac, build static Linux binaries on the host:
+Apple's `container` kernel has no NFS client (6.18, `CONFIG_NFS_FS` unset, no modules), so there the kernel group skips and the others run; the kernel group runs only in CI's VMs, or in a Linux VM (terrarium). On a Mac, build static Linux binaries on the host:
 
 ```sh
 zig build -Dtarget=aarch64-linux-musl --prefix var/linux install torture interop
 container run --rm --memory 1g --cap-add ALL \
   -v "$PWD/var/linux/bin:/b" alpine:latest sh -c \
-  'apk add iproute2 util-linux git rsync coreutils &&
+  'apk add iproute2 util-linux git rsync coreutils rpcbind &&
    /b/interop /b/znfsd /b/znfst'
 ```
 
