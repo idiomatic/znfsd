@@ -88,11 +88,8 @@ test "the guide's minimal server, with locking, binds and serves until canceled"
     defer file_cache.deinit();
     var mountd: libnfsd.mount.Mount = .init(gpa, &table, &file_cache);
     defer mountd.deinit();
-    // Different at each start.
-    var verifier: [8]u8 = undefined;
-    const now = std.Io.Clock.real.now(io).nanoseconds;
-    std.mem.writeInt(i64, &verifier, @truncate(now), .big);
-    var nfsd: libnfsd.nfs.Nfs = .init(gpa, &table, &file_cache, verifier);
+    // A write verifier that differs at each start.
+    var nfsd: libnfsd.nfs.Nfs = .init(gpa, &table, &file_cache, libnfsd.nfs.startVerifier(io));
 
     var lock_table: libnfsd.locks.Locks = .init(gpa);
     defer lock_table.deinit();
@@ -261,6 +258,7 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Record", "mount.Record" },
     .{ "Nfs", "nfs.Nfs" },
     .{ "Nfs.init", "nfs.Nfs.init" },
+    .{ "nfs.startVerifier", "nfs.startVerifier" },
     .{ "nfs.program", "nfs.Nfs.program" },
     .{ "Nfs.locate", "nfs.Nfs.locate" },
     .{ "Nfs.LockUse", "nfs.Nfs.LockUse" },

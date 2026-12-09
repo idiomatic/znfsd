@@ -130,7 +130,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | --- | --- | --- | --- |
 | UNSTABLE writes by COMMIT, others before the reply | [nfs] `write`, `commit` | znfst `nfs.write-stable`, `nfs.write-unstable-commit`; [nfs] "SETATTR and COMMIT sync a program while it runs" | partial: FILE_SYNC's `fsync` not seen by a sync log |
 | WRITE's wcc has no pre-op attributes | [nfs] `write` | [nfs] "WRITE replies carry post-op attributes but no pre-op ones…"; znfst `nfs.write-no-pre-op` | tested |
-| Write verifier: the start time | [daemon] `serve` (`verifier`) | | untested |
+| Write verifier: the start time | [nfs] `startVerifier`, called by [daemon] `serve` | [nfs] "the start verifier is the real clock's time" | partial: `serve`'s use untested |
 | Directory changes synced before the reply, both of RENAME's | [nfs] `synced`, `sync`; [sys] `syncDir` | [nfs] "directory changes reach stable storage before their replies" | tested |
 | A failed sync answers IO | [nfs] `sync` | | untested: no test makes a sync fail |
 | New files and directories synced; retransmitted EXCLUSIVE CREATE syncs again | [nfs] `createNew`, `createExclusive`, `mkdir` | [nfs] "directory changes reach stable storage…"; znfst `nfs.create-exclusive` | tested |

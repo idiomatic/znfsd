@@ -47,11 +47,8 @@ pub fn main(init: std.process.Init) !void {
     defer files.deinit();
     var mount: libnfsd.mount.Mount = .init(gpa, &table, &files);
     defer mount.deinit();
-    // Different at each start.
-    var verifier: [8]u8 = undefined;
-    const now = std.Io.Clock.real.now(io).nanoseconds;
-    std.mem.writeInt(i64, &verifier, @truncate(now), .big);
-    var nfs: libnfsd.nfs.Nfs = .init(gpa, &table, &files, verifier);
+    // A write verifier that differs at each start.
+    var nfs: libnfsd.nfs.Nfs = .init(gpa, &table, &files, libnfsd.nfs.startVerifier(io));
 
     const binds = [_]std.Io.net.IpAddress{
         .{ .ip4 = .unspecified(0) },
@@ -239,7 +236,7 @@ Everything public is reachable, but the types, calls, and fields this guide name
 
 ## Limits
 
-* Reads and writes: up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply; pass `Nfs.init` a verifier that changes at each start, so clients resend what a restart lost.
+* Reads and writes: up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply; pass `Nfs.init` a verifier that changes at each start, as `nfs.startVerifier` makes, so clients resend what a restart lost.
 * UDP replies: 65,535 bytes, so large reads need TCP.
 * Callers' supplementary groups: 16, as AUTH_SYS carries.
 * NLM callbacks: 64 in flight, 8 per address, the last 16 for addresses with under 2 (`nlm.callback_limits`); more are dropped, as lost datagrams would be. For 30 s after a host's portmapper doesn't answer one (`nlm.silent_life`), `_RES` callbacks to it are dropped at once; grants are sent regardless. Callback warnings are each logged at most once a second, the next counting those left out, as connections' are.

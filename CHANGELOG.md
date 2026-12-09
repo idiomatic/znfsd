@@ -50,6 +50,7 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * [tools/locktest](tools/locktest/README.md)'s `locker` (`zig build locktest`) times a blocked `fcntl` lock's grant from a client VM; with it, macOS 27.2 and Linux 7.2 clients took znfsd's `GRANTED_MSG` within milliseconds, settling a review finding that macOS refuses them
 * libnfsd: a test lists every name its [guide](src/libnfsd/README.md) gives (types, calls, and fields embedders set), failing when one is renamed or removed, or when the guide names one it doesn't list
 * libnfsd: `exports.Table.check` returns what's wrong with an export table an embedder built (paths not absolute or not canonical, host-name clients, unknown maps, nested groups, rules given twice, and map entries repeated or mapping nothing), each as an `exports.Problem` naming the rule, group member, or map entry; znfsd's config file parser finds the problems between lines through it, its messages unchanged; and `exports.MapEntry.mapsSomething`
+* libnfsd: `nfs.startVerifier(io)` makes `Nfs.init`'s write verifier from the real clock, as znfsd and the guide's example now do, rather than each embedder writing the bytes itself
 
 ### Changed
 

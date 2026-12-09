@@ -161,6 +161,15 @@ pub const Creds = struct {
     }
 };
 
+/// A write verifier for `Nfs.init` that differs at each start: the real
+/// clock's nanoseconds, big-endian, so clients resend UNSTABLE writes a
+/// restart may have lost.
+pub fn startVerifier(io: Io) [8]u8 {
+    var verifier: [8]u8 = undefined;
+    std.mem.writeInt(i64, &verifier, @truncate(Io.Clock.real.now(io).nanoseconds), .big);
+    return verifier;
+}
+
 /// The NFS program (version 3) over an export table, sharing `Files` with
 /// `Mount`. It owns nothing, so has no `deinit`.
 pub const Nfs = struct {
@@ -2368,6 +2377,15 @@ test "a server that drops root after init serves as itself, not as its callers" 
     // which without root fails: SERVERFAULT.
     try testing.expectEqual(.ok, try f.getattr(root));
     try testing.expect(sys.actingAsServer());
+}
+
+test "the start verifier is the real clock's time" {
+    const io = testing.io;
+    const before = Io.Clock.real.now(io).nanoseconds;
+    const verifier = startVerifier(io);
+    const after = Io.Clock.real.now(io).nanoseconds;
+    const at = std.mem.readInt(i64, &verifier, .big);
+    try testing.expect(before <= at and at <= after);
 }
 
 test "names too long for the host are NAMETOOLONG, whatever their length" {

@@ -158,9 +158,7 @@ pub fn serve(
     defer mount.deinit();
     // Mount records live in memory only: no client depends on DUMP's
     // list, which RFC 1813 lets go stale (section 5.2.2).
-    var verifier: [8]u8 = undefined;
-    std.mem.writeInt(i64, &verifier, @truncate(Io.Clock.real.now(io).nanoseconds), .big);
-    var nfs: libnfsd.nfs.Nfs = .init(gpa, table, &files, verifier);
+    var nfs: libnfsd.nfs.Nfs = .init(gpa, table, &files, libnfsd.nfs.startVerifier(io));
 
     // Locking: a new NSM state number at each start; hosts that held locks
     // before are told, once our services are registered, and get a grace
