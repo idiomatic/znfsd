@@ -42,36 +42,41 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocatio
         .{ .program = nfs.program(), .service = .nfs },
     };
 
-    // Signals are taken by `sigwait` below, so block them before any thread
-    // starts; threads inherit the mask.
+    const signals = blockSignals();
+    var diag: libnfsd.service.Diagnostic = .{};
+    var failure: ?anyerror = null;
+    var service = try io.concurrent(runService, .{ io, gpa, prepared.config, &registrations, &diag, &failure });
+    waitToStop(signals);
+    service.cancel(io);
+
+    const err = failure orelse return 0;
+    if (diag.len > 0) {
+        try stderr.print("znfsd: {s}\n", .{diag.message()});
+    } else {
+        try stderr.print("znfsd: {t}\n", .{err});
+    }
+    return 1;
+}
+
+/// Blocks the signals `waitToStop` takes, SIGINT, SIGTERM, and SIGHUP;
+/// called before any thread starts, as threads inherit the mask.
+pub fn blockSignals() posix.sigset_t {
     var signals = posix.sigemptyset();
     posix.sigaddset(&signals, .INT);
     posix.sigaddset(&signals, .TERM);
     posix.sigaddset(&signals, .HUP);
     posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
+    return signals;
+}
 
-    var diag: libnfsd.service.Diagnostic = .{};
-    var result: Outcome = .running;
-    var service = try io.concurrent(runService, .{ io, gpa, prepared.config, &registrations, &diag, &result });
-    // SIGHUP does nothing, as there's nothing to reload, but isn't left to
-    // end the daemon, as by default; the others stop it.
+/// Waits for SIGINT or SIGTERM. SIGHUP does nothing, as there's nothing
+/// to reload, rather than ending the daemon, as by default.
+pub fn waitToStop(signals: posix.sigset_t) void {
+    var set = signals;
     var signal: c_int = 0;
     while (true) {
-        _ = std.c.sigwait(&signals, &signal);
-        if (signal != @backingInt(posix.SIG.HUP)) break;
-    }
-    _ = service.cancel(io);
-
-    switch (result) {
-        .running, .canceled => return 0,
-        .failed => |err| {
-            if (diag.len > 0) {
-                try stderr.print("znfsd: {s}\n", .{diag.message()});
-            } else {
-                try stderr.print("znfsd: {t}\n", .{err});
-            }
-            return 1;
-        },
+        _ = std.c.sigwait(&set, &signal);
+        if (signal != @backingInt(posix.SIG.HUP)) return;
     }
 }
 
@@ -164,27 +169,20 @@ pub fn parseBinds(arena: std.mem.Allocator, globals: cli.Globals, stderr: *Io.Wr
     return binds.items;
 }
 
-const Outcome = union(enum) {
-    running,
-    canceled,
-    failed: anyerror,
-};
-
-/// Runs the service; if it stops on its own, wakes `serve`'s `sigwait`.
+/// Runs the service until canceled; if it stops on its own, sets
+/// `failure` if it failed, and wakes `serve`'s `waitToStop`.
 fn runService(
     io: Io,
     gpa: std.mem.Allocator,
     config: libnfsd.service.Config,
     registrations: []const libnfsd.service.Registration,
     diag: *libnfsd.service.Diagnostic,
-    result: *Outcome,
+    failure: *?anyerror,
 ) void {
     libnfsd.service.run(io, gpa, config, registrations, diag) catch |err| {
-        result.* = if (err == error.Canceled) .canceled else .{ .failed = err };
-        if (err != error.Canceled) _ = std.c.kill(std.c.getpid(), .TERM);
-        return;
+        if (err == error.Canceled) return;
+        failure.* = err;
     };
-    result.* = .canceled;
     _ = std.c.kill(std.c.getpid(), .TERM);
 }
 

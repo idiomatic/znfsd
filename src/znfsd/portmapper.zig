@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const Io = std.Io;
-const posix = std.posix;
 const libnfsd = @import("libnfsd");
 const service = libnfsd.service;
 const cli = @import("cli.zig");
@@ -20,22 +19,10 @@ pub fn run(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation:
     };
     defer pmap.deinit(io);
 
-    // Signals are taken by `sigwait` below, so block them before any thread
-    // starts; threads inherit the mask.
-    var signals = posix.sigemptyset();
-    posix.sigaddset(&signals, .INT);
-    posix.sigaddset(&signals, .TERM);
-    posix.sigaddset(&signals, .HUP);
-    posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
-
+    const signals = daemon.blockSignals();
     var failure: ?anyerror = null;
     var task = try io.concurrent(serve, .{ &pmap, io, gpa, &failure });
-    // SIGHUP does nothing, as `serve`'s doesn't; the others stop it.
-    var signal: c_int = 0;
-    while (true) {
-        _ = std.c.sigwait(&signals, &signal);
-        if (signal != @backingInt(posix.SIG.HUP)) break;
-    }
+    daemon.waitToStop(signals);
     task.cancel(io);
     if (failure) |err| {
         try stderr.print("znfsd: portmap: {t}\n", .{err});
@@ -84,7 +71,8 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
     return .{ .bound = pmap };
 }
 
-/// Serves until canceled; if it stops on its own, wakes `run`'s `sigwait`.
+/// Serves until canceled; if it stops on its own, sets `failure` if it
+/// failed, and wakes `run`'s `waitToStop`.
 fn serve(pmap: *service.Portmapper, io: Io, gpa: std.mem.Allocator, failure: *?anyerror) void {
     pmap.serve(io, gpa) catch |err| {
         if (err == error.Canceled) return;

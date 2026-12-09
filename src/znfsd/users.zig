@@ -15,7 +15,7 @@ pub const User = struct {
 };
 
 /// The user named `name`; null if none has it.
-pub fn lookup(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?User {
+fn lookup(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?User {
     const z = try arena.dupeSentinel(u8, name, 0);
     const pw = std.c.getpwnam(z) orelse return null;
     return .{ .name = z, .uid = pw.uid, .gid = pw.gid };
@@ -68,9 +68,9 @@ pub const System = struct {
     fn uidOf(ptr: *anyopaque, name: []const u8) ?u32 {
         // No user database takes names this long (macOS's longest is 255
         // bytes, Linux's 32), so none has it.
+        _ = ptr;
         var buf: [256]u8 = undefined;
         if (name.len >= buf.len or std.mem.indexOfScalar(u8, name, 0) != null) return null;
-        _ = ptr;
         @memcpy(buf[0..name.len], name);
         buf[name.len] = 0;
         const pw = std.c.getpwnam(buf[0..name.len :0]) orelse return null;
@@ -85,16 +85,13 @@ pub const System = struct {
     }
 };
 
-/// Why `become` failed.
-pub const Diagnostic = libnfsd.service.Diagnostic;
-
 /// Drops root for `user`, for good: its supplementary groups, then its
 /// GID and UID, real, effective, and saved; then checks that root can't be
 /// taken back and, on Linux, that no capability is left. A `user` whose
 /// UID is 0 is root by another name: it takes the groups and GID and keeps
 /// root, so there's nothing to check. False, with `diag` set, if any step
 /// fails.
-pub fn become(user: User, diag: *Diagnostic) bool {
+pub fn become(user: User, diag: *libnfsd.service.Diagnostic) bool {
     if (initgroups(user.name, @bitCast(user.gid)) != 0 or std.c.setgid(user.gid) != 0 or std.c.setuid(user.uid) != 0) {
         diag.set("--run-as {s}: can't drop root", .{user.name});
         return false;

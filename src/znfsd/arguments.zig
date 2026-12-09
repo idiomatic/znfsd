@@ -7,7 +7,7 @@ const libnfsd = @import("libnfsd");
 const exports = libnfsd.exports;
 const users = @import("users.zig");
 
-pub const Error = error{
+const Error = error{
     /// No PATH before the first unescaped `:`.
     NoPath,
     UnknownOption,
@@ -19,7 +19,7 @@ pub const Error = error{
 };
 
 /// What's wrong with an argument, for its error message.
-pub fn describe(err: Error) []const u8 {
+fn describe(err: Error) []const u8 {
     return switch (err) {
         error.NoPath => "no PATH before the first `:` (escape a `:` in PATH as `\\:`)",
         error.UnknownOption => "an option isn't writers=[ID[+ID ...]|*] or readers=[ID[+ID ...]|*]",
@@ -32,12 +32,12 @@ pub fn describe(err: Error) []const u8 {
 
 /// A client as written, and its canonical key: two rules for one path
 /// whose keys match would be one rule given twice.
-pub const Member = struct {
+const Member = struct {
     client: exports.Client,
     key: []const u8,
 };
 
-pub const Export = struct {
+const Export = struct {
     /// As given, not yet canonical.
     path: []const u8,
     options: exports.Options,
@@ -70,7 +70,7 @@ pub const Context = struct {
 /// the last field, needs no escaping, so IPv6 addresses work as written.
 /// Without `writers=`, the daemon's user writes; without `readers=`, no
 /// one else reads.
-pub fn parseExport(arena: std.mem.Allocator, text: []const u8, context: *Context) Error!Export {
+fn parseExport(arena: std.mem.Allocator, text: []const u8, context: *Context) Error!Export {
     var path: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -91,7 +91,7 @@ pub fn parseExport(arena: std.mem.Allocator, text: []const u8, context: *Context
     const rest = text[i + 1 ..];
     const colon = std.mem.indexOfScalar(u8, rest, ':');
     var words = std.mem.tokenizeScalar(u8, rest[0 .. colon orelse rest.len], ',');
-    while (words.next()) |word| try applyOption(arena, &result.options, word, context);
+    while (words.next()) |word| try result.options.apply(arena, word, context.names());
 
     if (colon) |c| {
         var clients: std.ArrayList(Member) = .empty;
@@ -100,17 +100,6 @@ pub fn parseExport(arena: std.mem.Allocator, text: []const u8, context: *Context
         if (clients.items.len > 0) result.clients = clients.items;
     }
     return result;
-}
-
-/// Applies one `OPTION` word, as libnfsd parses it, names looked up in
-/// `context`'s database.
-fn applyOption(arena: std.mem.Allocator, o: *exports.Options, word: []const u8, context: *Context) Error!void {
-    o.apply(arena, word, context.names()) catch |err| return switch (err) {
-        error.UnknownOption => error.UnknownOption,
-        error.BadUids => error.BadUids,
-        error.UnknownUser => error.UnknownUser,
-        error.OutOfMemory => error.OutOfMemory,
-    };
 }
 
 fn member(arena: std.mem.Allocator, text: []const u8) Error!Member {

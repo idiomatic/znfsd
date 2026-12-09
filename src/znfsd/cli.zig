@@ -80,9 +80,10 @@ pub const Serve = struct {
 /// `serve` options that take a value.
 const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as" };
 
-pub const ServeError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
+/// A usage error in `serve`'s or `portmap`'s own arguments.
+pub const CommandError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
 
-pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError!Serve {
+pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) CommandError!Serve {
     var s: Serve = .{};
     var exports: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
@@ -118,7 +119,7 @@ pub const Portmap = struct {
 /// `portmap` options, each taking a value.
 const PortmapOption = enum { port, @"run-as" };
 
-pub fn parsePortmap(args: []const []const u8) ServeError!Portmap {
+pub fn parsePortmap(args: []const []const u8) CommandError!Portmap {
     var p: Portmap = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -155,7 +156,7 @@ pub fn writeUsageError(w: *std.Io.Writer, err: Error, noun: ?Noun) std.Io.Writer
 
 /// Writes a usage error from `parseServe` or `parsePortmap`, then the
 /// command's synopsis.
-pub fn writeCommandError(w: *std.Io.Writer, noun: Noun, err: ServeError) std.Io.Writer.Error!void {
+pub fn writeCommandError(w: *std.Io.Writer, noun: Noun, err: CommandError) std.Io.Writer.Error!void {
     try w.print("znfsd: {t}: {s}\n", .{ noun, switch (err) {
         error.UnknownOption => "unknown option",
         error.MissingValue => "an option needs a value",
@@ -168,7 +169,7 @@ pub fn writeCommandError(w: *std.Io.Writer, noun: Noun, err: ServeError) std.Io.
 /// Writes `noun`'s lines of the usage text, as commands (`usage: znfsd
 /// serve ...`), its continuation lines aligned under it, or with none,
 /// the global options'.
-pub fn writeSynopsis(w: *std.Io.Writer, noun: ?Noun) std.Io.Writer.Error!void {
+fn writeSynopsis(w: *std.Io.Writer, noun: ?Noun) std.Io.Writer.Error!void {
     const command_indent = "    ";
     const lead = "usage: znfsd ";
     var lines = std.mem.splitScalar(u8, usage, '\n');
