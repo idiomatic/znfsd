@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 640" width="880" height="640" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 580" width="880" height="580" role="img" aria-labelledby="title desc">
   <title id="title">znfsd process overview</title>
-  <desc id="desc">The znfsd serve process: TCP and UDP listeners for NFS, MOUNT, NLM, and NSM feed libnfsd's dispatcher, which hands calls to the programs; they reach the host file system through files.zig and sys.zig. serve registers with a portmapper (the system's rpcbind or znfsd portmap, a separate process) and calls clients back. The CLI reaches serve through the control socket; serve keeps the config file and the state file.</desc>
+  <desc id="desc">The znfsd serve process, run as one user: TCP and UDP listeners for NFS and MOUNT feed libnfsd's dispatcher, which hands calls to the programs; they check the caller's UID against the export rule's writers and readers, and reach the host file system as the daemon's user through files.zig and sys.zig. serve registers with a portmapper (the system's rpcbind or znfsd portmap, a separate process). Its exports come from its command line; it stores nothing.</desc>
   <style>
     text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2328; }
     .mono { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -12,7 +12,6 @@
     .ext { fill: #ddf4ff; stroke: #0969da; }
     .disk { fill: #fff8c5; stroke: #9a6700; }
     .line { fill: none; stroke: #57606a; stroke-width: 1.3; marker-end: url(#arrow); }
-    .ctl { stroke-dasharray: 5 3; }
     .head { fill: #57606a; }
     .bg { fill: #ffffff; }
     @media (prefers-color-scheme: dark) {
@@ -33,7 +32,7 @@
     </marker>
   </defs>
 
-  <rect class="bg" width="880" height="640"/>
+  <rect class="bg" width="880" height="580"/>
 
   <!-- Clients -->
   <rect class="ext" x="20" y="60" width="140" height="56" rx="6"/>
@@ -43,12 +42,12 @@
   <text class="c label" x="90" y="134">TCP and UDP</text>
 
   <!-- serve -->
-  <rect class="frame" x="190" y="20" width="480" height="470" rx="10"/>
-  <text class="bold" x="204" y="42">znfsd serve</text>
+  <rect class="frame" x="190" y="20" width="480" height="440" rx="10"/>
+  <text class="bold" x="204" y="42">znfsd serve, as one user</text>
 
   <rect class="box" x="210" y="60" width="200" height="56" rx="6"/>
   <text class="c mono" x="310" y="80">listeners</text>
-  <text class="c label" x="310" y="98">2049 · 20048 · 32803 · 32765</text>
+  <text class="c label" x="310" y="98">2049 · 20048</text>
   <path class="line" d="M310,116 V150"/>
 
   <rect class="box" x="210" y="150" width="200" height="44" rx="6"/>
@@ -57,8 +56,8 @@
   <path class="line" d="M310,194 V230"/>
 
   <rect class="box" x="210" y="230" width="200" height="44" rx="6"/>
-  <text class="c mono" x="310" y="248">nfs · mount · nlm · nsm</text>
-  <text class="c label" x="310" y="264">exports · maps · locks</text>
+  <text class="c mono" x="310" y="248">nfs · mount</text>
+  <text class="c label" x="310" y="264">exports · writers · readers</text>
   <path class="line" d="M310,274 V310"/>
 
   <rect class="box" x="210" y="310" width="200" height="44" rx="6"/>
@@ -68,47 +67,27 @@
 
   <rect class="box" x="210" y="390" width="200" height="44" rx="6"/>
   <text class="c mono" x="310" y="408">sys.zig</text>
-  <text class="c label" x="310" y="424">acting as the caller</text>
-  <path class="line" d="M310,434 V520"/>
-  <rect class="disk" x="245" y="520" width="130" height="36" rx="6"/>
-  <text class="c" x="310" y="542">host file system</text>
+  <text class="c label" x="310" y="424">as the daemon's user</text>
+  <path class="line" d="M310,434 V500"/>
+  <rect class="disk" x="245" y="500" width="130" height="36" rx="6"/>
+  <text class="c" x="310" y="522">host file system</text>
 
-  <!-- Callbacks and portmapper -->
+  <!-- Registration and portmapper -->
   <rect class="box" x="450" y="150" width="200" height="44" rx="6"/>
-  <text class="c mono" x="550" y="168">service · callback</text>
-  <text class="c label" x="550" y="184">registration · callbacks</text>
-  <path class="line" d="M410,244 H430 V172 H450"/>
+  <text class="c mono" x="550" y="168">service.zig</text>
+  <text class="c label" x="550" y="184">listeners · registration</text>
   <path class="line" d="M650,172 H710"/>
   <rect class="ext" x="710" y="140" width="150" height="64" rx="6"/>
   <text class="c" x="785" y="160">portmapper :111</text>
   <text class="c label" x="785" y="176">rpcbind, or</text>
   <text class="c label" x="785" y="192">znfsd portmap</text>
-  <path class="line" d="M550,150 V50 H90 V60"/>
-  <text class="label" x="540" y="44" text-anchor="end">GRANTED_MSG · _RES · SM_NOTIFY</text>
 
   <!-- Daemon side -->
   <rect class="box" x="450" y="310" width="200" height="56" rx="6"/>
   <text class="c mono" x="550" y="330">daemon.zig</text>
-  <text class="c label" x="550" y="346">config · state · control</text>
-  <text class="c label" x="550" y="360">activity</text>
+  <text class="c label" x="550" y="346">exports from the</text>
+  <text class="c label" x="550" y="360">command line</text>
   <path class="line" d="M450,330 H430 V262 H410"/>
-  <text class="label" x="436" y="296">tables</text>
-
-  <path class="line" d="M650,338 H680 V317 H710"/>
-  <rect class="disk" x="710" y="300" width="150" height="34" rx="6"/>
-  <text class="c" x="785" y="321">config file</text>
-  <rect class="disk" x="710" y="344" width="150" height="34" rx="6"/>
-  <text class="c" x="785" y="365">state file</text>
-  <path class="line" d="M680,338 V361 H710"/>
-
-  <!-- CLI -->
-  <rect class="frame" x="450" y="520" width="410" height="100" rx="10"/>
-  <text class="bold" x="464" y="540">znfsd export | group | map | lock | mount | activity</text>
-  <rect class="box" x="470" y="556" width="160" height="40" rx="6"/>
-  <text class="c mono" x="550" y="580">cli · commands</text>
-  <path class="line ctl" d="M550,556 V366"/>
-  <text class="label" x="558" y="470">control socket</text>
-  <text class="label" x="558" y="484">CONFIG.sock</text>
-  <path class="line ctl" d="M630,576 H870 V317 H860"/>
-  <text class="label" x="660" y="570">without serve</text>
+  <text class="label" x="436" y="296">table</text>
+  <path class="line" d="M550,310 V194"/>
 </svg>
