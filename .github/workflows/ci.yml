@@ -58,10 +58,12 @@ jobs:
         run: sudo modprobe -a nfs nfsv3 || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a nfs nfsv3; }
       # A privileged container shares the runner's kernel, so the interop
       # tests can mount NFS and make a network namespace; a job-level
-      # container can't load the modules first.
+      # container can't load the modules first. It's root in a network
+      # namespace of its own, so ZNFSD_PROCESS_ROOT=1 runs the process
+      # tests' root cases (test/process), here and on Alpine.
       - name: Build, test, and run the interoperability tests on Fedora
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION -e ZNFSD_PROCESS_ROOT=1 fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euc '
             dnf install -y --setopt=install_weak_deps=False curl tar xz git nfs-utils rpcbind rsync util-linux iproute kmod
             . .github/zig.sh
             zig build test --summary all
@@ -85,7 +87,7 @@ jobs:
       # JavaScript actions can't run in Alpine containers, so run it directly.
       - name: Build, test, and run the interoperability tests on Alpine
         run: |
-          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc sh -euc '
+          docker run --rm --privileged -v "$PWD:/src" -w /src -e ZIG_VERSION -e ZNFSD_PROCESS_ROOT=1 alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc sh -euc '
             apk add --no-cache curl tar xz git nfs-utils rpcbind rsync util-linux coreutils iproute2 kmod
             . .github/zig.sh
             zig build test --summary all

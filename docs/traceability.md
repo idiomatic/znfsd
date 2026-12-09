@@ -8,10 +8,10 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 
 | Status | Claims |
 | --- | ---: |
-| tested | 144 |
-| routine | 5 |
-| partial | 20 |
-| untested | 7 |
+| tested | 150 |
+| routine | 4 |
+| partial | 19 |
+| untested | 4 |
 | missing | 2 |
 | n/a | 13 |
 
@@ -48,6 +48,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | `--target` requires `--profile` | [torture-main] `parseArgs` | | untested |
 | Open findings XFAIL; XPASS fails the run | [torture-main]; [known] | [selftest] "every expected failure names a case" | partial: XPASS failing the run unchecked |
 | Process tests: the built znfsd unprivileged, OS-chosen loopback ports, `--no-portmap`, a `/tmp` run directory; never the fixed ports nor a portmapper; every daemon stopped and reaped | [process] `Daemon`, `sparePort`, `forkExec` | `zig build test`; 8 runs at once, 3 rounds on macOS and 6 in Linux as a user and as root, by hand (2026-12-08) | tested |
+| Root process tests: only on Linux as root with `ZNFSD_PROCESS_ROOT=1` and nothing at `127.0.0.1:111`, else skipped; `portmap` on port 111, commands as `nobody`; never on macOS | [process] `requireIsolatedRoot`, `startPortmap`, `commandAs` | CI (Fedora, Alpine) sets the opt-in; in Apple `container` as root, as a user, without the opt-in, and with a portmapper running, and on macOS (2026-12-08) | tested |
 | interop: root on Linux, namespace, `znfsd portmap`, timeouts | [interop] | CI Fedora and Alpine; Interoperability routine | tested |
 | Kernel groups skip, or fail with `INTEROP_REQUIRE_KERNEL=1` | [interop] | CI (required) | tested |
 | CI: Fedora, Alpine (x86_64, aarch64) as root; macOS; fuzzing 100K and 20M weekly, 5 h | [ci] | CI | tested |
@@ -72,7 +73,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | `--no-portmap`: no registration; NLM and NSM off; monitored hosts kept for the next start with them | [daemon] `serve` (`locking`) | [process] "--no-portmap serves no NLM or NSM, keeps monitored hosts, and advances the state to the next odd number" | tested |
 | `portmap`: v2 on UDP and TCP at each `--bind`, port 111 unless `--port` | [portmapper] `start`; [service] `Portmapper.bind`; [cli] `parsePortmap` | [cli] "portmap takes global binds and --run-as, and --port"; [service] "a portmapper of its own serves UDP and TCP" | tested |
 | `portmap` until SIGINT or SIGTERM, exit 0 | [portmapper] `run` | [process] "portmap ends with exit 0 on SIGINT and SIGTERM" | tested |
-| `portmap --run-as` drops root once bound, gives nothing | [portmapper] `start`; [daemon] `become` | | untested: needs root and a user |
+| `portmap --run-as` drops root once bound, gives nothing | [portmapper] `start`; [daemon] `become` | [process] "root: portmap --run-as drops root once bound, and still serves" | tested |
 | `portmap` exits 1 where one answers, or a port is taken | [portmapper] `start` | [portmapper] "portmap refuses to start where a portmapper answers" | partial: a taken port unchecked here (see [service]'s) |
 | Table: SET and UNSET only from loopback | [portmap] `Owner.of`, `isLocal` | [portmap] "only local callers change the table…" | tested |
 | DUMP over UDP only to loopback | [portmap] `handleCall` | [portmap] "DUMP over UDP answers only loopback" | tested |
@@ -172,9 +173,9 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | An address with one monitored name releases it | [nsm] `handleCall` (`.notify`) | [nlm] "a restart notice from an address with one monitored name releases it…" | tested |
 | SM_MON answers `stat_fail`, SM_UNMON changes nothing | [nsm] `handleCall` | znfst `nsm.mon-refused` | partial: SM_UNMON unchecked |
 | Restart: the next odd state number | [nsm] `nextState`; [state] `advance` | [nsm] "state numbers stay odd"; [state] "the state number advances at each start…"; [process] "--no-portmap serves no NLM or NSM…" | tested |
-| SM_NOTIFY once bound and registered, 64 at once, five rounds 2 s apart | [daemon] `notifyRestart`, `Started`; [nsm] `notify` | [nsm] "silent hosts are told of a restart at once…"; Interoperability routine (recovery) | partial: the rounds and their spacing unchecked |
+| SM_NOTIFY once bound and registered, 64 at once, five rounds 2 s apart | [daemon] `notifyRestart`, `Started`; [nsm] `notify` | [nsm] "silent hosts are told of a restart at once…"; [process] "root: a host monitored before a start is sent SM_NOTIFY with the new state number"; Interoperability routine (recovery) | partial: the rounds and their spacing unchecked |
 | Grace: reclaims only, ~90 s after the first round, at most 150 s | [nlm] `startGrace`, `noticesSent`, `inGrace` | [nlm] "the grace period lasts past the first round of notices, but only so long", "lock, test, block, unlock, and grace" | tested |
-| Grace only when hosts were monitored before the start | [daemon] `serve` (`recovering`) | | untested |
+| Grace only when hosts were monitored before the start | [daemon] `serve` (`recovering`) | [process] "root: the grace period opens only when hosts were monitored before the start" | tested |
 | At its end, drop hosts monitored before, unless monitored again | [daemon] `notifyRestart`; [nsm] `dropRecorded` | [daemon] "hosts told of a restart stay stored until the grace period ends"; [nsm] "a host recorded before a start stays if monitored again" | tested |
 | Limits: a lost refusal of a grant; neighbors' names | | | n/a: Limits |
 
@@ -217,12 +218,12 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Lists mark ephemera; changes to them exit 1 | [commands] `listed`, `ephemeral` | [commands] "ephemeral entries are listed, marked, and can't be changed or deleted" | tested |
 | Ephemeral rules keep stored maps and groups; a file without them isn't put in force | [commands] `mapUser`, `groupUser`; [daemon] `build` | [commands] "rules name only maps…"; [daemon] "a file taking away a map or group an ephemeral rule names isn't put in force" | tested |
 | Limit: a stored entry taking an ephemeral key is left out until restart | [daemon] `build` | [daemon] "a stored entry given an ephemeral one's key later is left out until serve restarts" | tested |
-| `--run-as`: drops root after binding; maps off | [daemon] `Drop`, `become`, `Started` | Interoperability routine (`--run-as`, 0f1ba9f) | routine |
+| `--run-as`: drops root after binding; maps off | [daemon] `Drop`, `become`, `Started` | [process] "root: serve --run-as drops root once bound, serves as the user, and gives it its files"; Interoperability routine (`--run-as`, 0f1ba9f) | partial: maps off only by the routine |
 | `--run-as`: hands over files and directories only holding znfsd's | [daemon] `Drop.giveFile`, `onlyOurs` | [daemon] "--run-as takes a directory holding the config file and its socket, and nothing else" | tested |
 | Control socket at `CONFIG.sock`, mode 0600, directory made | [control] `besideConfig`, `listen`; [daemon] `listen` | [main] "the control socket defaults to the config file's path plus .sock"; [control] "the socket is its owner's alone…"; [process] "SIGINT, SIGTERM, and stop through the socket each end serve with exit 0" (its directory made) | tested |
 | Socket path at most 103 or 107 bytes, else exit 2 | [control] `max_path`; [main] `run` | [control] "paths too long for a socket address are refused"; [main] "a socket path too long is refused" | tested |
 | Requests at most 4096 words of 16 MiB | [control] `readRequest`, `readPart` | [control] "the socket is its owner's alone, and requests hold at most 4096 words" | tested |
-| Peers: only the daemon's user and root; commands trust only theirs | [control] `serve`, `peerUid`, `Trust` | [control] "commands trust only themselves, root, and sockets…", "each end of the control socket knows the other's user" | partial: refusing another user needs two users |
+| Peers: only the daemon's user and root; commands trust only theirs | [control] `serve`, `peerUid`, `Trust` | [control] "commands trust only themselves, root, and sockets…", "each end of the control socket knows the other's user"; [process] "root: the control socket refuses a peer that's neither the daemon's user nor root" | tested |
 | Claim before changing state; stale replaced under `SOCKET.lock` | [control] `listen`; [daemon] `serve` | [daemon] "a second serve leaves the running daemon's state alone"; [control] "listen replaces only a socket", "a stale socket is claimed under its lock…", "closing removes only the socket file bound"; [process] "a second serve on a running daemon's socket exits 1…" | tested |
 | 5 s to send and 5 s to take the reply | [control] `default_deadline`, `watchdog` | [control] "send a command to a listening daemon" (a silent peer) | tested |
 | `--socket none`: commands edit the file; `stop`, `activity` fail | [main] `run` | [main] "--socket none reaches no daemon…" | tested |
@@ -238,7 +239,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | An earlier build's SQLite database ignored | (nothing reads it) | | tested by construction |
 | `--config` default | [config] `defaultPath` | [config] "the config file's default path" (Linux branch as root in a container) | tested |
 | `--state` default | [state] `defaultPath` | [state] "the state file's default path" | tested |
-| Files replaced whole; mode kept (new 0644, 0600); root keeps the owner | [durable] `File.replace` | [durable] "replace syncs the new file, renames it into place…", "a failed sync leaves the old file…" | partial: the owner, as root, unchecked |
+| Files replaced whole; mode kept (new 0644, 0600); root keeps the owner | [durable] `File.replace` | [durable] "replace syncs the new file, renames it into place…", "a failed sync leaves the old file…"; [process] "root: root's edit keeps the config file's owner and mode…" | tested |
 | No other name: links refused | [durable] `ownFile` | [durable] "links are refused, for reading, replacing, and giving" | tested |
 | Leftover temporaries removed by exact name, where no writer can own one | [durable] `removeTemporaries`; [state]; [config] `Edit.begin` | [durable] "leftover temporary files are removed by exact name…"; [state] "a start removes temporary files…"; [config] "an edit removes temporary files…" | tested |
 | Format: lines in the commands' words; merging; `#`; quoting | [config] `parse`, `splitWords`, `writeWord` | [config] "good lines…", "words that need it are quoted, and read back"; [commands] "clients needing quotes…" | tested |
@@ -246,7 +247,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Parsing strict and whole, each problem `PATH:LINE` | [config] `parse`, `readFrom` | [config] "bad lines are each reported with their line", "a map line given remotes of two earlier lines…" | tested |
 | At most 16 MiB; no file is empty | [config] `max_size`, `read` | [config] "a file past 16 MiB is refused whole, a missing one is empty" | tested |
 | Edits: `flock` of a 0600 `CONFIG.lock`, at most 5 s; fresh read; written only if changed and if it reads back | [durable] `lock`; [config] `Edit` | [durable] "edits lock a 0600 file of their own…"; [config] "an edit that wouldn't read back is refused…"; [commands] "commands edit the file…" | tested |
-| Lock file made by root for the directory's owner | [durable] `lock` | | untested: needs root and a user |
+| Lock file made by root for the directory's owner | [durable] `lock` | [process] "root: root's edit keeps the config file's owner and mode, and gives its lock file to the directory's owner" | tested |
 | Changed lines rewritten canonically, comments kept, others byte for byte | [config] `render` | [config] "edits keep comments and untouched lines…" | tested |
 | Hand edits never overwritten | [config] `Edit.commit` | [config] "an edit refuses to overwrite a change saved since it read the file" | tested |
 | Rereading on need, at most once a second, by identity | [daemon] `refresh`, `refreshAt`; [config] `identify` | [daemon] "hand edits apply when the rules are next needed…", "a hand edit applies as requests arrive…"; interop `hand-edit-applies`, `kernel-mount-rereads-hand-edit` | tested |
