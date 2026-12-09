@@ -198,7 +198,8 @@ const Fixture = struct {
     const Paths = struct { rw: []const u8, nested: []const u8, ro: []const u8, lists: []const u8, v4only: []const u8, hidden: []const u8 };
 
     fn start(arena: Allocator, gpa: Allocator, io: Io, exe: []const u8) !Fixture {
-        // znfsd refuses root, as it would make every writer root.
+        // As root, znfsd would serve with root's access, which file modes
+        // never refuse, and the cases judging --server expect them to.
         if (std.c.geteuid() == 0) return error.RunAsRoot;
         var rnd: [4]u8 = undefined;
         io.random(&rnd);
@@ -292,15 +293,15 @@ const Fixture = struct {
     /// answers.
     fn ready(gpa: Allocator, io: Io, ports: h.Ports, rw: []const u8) !bool {
         for (0..100) |_| {
-            if (answers(gpa, io, ports.nfs, 100003) and answers(gpa, io, ports.mount, 100005))
+            if (answers(gpa, io, ports.nfs, .nfs) and answers(gpa, io, ports.mount, .mount))
                 return mounts(gpa, io, ports.mount, rw);
             try io.sleep(.fromMilliseconds(50), .awake);
         }
         return false;
     }
 
-    fn answers(gpa: Allocator, io: Io, port: u16, prog: u32) bool {
-        const c = cl.Conn.connect(gpa, io, .{ .ip4 = .loopback(port) }, @fromBackingInt(@intCast(prog)), null, 1000, "probe") catch return false;
+    fn answers(gpa: Allocator, io: Io, port: u16, program: cl.Program) bool {
+        const c = cl.Conn.connect(gpa, io, .{ .ip4 = .loopback(port) }, program, null, 1000, "probe") catch return false;
         defer c.deinit();
         const r = c.call(0, "") catch return false;
         defer r.deinit();
@@ -406,7 +407,7 @@ fn run(init: std.process.Init) !u8 {
     if (o.server) |exe| {
         fixture = Fixture.start(arena, gpa, io, exe) catch |e| {
             if (e == error.RunAsRoot) {
-                std.debug.print("znfst: --server runs znfsd as yourself, and znfsd refuses root; run znfst as another user\n", .{});
+                std.debug.print("znfst: --server runs znfsd as yourself, which mustn't be root; run znfst as another user\n", .{});
             } else std.debug.print("znfst: could not start {s}: {t}\n", .{ exe, e });
             return 1;
         };

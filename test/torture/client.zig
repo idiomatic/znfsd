@@ -141,14 +141,6 @@ pub const MountStatus = enum(u32) {
 /// MNTPATHLEN.
 pub const mnt_path_len = 1024;
 
-/// The name of `v` in `E`, or its number.
-pub fn name(comptime E: type, v: u32, buf: []u8) []const u8 {
-    if (std.enums.fromInt(E, v)) |e| {
-        if (std.enums.tagName(E, e)) |n| return n;
-    }
-    return std.fmt.bufPrint(buf, "{d}", .{v}) catch "?";
-}
-
 // ---------------------------------------------------------------- encoding
 
 /// Arguments being encoded, growing as needed.
@@ -169,9 +161,6 @@ pub const Args = struct {
     }
     pub fn u32_(a: *Args, v: u32) !void {
         try a.e().u32_(v);
-    }
-    pub fn i32_(a: *Args, v: i32) !void {
-        try a.e().i32_(v);
     }
     pub fn u64_(a: *Args, v: u64) !void {
         try a.e().u64_(v);
@@ -315,7 +304,7 @@ pub const Error = error{ Timeout, ConnectionClosed, BadReply, OutOfMemory, Recor
 
 /// The largest reply record read; the server's records are at most 1 MiB
 /// and 4 KiB.
-pub const max_reply = 2 * 1024 * 1024;
+const max_reply = 2 * 1024 * 1024;
 
 /// One line of a connection's history, shown when a test fails.
 const Note = struct { line: [96]u8, len: u8 };

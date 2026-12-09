@@ -60,7 +60,7 @@ pub const Env = struct {
     exports: Exports,
     profile: Profile,
     /// Whether the server's own access is root's, so file modes never
-    /// refuse it (libnfsd in-process, run as root); znfsd refuses root.
+    /// refuse it (libnfsd in-process, run as root).
     server_root: bool = false,
     /// The credentials cases call with unless they choose others; the
     /// exports must be writable to them.
@@ -240,7 +240,7 @@ pub const T = struct {
 
     /// An empty directory of the case's own in `export_path`, made over a
     /// connection of its own, and removed when the case ends.
-    pub fn scratchIn(t: *T, export_path: []const u8) !Dir {
+    fn scratchIn(t: *T, export_path: []const u8) !Dir {
         const n = try t.nfs();
         const parent = try t.root(export_path);
         const name = try t.str("znfst-{s}-{s}", .{ t.name, try t.unique() });
