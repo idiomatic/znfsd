@@ -567,6 +567,31 @@ test "no portmapper fails, as root too, unless off" {
     _ = service.cancel(io) catch {};
 }
 
+test "a port taken, over UDP or TCP, fails the start, naming it" {
+    const io = testing.io;
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var dummy: u8 = 0;
+    const registrations = [_]Registration{.{
+        .program = .{ .prog = 100005, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler },
+        .service = .mount,
+    }};
+    const udp = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer udp.close(io);
+    var tcp = try loopback.listen(io, .{});
+    defer tcp.deinit(io);
+    for ([_]u16{ udp.address.getPort(), tcp.socket.address.getPort() }) |taken| {
+        const config: Config = .{
+            .binds = &.{loopback},
+            .ports = .{ .nfs = 0, .mount = taken, .stat = 0, .lock = 0 },
+            .portmap = .off,
+        };
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.PortInUse, run(io, testing.allocator, config, &registrations, &diag));
+        var want_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "mount: 127.0.0.1:{d} is in use", .{taken}), diag.message());
+    }
+}
+
 test "canceled while probing for a portmapper, run returns Canceled" {
     const io = testing.io;
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };

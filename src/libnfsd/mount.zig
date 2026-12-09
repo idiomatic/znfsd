@@ -558,6 +558,33 @@ test "mount, list, and unmount" {
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 }
 
+test "dirpaths past MNTPATHLEN are GARBAGE_ARGS" {
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    const table: exports.Table = .{};
+    var m: Mount = .init(testing.allocator, &table, &files);
+    defer m.deinit();
+    const programs = [_]server.Program{m.program()};
+    const ctx: server.Context = .{ .io = testing.io, .from = try net.IpAddress.parse("10.1.2.3", 700), .protocol = .udp };
+    var path: [max_path + 1]u8 = @splat('a');
+    path[0] = '/';
+    for ([_]Proc{ .mnt, .umnt }) |proc| {
+        // At MNTPATHLEN, answered (ACCES or nothing, for a stranger); past
+        // it, refused as garbage.
+        for ([_]struct { usize, rpc.AcceptStat }{ .{ max_path, .success }, .{ max_path + 1, .garbage_args } }) |c| {
+            var args_buf: [max_path + 8]u8 = undefined;
+            var buf: [max_path + 256]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = 3, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = pathArg(&args_buf, path[0..c[0]]) };
+            try call.encode(.init(&w));
+            var out: [512]u8 = undefined;
+            const reply = server.dispatch(&programs, ctx, w.buffered(), &out).?;
+            try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, reply[20..24], .big));
+        }
+    }
+    try testing.expectEqual(0, m.records.items.len);
+}
+
 test "MNT keeps the path of the handle it makes, and records only what it answers" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

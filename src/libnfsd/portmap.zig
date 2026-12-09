@@ -484,6 +484,25 @@ test "DUMP over UDP answers only loopback" {
     }
 }
 
+test "CALLIT is unavailable, so the portmapper relays no calls" {
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    const programs = [_]server.Program{s.program()};
+    try testing.expect(try s.set(testing.io, .{ .prog = 100003, .vers = 3, .prot = .udp, .port = 2049 }, .superuser));
+    // CALLIT's arguments: program, version, procedure, and its arguments.
+    const args = "\x00\x01\x86\xa3\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00";
+    var call_buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&call_buf);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(Proc.callit), .cred = .none, .verf = .none, .args = args };
+    try call.encode(.init(&w));
+    var out: [128]u8 = undefined;
+    for ([_]net.Protocol{ .udp, .tcp }) |protocol| {
+        const ctx: server.Context = .{ .io = testing.io, .from = .{ .ip4 = .loopback(700) }, .protocol = protocol };
+        const reply = server.dispatch(&programs, ctx, w.buffered(), &out).?;
+        try testing.expectEqual(@backingInt(rpc.AcceptStat.proc_unavail), std.mem.readInt(u32, reply[20..24], .big));
+    }
+}
+
 test "replies get only the room they need, a full table's DUMP included" {
     var s: Server = .init(testing.allocator);
     defer s.deinit();
