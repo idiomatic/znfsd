@@ -23,7 +23,7 @@ Each covers only what changed since the commit it last looked at.
 | Interoperability | Connectathon (`cthon04`), lock recovery (server restart, client crash), and blocked-lock grants across clients from current macOS, Linux, and Windows clients, `--run-as` as root, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers) | 2026-12-08 | `0f1ba9f` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Kill the daemon at many points (mid-write of the state and config files, during restart notices); check the state file, the config file, the NSM state number, handles, and lock recovery afterward; crash the server's VM after replies and check what's on disk | 2026-12-04 | `84486ca` |
-| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | Never | |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-08 | `2569968` |
 | Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | Never | |
 
@@ -88,6 +88,23 @@ zig build test --fuzz=1M -Doptimize=ReleaseSafe -Dtest-filter="fuzz dispatch"
 ```
 
 CI fuzzes every target in turn as root on Fedora, ReleaseSafe: `--fuzz=100K` on each push, `20M` weekly (stopped at 5 hours), keeping `.zig-cache/f` (the corpus and the input in progress) and the log as an artifact when one fails. Run `fuzz dispatch` and `fuzz connection` on Linux as root too (a throwaway VM), where acting as callers, `openat2`, and `fchmodat2` come into play. Smith replays inputs eight bytes per value and maps out-of-range values to the minimum, so the harness draws whole `u64`s and reduces them itself, with zero (exhausted input) meaning the common choice.
+
+A long campaign runs each target in rounds (`--fuzz=300K` for `fuzz dispatch` and `fuzz connection`, `5M` or `2M` for the rest) until its time is spent, each target with a `--cache-dir` of its own under `var/`, so rounds grow one corpus and a failing round's `f/crash` (the failing input, as Smith's values) can be kept. `zig build --fuzz` can't compile in a 1 GB Linux container (killed out of memory, even with `-j1`), so on Linux it runs as root in a Fedora VM of 4096 MB (`--provision cloud-init`, `setenforce 0`, Zig from [.github/zig.sh](.github/zig.sh)'s pinned tarball, and `HOME` set under `systemd-run`). A saved input replays through a scratch test feeding it to the target's function as `Smith{ .in = bytes }`, but a failure that depends on timing between tasks may not replay; `testing.allocator`'s leak report then names the size, and an allocation of `std.Io`'s own (a task's closure) points at the harness rather than libnfsd.
+
+### Campaign of 2026-12-08
+
+At `2569968`'s code (the fuzz targets as that commit has them; libnfsd and znfsd as at `63c84d0`), ReleaseSafe; macOS 27.2 on the host (an M2, unprivileged, APFS, under other agents' load), and Linux 7.2.11 as root in a Fedora 45 VM (4 vCPUs, 4096 MB, btrfs). Times are wall-clock: the guest's clock, which stood still while the Mac slept, and the host's, which didn't. The Mac slept until 18:23 UTC, waking for seconds every few minutes, so the macOS `fuzz dispatch` (its first 2.5 h), `fuzz connection`, and `fuzz record marking` runs fuzzed far less than their times show (`fuzz connection` made 26 of its 35 rounds in its first 13 minutes); the later macOS runs, and every Linux one, ran throughout. Coverage is of the test binary's instrumented code, which includes much a target can't reach.
+
+| Target | macOS inputs | macOS time | macOS coverage | Linux inputs | Linux time | Linux coverage |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fuzz dispatch` | 2.4M | 3.5 h | 20.9% | 7.0M | 2.1 h | 21.9% |
+| `fuzz connection` | 10.6M | 1.7 h | 9.8% | 15.7M | 1.5 h | 9.6% |
+| `fuzz record marking` | 30M | 1.1 h | 0.5% | 330M | 0.8 h | 2.4% |
+| `fuzz replies` | 655M | 0.8 h | 0.7% | 535M | 0.8 h | 0.6% |
+| `fuzz mount points` | 180M | 0.8 h | 3.6% | 115M | 0.8 h | 3.6% |
+| `fuzz state file` | 42M | 0.8 h | 6.0% | 48M | 0.8 h | 5.8% |
+
+No target failed in these runs. Before them, trial runs of `fuzz connection` on macOS failed twice in about 20,000 inputs with a 64-byte leak that no replay reproduced: `std.Io.Threaded` frees a group's task just after waking its awaiter, so a call's task could outlive the input; the targets now serve on an `Io` of their own. `fuzz dispatch` gained changed and forged handles first; with `Files.resolve`'s and `find`'s export checks removed, it reported the escape within 30,000 inputs. Unchecked: `serveUdp`'s receive loop (`fuzz dispatch` covers what it passes on); `fuzz dispatch` on Linux without `CAP_DAC_READ_SEARCH` (`--run-as`); and coverage plateaued within minutes for every target but `fuzz dispatch`, whose coverage still grew in its last rounds on both systems.
 
 ## Test tiers
 
