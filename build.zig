@@ -109,13 +109,13 @@ fn guestTool(b: *std.Build, tool: @TypeOf(guest_tools[0]), target: std.Build.Res
 }
 
 /// The process tests (test/process): the built znfsd, run unprivileged as
-/// processes of their own, calling it with znfst's client. `znfsd` is the
+/// processes of their own, calling it with znfst's harness. `znfsd` is the
 /// binary they run; null for `check`, which only type-checks them.
 fn processTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, znfsd: ?std.Build.LazyPath, filters: []const []const u8) *std.Build.Step.Compile {
     const options = b.addOptions();
     if (znfsd) |path| options.addOptionPath("znfsd", path) else options.addOption([]const u8, "znfsd", "");
-    const client = b.createModule(.{
-        .root_source_file = b.path("test/torture/client.zig"),
+    const harness = b.createModule(.{
+        .root_source_file = b.path("test/torture/harness.zig"),
         .imports = &.{.{ .name = "wire", .module = b.createModule(.{ .root_source_file = b.path("src/libnfsd/wire.zig") }) }},
     });
     return b.addTest(.{
@@ -126,7 +126,7 @@ fn processTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "client", .module = client },
+                .{ .name = "harness", .module = harness },
                 .{ .name = "process_options", .module = options.createModule() },
             },
         }),

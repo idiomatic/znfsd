@@ -6,7 +6,9 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
-const cl = @import("client.zig");
+/// The client the helpers call with, for those importing the harness
+/// alone (the process tests).
+pub const cl = @import("client.zig");
 const Fh = cl.Fh;
 const Status = cl.Status;
 const Args = cl.Args;
