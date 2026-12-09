@@ -42,7 +42,6 @@ Each covers only what changed since the commit it last looked at.
 | [tools/perf/](tools/perf/README.md) | `perf-server` and `perf-client`, the performance baseline's guest tools (`zig build perf`); see its [README.md](tools/perf/README.md) |
 | [tools/crash/](tools/crash/README.md) | `crash-server` and `crash-client`, the crash-consistency audit's guest tools (`zig build crash`); see its [README.md](tools/crash/README.md) |
 | [tools/locktest/](tools/locktest/README.md) | `locker`, an `fcntl` lock holder that times a blocked lock's grant, built for client VMs (`zig build locktest`); see its [README.md](tools/locktest/README.md) |
-| [tools/stop/](tools/stop/README.md) | `loop.sh`, which starts and stops znfsd repeatedly, unprivileged, counting `stop`s that fail or hang; see its [README.md](tools/stop/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical, as a test in [layering.zig](src/layering.zig) checks |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 | [docs/traceability.md](docs/traceability.md) | Each [AGENTS.md](AGENTS.md) claim with its code and what checks it ([Traceability](#traceability)) |

@@ -642,6 +642,24 @@ test "SIGINT, SIGTERM, and stop through the socket each end serve with exit 0" {
     }
 }
 
+// AGENTS.md, Daemon and commands, Control socket and Exit status: `stop`
+// through the socket answers 0 and the daemon exits 0, every time. It
+// once raced: `stop` signaled before writing its reply, and a cancelation
+// landing in the write left the control server waiting forever, about
+// one stop in five on macOS. ZNFSD_STOP_ITERATIONS (default 20) runs it
+// longer, as 300 did to show the fix.
+test "stop answers, and the daemon exits, start after start" {
+    const r = try Run.init();
+    defer r.deinit();
+    const iterations = if (testing.environ.getPosix("ZNFSD_STOP_ITERATIONS")) |text| try std.fmt.parseInt(u32, text, 10) else 20;
+    for (0..iterations) |_| {
+        var d = try Daemon.start(r, .{ .args = &.{try shareExport(r)} });
+        defer d.deinit();
+        errdefer d.showLog();
+        try d.stop();
+    }
+}
+
 // AGENTS.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
 // exiting 0".
 test "portmap ends with exit 0 on SIGINT and SIGTERM" {

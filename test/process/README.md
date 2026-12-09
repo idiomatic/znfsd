@@ -6,6 +6,7 @@
 zig build process                               # these tests only
 zig build process -Dtest-filter=SIGHUP          # one of them
 zig build process-build                         # zig-out/bin/process-test
+ZNFSD_STOP_ITERATIONS=300 zig-out/bin/process-test   # stop, 300 times
 ```
 
 | Test | Checks |
@@ -14,6 +15,7 @@ zig build process-build                         # zig-out/bin/process-test
 | the write verifier | UNSTABLE WRITE and COMMIT carry one verifier through a run, and another after a restart |
 | `--no-portmap` | the daemon starts with the stat and lock ports held by the test, so binds neither; monitored hosts stay in the state file across a start and stop; the NSM state number advances to the next odd number at each start |
 | SIGINT, SIGTERM, and `stop` | each ends `serve` with exit 0, removing its socket, whose missing directory it made |
+| stop, start after start | `stop` answers 0 and the daemon exits, 20 times (`ZNFSD_STOP_ITERATIONS`); it once hung about one stop in five on macOS, when `stop` signaled before writing its reply |
 | `portmap` | SIGINT and SIGTERM end `znfsd portmap` (on a spare port) with exit 0 |
 | a second serve | a second `serve` on a running daemon's socket exits 1 naming it, and leaves the state file alone |
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
