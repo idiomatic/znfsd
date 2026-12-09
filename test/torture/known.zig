@@ -1,5 +1,5 @@
-//! Cases failing for open protocol-test findings ([DEVELOPMENT.md]'s
-//! Protocol test findings), with why. Judged as profile `znfsd`, such a
+//! Cases failing for open protocol-test findings (recorded in
+//! [DEVELOPMENT.md] while open), with why. Judged as profile `znfsd`, such a
 //! case's failure is expected (`XFAIL`), not counted as one, so CI runs
 //! every case; its passing (`XPASS`) fails the run, so the entry leaves
 //! this list with its fix. The self-tests skip them.

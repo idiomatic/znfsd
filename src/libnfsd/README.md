@@ -42,6 +42,9 @@ pub fn main(init: std.process.Init) !void {
         .options = .{ .writers = .{ .list = &.{1000} } },
     }};
     const table: libnfsd.exports.Table = .{ .rules = &rules };
+    // Serving doesn't check the table: refuse one with problems.
+    if ((try table.check(init.arena.allocator())).len > 0)
+        return error.BadExports;
 
     var files: libnfsd.files.Files = .init(gpa);
     defer files.deinit();

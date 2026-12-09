@@ -353,7 +353,7 @@ Everything in sections 2 to 13 is built, except matching clients by host name ([
 | Check | Result |
 | --- | --- |
 | Unit tests, fuzz targets' fixed inputs, `znfst` self-tests, process tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
-| `znfst` | Against znfsd in CI; open findings in [DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings) |
+| `znfst` | Against znfsd in CI; open findings' cases in [known.zig](test/torture/known.zig) |
 | Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `9ce5d1f` in a Fedora 45 VM, all 16 tests passed |
 | Connectathon, by hand | At `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, and special, as root and as a user; macOS 27.2 basic and special |
 | Handles across restarts, by hand | At `9ce5d1f`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. At `e9c4ce7`: a remade file's old handle went stale |

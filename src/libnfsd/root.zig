@@ -68,6 +68,11 @@ test "the guide's minimal server binds and serves until canceled" {
         .options = .{ .writers = .{ .list = &.{1000} } },
     }};
     const table: libnfsd.exports.Table = .{ .rules = &rules };
+    // Serving doesn't check the table: refuse one with problems.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    if ((try table.check(arena_state.allocator())).len > 0)
+        return error.BadExports;
 
     var file_cache: libnfsd.files.Files = .init(gpa);
     defer file_cache.deinit();

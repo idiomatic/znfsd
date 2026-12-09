@@ -54,7 +54,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Checks:** PATH must exist and is made canonical; a second rule for one path and canonical CLIENT key, an unknown `@GROUP`, a group in a group, and host and `*.domain` CLIENTs exit 2, naming the argument (and the earlier one, for a repeat); at least one export
 * **Export options:** always sync, crossmnt, no subtree check, AUTH_SYS
 * **Strangers** (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
-* **MNT:** ACCES unless the path lies, reached without links, inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
+* **MNT:** the path's links resolved first, ACCES unless the result lies inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
 * **MOUNT versions:** 1 to 3; MNT in version 3 only, versions 1 and 2 answering it NOTSUPP
 * **`..` at an export root:** LOOKUP answers the root itself, so no name leads above an export
 * **MOUNT EXPORT and DUMP:** only the caller's: exports admitting it, each with its rule's client, and its own mount records
@@ -83,7 +83,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Limit:** on macOS, which has no `syncfs`, a link's, device's, or FIFO's changed attributes reach storage with their directory's sync only if APFS commits the volume with it (inferred; unverified)
 
 ### File handles
-* **File handles:** 64 bytes, format version 2 (version 1's went stale once); they name a file without its path, so survive renames and restarts; fileids are unique per export across the file systems it crosses (§7)
+* **File handles:** 64 bytes, format version 2 (other versions answer BADHANDLE); they name a file without its path, so survive renames and restarts; fileids are unique per export across the file systems it crosses (§7)
 * **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale (§7)
 * **Filesystem ID:** from the file system's UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number (§7)
 * **Resolution:** confined to the handle's export, by last-known path, export root, or the kernel (§7); else `NFS3ERR_STALE`
