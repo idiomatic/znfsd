@@ -81,7 +81,6 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 | `fuzz connection` | `server.serveConnection`: records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing |
 | `fuzz dispatch` | `server.dispatch` over TCP and UDP, every program over a scratch export whose `writers` and `readers` vary per input; up to eight calls an input, raw or built from parts: handles from earlier replies (at times with bytes changed) or forged to name a file outside the export, likely names, numbers, and bytes. No reply may hold the outside file's name or contents, nor answer a forged handle `NFS3_OK` |
 | `fuzz replies` | `rpc.decodeReply`, as the portmapper client reads replies, at times with the awaited XID and a SUCCESS header, then GETPORT's and SET's results |
-| `fuzz mount points` | `sys.unescapeMountPoint`: any text, and any path escaped as Linux's `/proc/self/mountinfo` escapes it, which must read back as itself |
 
 * **Failure:** an input fails on a panic, a leak, or an error log.
 * **Own `Io`:** `fuzz connection` and `fuzz dispatch` serve on an `Io` of their own, allocating from `c_allocator`, as `Io.Threaded` frees a task just after waking its awaiter, which `testing.io`'s tasks would show as a leak.
@@ -106,7 +105,6 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 | `fuzz connection` | 10.6M | 1.7 h | 9.8% | 15.7M | 1.5 h | 9.6% |
 | `fuzz record marking` | 30M | 1.1 h | 0.5% | 330M | 0.8 h | 2.4% |
 | `fuzz replies` | 655M | 0.8 h | 0.7% | 535M | 0.8 h | 0.6% |
-| `fuzz mount points` | 180M | 0.8 h | 3.6% | 115M | 0.8 h | 3.6% |
 
 * **Result:** no target failed. `fuzz dispatch`'s forged handles were proven first: with `Files.resolve`'s and `find`'s export checks removed, it reported the escape within 30,000 inputs.
 * **Unchecked:** `serveUdp`'s receive loop (`fuzz dispatch` covers what it passes on); `fuzz dispatch` on Linux without `CAP_DAC_READ_SEARCH`; and coverage plateaued within minutes for every target but `fuzz dispatch`, whose coverage still grew in its last rounds on both systems.
@@ -328,12 +326,6 @@ Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each 
 
 * **Untested, worth a test:** a failed sync answering IO for directory changes and SETATTR (needs a failing sync in [sys.zig](src/libnfsd/sys.zig)); znfst's `--target` without `--profile` and an XPASS failing the run; GIDs ignored by the UID lists; `serve` writing no file; two `serve`s at one portmapper, the second refused registration; `portmap`'s TCP limits
 * **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest, and macOS and Windows not since `60fb088`; Linux's kernel resolution under an ambient `CAP_DAC_READ_SEARCH` (at `9ce5d1f`, in a Fedora 45 VM); release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
-
-## Review findings
-
-From the code review of `6ade490..f9ff801`, on 2026-12-08, *before `60fb088`*; each leaves this list when fixed or accepted as a limit.
-
-* **Low: Linux's mount list doesn't hold Btrfs's devices:** [`sys.mountedDevices`](src/libnfsd/sys.zig:957) reads `/proc/self/mountinfo`'s major:minor, the superblock's device, while `statx` gives each Btrfs subvolume's own anonymous device, the root subvolume's included (inferred from the kernel's `btrfs_getattr`; not run on a Btrfs host). So on a Btrfs-root Linux host the test "mounted devices include the root's" ([volumes.zig](src/libnfsd/volumes.zig:394)) fails, and [`Volumes.forgetIfUnmounted`](src/libnfsd/volumes.zig:150), which `add` calls on Linux too though [`pruneUnmounted`](src/libnfsd/volumes.zig:136)'s comment rules Linux out for this reason, takes a mounted Btrfs holder of an ID for unmounted and forgets it, so a file system sharing its UUID-derived ID takes it and the holder's fileids fall back to its device number (`Request.fileid`). Fix: on Linux, find a holder mounted by statting the scanned mount points (`Volumes.mounts`) rather than by mountinfo's numbers, or skip the hand-back where the holder's device is in no entry; gate the test likewise.
 
 ## API review findings
 

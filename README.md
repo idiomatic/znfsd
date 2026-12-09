@@ -123,7 +123,7 @@ znfsd serve ~/projects:writers=501:10.1.0.0/16,fd00:1::/64 \
 * **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. To give several exports the same clients, repeat the list in each.
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
-* **Fixed options:** every export is synchronous, crosses mount points, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
+* **Fixed options:** every export is synchronous, stays on the file system its root is on, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
 * **No exports:** `serve` with none runs anyway, refusing every mount, and says so at start.
 
 Clients learn nothing about what they can't mount:
@@ -262,7 +262,7 @@ Clients pause while znfsd is down and carry on once it's back, so restarting to 
 * **Without the capability:** on Linux, after a restart or a rename on the host, handles to anything but export roots go stale, and clients look the files up again.
 * **Moved files:** on Linux, a file moved to another directory and then dropped from the kernel's cache (after a reboot, say) goes stale even with the capability.
 * **Reboots:** file systems are named by their UUID where they have one, so handles survive reboots that renumber devices.
-* **Nested file systems:** exports cross into file systems mounted inside them, with inode numbers kept distinct, so `tar`, `rsync -H`, and backups don't mistake files in two file systems for hard links.
+* **Nested file systems:** an export stays on the file system its root is on, as Linux's server does without `crossmnt`. A file system mounted inside it (a bind mount or, on Linux, a Btrfs subvolume included) is listed by name but refused, so `ls -l` shows an error for it; export it too, and clients reach it under its own rule.
 * **Writes:** writes reach storage before the reply, except those a client sends as unstable, which reach it at the client's next COMMIT (on `fsync` or close). If znfsd restarts in between, clients notice and send those writes again.
 * **Changes to names:** creating, removing, renaming, linking, and changing attributes reach storage before the reply, so a crash loses nothing a client was told of.
 * **Mount records:** `showmount -a` shows only mounts since znfsd started. No client relies on them.

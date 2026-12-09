@@ -10,7 +10,7 @@ This document covers how it works: processes and tasks, each module's job, the d
 
 | Goal | Consequence for the design |
 | --- | --- |
-| Few options, sensible defaults | Every export is sync, crossmnt, no subtree check, and AUTH_SYS; ports are fixed; a rule has two options, `writers` and `readers`. |
+| Few options, sensible defaults | Every export is sync, on its root's file system alone (no crossmnt), no subtree check, and AUTH_SYS; ports are fixed; a rule has two options, `writers` and `readers`. |
 | One user | `serve` runs as one user, meant to be the exports' owner (root only if started so), and never acts as a caller; client UIDs only select what a call may do (§5, §8). |
 | Nothing stored | Exports come from the command line; mount records and handles' paths live in memory; changing exports is a restart, which clients ride out, as handles survive it (§7, §9). |
 | Embeddable | libnfsd has no CLI, no database, and no fixed I/O model: the embedder supplies an `Io`, an `Allocator`, an export table, and, if it likes, connections it accepted itself. |
@@ -155,7 +155,7 @@ Calls the server makes (portmapper queries and registrations) carry random XIDs,
 2. XDR decodes the RPC call header; the program, version, and procedure select a handler.
 3. The handler resolves file handles (§7), finds the export rule for the caller's host, checks the caller's AUTH_SYS UID against the rule's `writers` and `readers` as the procedure's class needs (§8), performs the operation as the daemon's user, and encodes the reply.
 
-Every attribute in a reply goes through one function that folds the file system into the fileid (§7); the encoders accept nothing else. Owners are shown as stored.
+Attributes go out as stored: owners as they are, and the inode as the fileid, as every file of an export is on one file system (§5).
 
 ### Call buffers
 
@@ -193,6 +193,12 @@ Files are reached through descriptors, never bare paths: a handle's cached path 
 
 `realpath`, which Zig discourages ([#19353](https://github.com/ziglang/zig/issues/19353)), is used only where a path must be resolved as its giver named it: export paths once at startup, and UMNT's and MNT's requested paths, only for callers some rule covers.
 
+### One file system per export
+
+An export covers the file system its root is on, as Linux's nfsd does without `crossmnt` or `nohide`: a file belongs to it only if its device, and on Linux its mount (`statx`'s unique mount ID), are the root's (`files.sameFileSystem`), so a bind mount, even of the export's own file system, is another, as Linux's nfsd tells mounts apart, and so is a Btrfs subvolume, which has a device of its own. LOOKUP of an entry on another file system answers ACCES, unless the entry is an export's root, reached then under that export's rule (nested exports, above), and MNT of a path on one does too; READDIR lists the entry by name, as it can't tell without a stat, and READDIRPLUS, which stats each entry, lists it without attributes or handle, as an entry it couldn't stat. Linux's nfsd shows the directory beneath a mount point instead, which a server reaching files by path can't reach. Clients then list the name but can't stat or enter it (inferred). A handle resolved to a file on another file system (something mounted since over its path) is stale (§7).
+
+So every file an export hands out shares its root's file system, and fileids are its inode numbers. A nested export on another file system shows its own beneath its parent's, so a client crossing into it from the parent's mount sees two file systems' fileids: Linux's client takes the changed `fsid` (the device number) for a mount of its own (inferred), and others may see two files share a fileid (a `Limit:` in [AGENTS.md](AGENTS.md)).
+
 ---
 
 ## 6. NFS procedures and sync: [nfs.zig](src/libnfsd/nfs.zig)
@@ -227,9 +233,9 @@ Handles name a file without its path, so they survive renames; they're 64 bytes,
 
 ### Filesystem IDs and fileids
 
-A file system is named by an ID from its UUID where it has one, so handles outlive reboots that renumber devices, as Btrfs does with each mount, as Linux's nfsd's `uuid` fsids do: Linux's `f_fsid` for ext2, 3, and 4, Btrfs (each subvolume its own), ZFS, and F2FS, which derive it from their UUIDs; XFS's UUID (`FS_IOC_GETFSUUID`, hashed); macOS's volume UUID (`ATTR_VOL_UUID`, hashed); else the device number. IDs are worked out once per device and mount (Linux's unique mount ID, so a reused device number is told apart), for up to 4096 file systems, then afresh each time. The first file system seen with an ID keeps it while its device is mounted (`/proc/self/mountinfo`, `getfsstat`): a later one with the same gets the ID if that device is gone (the file system remounted under another number), else its device number (a cloned disk image), so which of two mounted at once keeps it follows the order they're seen, which a restart can change. macOS keys file systems by device number alone, so there IDs of devices no longer mounted are dropped when a handle is made, at most once a second, as a volume mounted later may reuse the number; one mounted before that takes the old volume's ID (a Limit). Linux keys them by mount too, and drops nothing but on such a clash, as a Btrfs subvolume's device is in no mount's entry.
+A file system is named by an ID from its UUID where it has one, so handles outlive reboots that renumber devices, as Btrfs does with each mount, as Linux's nfsd's `uuid` fsids do: Linux's `f_fsid` for ext2, 3, and 4, Btrfs (each subvolume its own), ZFS, and F2FS, which derive it from their UUIDs; XFS's UUID (`FS_IOC_GETFSUUID`, hashed); macOS's volume UUID (`ATTR_VOL_UUID`, hashed); else the device number. As an export holds one file system (§5), that's its root's. IDs are worked out once per device and mount (Linux's unique mount ID, never reused, so a reused device number is told apart), for up to 4096 file systems, then afresh each time, so a file system remounted, under another device number too, gets its ID again. macOS keys file systems by device number alone, so there IDs of devices no longer mounted (`getfsstat`) are dropped when a handle is made, at most once a second, as a volume mounted later at an export's root may reuse the number; one mounted before that takes the old volume's ID (a `Limit:` in [AGENTS.md](AGENTS.md)). File systems sharing a UUID (cloned disk images) share an ID; their handles differ by export, and resolve only on their export root's file system.
 
-Handles are distinct across file systems an export crosses into, but clients see one device per mount, so fileids are too: the inode on the export root's own file system, and elsewhere the inode XORed with bits from a hash of the file system's ID (its top bit set, so they can't meet the root's), the device number's until the ID is known, which finding the file makes it.
+Fileids are inode numbers, unique within the one file system an export holds.
 
 ### Generation
 
@@ -237,11 +243,11 @@ A handle's generation tells a file from a later one given its inode number. On L
 
 ### Resolution
 
-A handle resolves, always within its own export, in three steps, else `NFS3ERR_STALE`:
+A handle resolves, always within its own export and on the file system its root is on (§5), in three steps, else `NFS3ERR_STALE`:
 
-1. **The last-known path,** kept per export (so a file reached through two exports, by hard links, say, keeps each one's rules), recorded in memory by MNT, LOOKUP, READDIRPLUS, creation, and resolution, and moved by NFS renames: used if the file there is still the handle's (filesystem ID, inode, and generation) and it lies in the export. Paths live in two generations of at most 65536 paths and 16 MiB each: those recorded or used go in the newer, and when it fills, the older is dropped, so clients can't grow the cache.
+1. **The last-known path,** kept per export (so a file reached through two exports, by hard links, say, keeps each one's rules), recorded in memory by MNT, LOOKUP, READDIRPLUS, creation, and resolution, and moved by NFS renames: used if the file there is still the handle's (filesystem ID, inode, and generation), on its export root's file system, and in the export. Paths live in two generations of at most 65536 paths and 16 MiB each: those recorded or used go in the newer, and when it fills, the older is dropped, so clients can't grow the cache.
 2. **The export root** the handle names, always recognized.
-3. **The kernel.** On Linux, `open_by_handle_at` (`O_PATH`) with the kernel's handle, taken by `name_to_handle_at` whenever a handle is made, if it fits 36 bytes, through a directory of that file system opened for reading (export roots and the mounts beneath them, from `/proc/self/mountinfo`; else, for a Btrfs subvolume with no mount of its own, the export root's), opened for each lookup and checked to be the mount scanned, never held, so the mounts stay free to unmount, then the path the kernel gives the descriptor in `/proc/self/fd`. On macOS, `fsgetpath` with the volume's `f_fsid` and the inode (export roots' volumes and those mounted beneath, from `getfsstat`); macOS has no kernel handle. Mounts are rescanned when a handle's filesystem ID isn't among those known, at most once a second. Either way, the path, its export roots respelled as their rules spell them (§5), as the kernel spells names as the disk does, must lie in the handle's export, not be deleted, and stat as the handle's file, and it becomes the last-known path.
+3. **The kernel.** On Linux, `open_by_handle_at` (`O_PATH`) with the kernel's handle, taken by `name_to_handle_at` whenever a handle is made, if it fits 36 bytes, through the handle's export root opened for reading, for each lookup and never held, so its file system stays free to unmount, then the path the kernel gives the descriptor in `/proc/self/fd`. On macOS, `fsgetpath` with the export root's volume's `f_fsid` and the inode; macOS has no kernel handle. Either way, the path, its export roots respelled as their rules spell them (§5), as the kernel spells names as the disk does, must lie in the handle's export, not be deleted, and stat as the handle's file, and it becomes the last-known path.
 
 The kernel's handles are connectable (`AT_HANDLE_CONNECTABLE`, Linux 6.13+: ext4, XFS, Btrfs, not tmpfs) where it offers them, encoding the file's directory, since a plain handle to a file the kernel no longer caches (after a reboot, or under memory pressure) opens with no path to check; a file moved to another directory since goes stale, and tmpfs keeps every file cached. `open_by_handle_at` needs `CAP_DAC_READ_SEARCH`, which root has and a service manager can grant an unprivileged `serve` alone (systemd's `AmbientCapabilities=`); znfsd tries it and, refused (`EPERM`), finds files by last-known path only, so its clients look files up again after a restart, a rename on the server, or a path aged out of memory. `fsgetpath` needs no privilege (as observed on macOS 27.2).
 
@@ -323,7 +329,8 @@ znfsd uses `std.Io.Threaded`, the only implementation in Zig 0.17 that can run a
 | Filesystem ID | `f_fsid` from the UUID; XFS's `FS_IOC_GETFSUUID` | `ATTR_VOL_UUID` |
 | Generation | hash of `statx`'s birth time | 0 (`st_gen` is root's only) |
 | Finding files by handle | `open_by_handle_at`, when granted `CAP_DAC_READ_SEARCH` | `fsgetpath` (needs none) |
-| Mount scans | `/proc/self/mountinfo` | `getfsstat` |
+| Remounted file systems | unique mount IDs, never reused | `getfsstat`, dropping unmounted devices' IDs |
+| One file system per export | device and mount ID | device |
 | Portmapper | the system's `rpcbind`, or `znfsd portmap` | launchd's on-demand `rpcbind`, woken through `/var/run/portmap.socket` |
 | Service manager | systemd (`User=`, `AmbientCapabilities=`) | launchd (`UserName`) |
 

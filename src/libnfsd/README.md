@@ -101,7 +101,7 @@ Files as the process sees them:
 * **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's goes to the OS (`fchownat`, following no link), answering PERM where it refuses, so a root process gives files away and another changes a group only to one of its own; the file's own changes nothing, so `cp -p` works where they match.
 * **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
-* **Fixed options:** exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
+* **Fixed options:** exports are always synchronous, stay on the file system their root is on (no crossmnt), skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
 
 Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules. RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
 
@@ -213,7 +213,7 @@ File handles are 64 bytes, a `Handle`: format version, export ID (`exports.expor
 * **Resolution:** through the handle's export, to its file's last-known path while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, if that lies in the export (`open_by_handle_at` on Linux, `fsgetpath` on macOS). Otherwise it's stale.
 * **Last-known paths:** recorded by MNT, LOOKUP, READDIRPLUS, and creation, moved by renames, and kept in memory, bounded at two generations of 65536 paths and 16 MiB each.
 * **Kernel resolution on Linux:** needs `CAP_DAC_READ_SEARCH`, used when the process has it (systemd's `AmbientCapabilities=` grants it alone); without it, handles resolve by last-known path only.
-* **Fileids:** inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
+* **Fileids:** inode numbers, as every file of an export is on its root's file system; a mount point of another inside it is refused (ACCES) unless it's an export's root itself.
 
 ## Limits
 
@@ -254,4 +254,4 @@ Everything public is reachable, but only what this guide names is meant for embe
 
 ## Testing
 
-`zig build test` runs libnfsd's unit and loopback tests; [fuzz.zig](fuzz.zig) fuzzes record marking, connections, dispatch, replies to the server's own calls, and Linux's mount points. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
+`zig build test` runs libnfsd's unit and loopback tests; [fuzz.zig](fuzz.zig) fuzzes record marking, connections, dispatch, and replies to the server's own calls. See [DEVELOPMENT.md](../../DEVELOPMENT.md).
