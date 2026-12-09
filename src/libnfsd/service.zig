@@ -485,6 +485,51 @@ test "a refused registration undoes the others" {
     try testing.expectEqual(0, try client.getport(400002, 1, .tcp));
 }
 
+test "a failed after_bind stops the service, saying why, and unregisters" {
+    const io = testing.io;
+    var pmap: portmap.Server = .init(testing.allocator);
+    defer pmap.deinit();
+    const pmap_programs = [_]server.Program{pmap.program()};
+    const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const pmap_udp = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer pmap_udp.close(io);
+    var pmap_group: Io.Group = .init;
+    defer pmap_group.cancel(io);
+    try pmap_group.concurrent(io, server.serveUdp, .{ io, testing.allocator, &pmap_programs, pmap_udp, null });
+
+    const Failing = struct {
+        registered: u32 = 0,
+        pmap: *portmap.Server,
+        io: Io,
+
+        fn call(ptr: *anyopaque, diag: *Diagnostic) bool {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            // Registered by now, as `after_bind` runs after registering.
+            f.registered = f.pmap.getport(f.io, 400000, 1, .udp) catch 0;
+            diag.set("can't say hal is ready", .{});
+            return false;
+        }
+    };
+    var failing: Failing = .{ .pmap = &pmap, .io = io };
+    var dummy: u8 = 0;
+    const registrations = [_]Registration{.{
+        .program = .{ .prog = 400000, .low = 1, .high = 1, .ptr = &dummy, .handle = nullHandler },
+        .service = .mount,
+    }};
+    const config: Config = .{
+        .binds = &.{loopback},
+        .ports = .{ .nfs = 0, .mount = 0 },
+        .portmap_address = pmap_udp.address,
+        .after_bind = .{ .ptr = &failing, .call = Failing.call },
+    };
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.AfterBindFailed, run(io, testing.allocator, config, &registrations, &diag));
+    try testing.expectEqualStrings("can't say hal is ready", diag.message());
+    try testing.expect(failing.registered != 0);
+    try testing.expectEqual(0, try pmap.getport(io, 400000, 1, .udp));
+    try testing.expectEqual(0, try pmap.getport(io, 400000, 1, .tcp));
+}
+
 test "a portmapper of its own serves UDP and TCP" {
     const io = testing.io;
     // A port free a moment ago, as the probe needs one known in advance.

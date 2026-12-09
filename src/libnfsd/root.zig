@@ -40,6 +40,15 @@ test "defaults are AGENTS.md's values" {
     try t.expectEqual(1024, portmap.Server.max_mappings);
     try t.expectEqual(64, portmap.Server.superuser_reserve);
     try t.expect(portmap.Server.max_dump + 28 <= (service.PortmapConfig{ .binds = &.{} }).max_record);
+    try t.expectEqual(64 * 1024, (service.PortmapConfig{ .binds = &.{} }).max_record);
+    // Wire bounds: TCP records, datagrams, credentials, and MOUNT's paths.
+    try t.expectEqual(1024 * 1024 + 4096, options.max_record);
+    try t.expectEqual(1024 * 1024 + 4096, (service.Config{ .binds = &.{} }).max_record);
+    try t.expectEqual(65535, server.max_datagram);
+    try t.expectEqual(400, rpc.max_auth_bytes);
+    try t.expectEqual(255, rpc.AuthSys.max_machine_name);
+    try t.expectEqual(16, rpc.AuthSys.max_gids);
+    try t.expectEqual(1024, mount.max_path);
 }
 
 // The guide's (README.md) minimal server, as an embedder writes it against
