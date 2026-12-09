@@ -353,10 +353,8 @@ pub const Table = struct {
             @memcpy(out[len + 1 ..][0..part.len], part);
             const joined = len + 1 + part.len;
             var z: [sys.max_path + 1]u8 = undefined;
-            @memcpy(z[0..joined], out[0..joined]);
-            z[joined] = 0;
             var attr: sys.Attr = undefined;
-            if (sys.lstatSafe(z[0..joined :0], &attr) != .SUCCESS) {
+            if (sys.lstatSafe(sys.toZ(&z, out[0..joined]).?, &attr) != .SUCCESS) {
                 const rest = path[parts.index..];
                 if (joined + rest.len > out.len) return path;
                 @memcpy(out[joined..][0..rest.len], rest);
@@ -463,10 +461,7 @@ fn sameFile(path: []const u8, attr: sys.Attr) bool {
 /// Stats `path` without following links; false if it can't be read.
 fn statPath(path: []const u8, attr: *sys.Attr) bool {
     var z: [sys.max_path + 1]u8 = undefined;
-    if (path.len > sys.max_path) return false;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    return sys.lstatSafe(z[0..path.len :0], attr) == .SUCCESS;
+    return sys.lstatSafe(sys.toZ(&z, path) orelse return false, attr) == .SUCCESS;
 }
 
 /// Whether some file system may take `a` and `b` for one name: equal

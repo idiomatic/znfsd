@@ -207,21 +207,6 @@ pub const Files = struct {
         try f.paths.renamePrefix(f.gpa, old, new);
     }
 
-    /// A last-known path of a file, through any export, copied into
-    /// `arena`, for showing.
-    pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: u64, inode: u64) !?[]const u8 {
-        try f.mutex.lock(io);
-        defer f.mutex.unlock(io);
-        for ([_]*const Generations.Map{ &f.paths.young, &f.paths.old }) |m| {
-            var it = m.iterator();
-            while (it.next()) |kv| {
-                const k = kv.key_ptr.*;
-                if (k.inode == inode and k.fsid == fsid) return try arena.dupe(u8, kv.value_ptr.*);
-            }
-        }
-        return null;
-    }
-
     pub const ResolveError = error{Stale} || Io.Cancelable;
 
     /// Finds `h`'s file in its export in `table`, on the file system its

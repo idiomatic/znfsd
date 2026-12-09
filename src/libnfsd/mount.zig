@@ -271,10 +271,8 @@ pub const Mount = struct {
             const dotdot = while (parts.next()) |p| {
                 if (std.mem.eql(u8, p, "..")) break true;
             } else false;
-            if (dotdot or path.len > sys.max_path or m.currentTable().match(path, ctx.from) == null) return .acces;
-            @memcpy(z[0..path.len], path);
-            z[path.len] = 0;
-            return switch (sys.lstatSafe(z[0..path.len :0], &attr)) {
+            if (dotdot or m.currentTable().match(path, ctx.from) == null) return .acces;
+            return switch (sys.lstatSafe(sys.toZ(&z, path) orelse return .acces, &attr)) {
                 // A link whose target is missing, or a path changed since
                 // resolving: ACCES, as for a link whose target exists.
                 .SUCCESS => .acces,
@@ -291,9 +289,8 @@ pub const Mount = struct {
         const spelled = table.respell(canonical, &spelled_buf);
         const match = table.match(spelled, ctx.from) orelse return .acces;
 
-        @memcpy(z[0..spelled.len], spelled);
-        z[spelled.len] = 0;
-        switch (sys.lstatSafe(z[0..spelled.len :0], &attr)) {
+        const spelled_z = sys.toZ(&z, spelled) orelse return .acces;
+        switch (sys.lstatSafe(spelled_z, &attr)) {
             .SUCCESS => {},
             .NOENT => return .noent,
             else => return .acces,
@@ -304,7 +301,7 @@ pub const Mount = struct {
         // The handle first, so a failure records nothing, and its path
         // kept, so it's found where the kernel can't find it by handle.
         var h: fh.Handle = undefined;
-        if (try m.files.handleOf(ctx.io, exportId(match.path), z[0..spelled.len :0], &attr, &h) != .SUCCESS) return .acces;
+        if (try m.files.handleOf(ctx.io, exportId(match.path), spelled_z, &attr, &h) != .SUCCESS) return .acces;
         if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
         // Past the limits, SERVERFAULT: the path may be mounted, but the
         // server can't record it now; ACCES would send an administrator
@@ -624,9 +621,6 @@ test "MNT keeps the path of the handle it makes" {
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
     try testing.expectEqual(1, m.records.items.len);
     const h: fh.Handle = try .decode(r[8 .. 8 + fh.size]);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqualStrings(sub, (try files.pathOf(testing.io, arena.allocator(), h.fsid, h.inode)).?);
     var p: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
     try testing.expectEqualStrings(sub, try files.resolve(testing.io, h, &table, &p, &attr));
