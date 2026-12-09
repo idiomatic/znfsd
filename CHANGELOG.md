@@ -220,3 +220,4 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * On macOS, `znfsd portmap` no longer takes a call from a reserved port for root's, as any user there can bind one; registrations there are all `unknown`'s
 * On macOS, a thread that can't return from acting as a caller to the server's identity ends the process, rather than serving later requests as that caller
 * Owner overrides and SETATTR's mode changes wait only on those of the same file (64 stripes by device and inode), not on every file's, so an open that hangs on one file system no longer holds up other clients' overrides; SETATTR's mode change answers `NFS3ERR_STALE` if its file's name has come to name another file
+* `interop` takes `INTEROP_REQUIRE_KERNEL` as `0` or `1` only, refusing other values with exit 2, where any non-empty value, `0` included, required the kernel client

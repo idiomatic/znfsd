@@ -24,9 +24,27 @@ const usage =
     \\Interoperability tests, as root on Linux: Linux's NFS client, the CLI,
     \\and znfst against a running znfsd. Defaults: ./zig-out/bin/znfsd, and
     \\znfst beside it. INTEROP_REQUIRE_KERNEL=1 fails, rather than skips,
-    \\the kernel client's groups where it can't run.
+    \\the kernel client's groups where it can't run; 0 or unset skips them;
+    \\other values are refused.
     \\
 ;
+
+/// INTEROP_REQUIRE_KERNEL's value: unset or "0" skips the kernel groups
+/// where they can't run, "1" fails them; null for anything else.
+fn requireKernel(value: ?[]const u8) ?bool {
+    const v = value orelse return false;
+    if (std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return null;
+}
+
+test "INTEROP_REQUIRE_KERNEL takes only 0 and 1" {
+    try std.testing.expectEqual(@as(?bool, false), requireKernel(null));
+    try std.testing.expectEqual(@as(?bool, false), requireKernel("0"));
+    try std.testing.expectEqual(@as(?bool, true), requireKernel("1"));
+    try std.testing.expectEqual(@as(?bool, null), requireKernel(""));
+    try std.testing.expectEqual(@as(?bool, null), requireKernel("yes"));
+}
 
 /// The server's network namespace, and the veth pair joining it to ours.
 const netns_name = "znfsd-interop";
@@ -70,6 +88,11 @@ pub fn main(init: std.process.Init) !u8 {
         try Io.File.stderr().writeStreamingAll(io, usage);
         return 2;
     }
+    const require_kernel = requireKernel(init.environ_map.get("INTEROP_REQUIRE_KERNEL")) orelse {
+        try Io.File.stderr().writeStreamingAll(io, "interop: INTEROP_REQUIRE_KERNEL must be 0 or 1\n");
+        try Io.File.stderr().writeStreamingAll(io, usage);
+        return 2;
+    };
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer: Io.File.Writer = .initStreaming(Io.File.stdout(), io, &stdout_buffer);
@@ -107,7 +130,7 @@ pub fn main(init: std.process.Init) !u8 {
         .znfst = znfst,
         .self = try std.process.executablePathAlloc(io, arena),
         .w = try makeWorkDir(io, arena, init.environ_map),
-        .require_kernel = if (init.environ_map.get("INTEROP_REQUIRE_KERNEL")) |v| v.len > 0 else false,
+        .require_kernel = require_kernel,
     };
     x.m = try x.path("mnt");
     x.m2 = try x.path("mnt2");

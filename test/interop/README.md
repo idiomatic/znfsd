@@ -25,7 +25,7 @@ The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.
 | control socket | CLI | `export add` through the daemon, in the config file and in force at once; a hand edit in force without a restart; a bad edit reported with its line number, by `export list` and in the daemon's log, the rules in force kept; with the kernel client, mounts of the new exports, one put in force by the mount's own requests rereading the file |
 | kernel client, `lock` | `mount -t nfs -o vers=3,tcp,lock` with `rpc.statd` | `flock` and `fcntl` locks through NLM, a second owner refused; a held lock in `znfsd lock list`, gone once released |
 
-Kernel tests need root, the host's `nfs` module, and a privileged container (`--privileged`, or `--cap-add ALL` for Apple's `container`). Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1` (as in CI, whose runners load `nfs` and `nfsv3` on the host first).
+Kernel tests need root, the host's `nfs` module, and a privileged container (`--privileged`, or `--cap-add ALL` for Apple's `container`). Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1` (as in CI, whose runners load `nfs` and `nfsv3` on the host first); `0`, or leaving it unset, skips, and any other value is a usage error (exit 2).
 
 Apple's `container` kernel has no NFS client (6.18, `CONFIG_NFS_FS` unset, no modules), so there the kernel groups skip and only znfst's and the control socket's run; the kernel groups run only in CI's VMs, or in a Linux VM (terrarium). On a Mac, build static Linux binaries on the host:
 
