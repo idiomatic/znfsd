@@ -1,12 +1,12 @@
 # libnfsd
 
-An embeddable NFS v3 server, with MOUNT and a portmapper for hosts without one, in Zig 0.17. [znfsd](../znfsd) is built on it. This guide is for embedding it; [ARCHITECTURE.md](../../ARCHITECTURE.md) covers how it works inside.
+libnfsd is an embeddable NFS v3 server in Zig 0.17, with MOUNT, and a portmapper for hosts without one. [znfsd](../znfsd) is built on it. This guide is for embedding it; [ARCHITECTURE.md](../../ARCHITECTURE.md) covers how it works inside.
 
-libnfsd keeps no state on disk, and serves no locking (NLM and NSM): clients lock locally. You supply the export table, an `std.Io`, and an allocator, and optionally a hook that keeps mount records across restarts; file handles need none.
+You supply an `std.Io`, a thread-safe allocator, and an export table. libnfsd stores nothing on disk and serves no locking (NLM or NSM), so clients lock locally. Every file access is the process's own: libnfsd never acts as the client's user.
 
-## Using it
+## Adding it
 
-Add this repository as a dependency in `build.zig.zon` (a URL with a hash, or a `.path`), then import the `libnfsd` module:
+Add this repository as a dependency in `build.zig.zon` (a URL with a hash, or a `.path`), then import the `libnfsd` module, which links libc:
 
 ```zig
 const znfsd = b.dependency("znfsd", .{
@@ -16,11 +16,11 @@ const znfsd = b.dependency("znfsd", .{
 exe.root_module.addImport("libnfsd", znfsd.module("libnfsd"));
 ```
 
-The module links libc. Hosts are recent Linux and macOS.
+Hosts are recent Linux and macOS.
 
 ## A minimal server
 
-An export to one subnet, read by every client UID and written by UID 1000:
+One export to one subnet, read by every client UID and written by UID 1000:
 
 ```zig
 const std = @import("std");
@@ -65,55 +65,59 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`service.run` binds UDP and TCP on each address, registers with the portmapper, and serves until its task is canceled, then unregisters. Run it with `io.concurrent` to do other work alongside, as znfsd does. The test "the guide's minimal server binds and serves until canceled" in [root.zig](root.zig) compiles and runs this.
+`service.run` binds UDP and TCP at each address, registers with the portmapper, and serves until its task is canceled, then unregisters. Start it with `io.concurrent` to do other work alongside, as znfsd does. The test "the guide's minimal server binds and serves until canceled" in [root.zig](root.zig) compiles and runs this example, on loopback with ports the OS picks; change both together.
 
-## Serving
+The pieces:
 
-`service.Config`:
+* **`Files`:** the cache of files' last-known paths, shared by `Mount` and `Nfs`.
+* **`Mount`:** MOUNT versions 1 to 3, with MNT in version 3 only; `mount.program` is its RPC program.
+* **`Nfs`:** NFS v3; `nfs.program` is its RPC program. Give `Nfs.init` a verifier that changes at each start, as `nfs.startVerifier` makes, so clients resend UNSTABLE writes a restart may have lost.
+* **`Registration`:** pairs a program with the port it's served on: `mount.program` with `.mount`, and `nfs.program` with `.nfs`.
 
-| Field | Default | |
-|---|---|---|
-| `binds` | | addresses to listen on; ports are ignored |
-| `ports` | nfs 2049, mount 20048 | per service |
-| `portmap` | `.auto` | `.auto`: register with the portmapper, failing with `error.NoPortmapper` if none answers; `.off`: don't register |
-| `portmap_address` | `127.0.0.1:111` | where to find the portmapper |
-| `max_record` | 1 MiB + 4 KiB | largest TCP record |
-| `max_calls` | 16 | calls answered at once on one TCP connection |
-| `after_bind` | | runs once every port is bound and registered, before any request, as for saying it's ready; return false (with `diag` set) to stop |
-| `observer` | | a `server.Observer`, told of every call answered (`server.Observed`: peer, protocol, program, version, procedure, outcome, the program's own failing status if the RPC succeeded (NFS and MOUNT's MNT name theirs), result bytes, and time), for activity monitoring; it runs in the call's task, so keep it quick |
+## Exports and UID lists
 
-Each `Registration` pairs a program with the service whose port it uses: `mount.program()` with `.mount`, and `nfs.program()` with `.nfs`. A taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; `diag` says which.
+An `exports.Table` holds `rules`, and the `groups` they name. Each `Rule` is a canonical path, a `Client`, and `Options`.
 
-On macOS, the probe for a portmapper first wakes launchd's on-demand `rpcbind`.
+* **`Client.parse`:** an address or CIDR (an IPv4-mapped address matches as IPv4), `@GROUP`, `*`, or a `host` or `*.domain`, which nothing matches yet.
+* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: host, longest `Cidr`, longest domain, group, then `*`.
+* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS). The defaults are no writers, so read-only, and `.all` readers. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
+* **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each `*` or `UID[+UID …]` (`Uids.parse`), into an arena you pass.
 
-## A portmapper of your own
+Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
-`service.run` never serves a portmapper. For hosts without one, run `service.Portmapper` beside it, as `znfsd portmap` does in a process of its own: `bind` probes for a portmapper (failing with `error.PortmapperRunning` if one answers) and binds UDP and TCP; then, after anything that must come between, such as dropping root, `serve` serves `portmap.Server`'s table until canceled.
+* **Any caller the host rule admits:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF, as clients mount as root.
+* **Readers:** LOOKUP, READ, READLINK, READDIR, and READDIRPLUS.
+* **Writers:** everything that changes files, and COMMIT.
+* **Others:** ACCES, checked against the rule covering each handle, RENAME's and LINK's second one included. MOUNT checks only host rules.
+* **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each as far as the process's own access to the file allows.
 
-```zig
-var table: libnfsd.portmap.Server = .init(gpa);
-defer table.deinit();
-var diag: libnfsd.service.Diagnostic = .{};
-var pmap: libnfsd.service.Portmapper = try .bind(io, gpa, &table, .{ .binds = &binds }, &diag);
-defer pmap.deinit(io);
-try pmap.serve(io, gpa);
-```
+Files as the process sees them:
 
-`service.PortmapConfig`:
+* **One user:** run the process as the exports' owner. As root, it reaches everything, which is why znfsd refuses root.
+* **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's answers PERM, and of its own changes nothing, so `cp -p` works where they match.
+* **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
+* **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
+* **Fixed options:** exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS only.
 
-| Field | Default | |
-|---|---|---|
-| `binds` | | addresses to listen on; ports are ignored |
-| `port` | 111 | 0 picks one, and skips the probe |
-| `probe_address` | `127.0.0.1:port` | where to look for a portmapper already running |
-| `max_record` | 64 KiB | largest TCP record, which a full table's DUMP fits |
-| `max_calls` | 16 | calls answered at once on one TCP connection |
+Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules. RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
 
-The table takes SET and UNSET only from loopback, holds at most `portmap.Server.max_mappings` (1024), and maps the portmapper itself once bound.
+To change exports while serving, build a new table and call `setTable` on `Mount` and `Nfs`. Keep the old table alive, as requests already running may still read it.
+
+## Checking a table
+
+Serving doesn't check the table. Call `Table.check` on one you build, and refuse to serve it if it returns any `exports.Problem`, as znfsd does with its command line. Each problem has a `message` naming the rule or group member at fault (`Problem.at`), and for a repeat, the first of its kind (`Problem.first`). It finds:
+
+* **A relative path:** a rule path that isn't absolute.
+* **A path that isn't canonical:** one that exists but isn't as `sys.canonical` spells it, reaching a link, `.`, or `..`, so no request matches it.
+* **A host name:** a `host` or `*.domain` client, which nothing matches yet.
+* **A nested group:** a group among a group's members, which matching skips.
+* **A repeated rule:** a second rule for one path and client, compared in `Client.format`'s form with host bits cleared; matching takes only the first.
+
+`Table.check` stats each rule path that exists.
 
 ## Adopted connections
 
-To serve connections you accept yourself, over any stream socket (vsock, say, relayed from a host), skip `service.run` (no listeners or portmapper) and run `server.serveConnection` for each, in an `Io.Group` of your own:
+To serve connections you accept yourself, over any stream socket (vsock relayed from a host, say), skip `service.run` and run `server.serveConnection` on each, in an `Io.Group` of your own:
 
 ```zig
 const programs = [_]libnfsd.server.Program{
@@ -128,96 +132,123 @@ const stream: std.Io.net.Stream = .{ .socket = .{
     .handle = fd,
     .address = .{ .ip4 = .unspecified(0) },
 } };
-connections.concurrent(io, libnfsd.server.serveConnection, .{
+libnfsd.uncancelable.groupConcurrent(&connections, io, libnfsd.server.serveConnection, .{
     io, gpa, &programs, stream, .{},
 }) catch stream.close(io);
 ```
 
-* **Programs:** each connection carries every program you pass, told apart by program number, so one port serves MOUNT and NFS (macOS: `mount_nfs -o vers=3,tcp,port=P,mountport=P,locallocks`).
+* **Programs:** each connection carries every program you pass, told apart by program number, so one port serves MOUNT and NFS (on macOS, `mount_nfs -o vers=3,tcp,port=P,mountport=P,locallocks`).
 * **Lifetime:** `serveConnection` serves until the peer closes the stream or the task is canceled, then closes it.
-* **Trust:** AUTH_SYS credentials are taken as given, so whoever hands over the connection authorizes it.
+* **Trust:** AUTH_SYS credentials are taken as given, so whoever hands over the connection vouches for it.
 * **Peer:** `stream.socket.address` stands for the peer in export rules, logs, the observer, and the pool's per-address caps. For other address families, give the unspecified address `0.0.0.0`, which counts in no address's caps, and export to `*`.
-* **Caps:** adopted connections count in their pool's connection caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
-* **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Concurrency](#concurrency)).
+* **Caps:** adopted connections count in their pool's caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
+* **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Limits](#limits)).
+* **Starting tasks:** a task canceled to stop starts others through `groupConcurrent`, which blocks cancelation while `std.Io` allocates the task, as `DebugAllocator` can swallow a cancelation.
 
 The test "a connection the embedder accepted carries MOUNT and NFS" in [nfs.zig](nfs.zig) does this over a `socketpair`.
 
-## Concurrency
+## Services
 
-* **Threads:** each UDP socket is served in a loop and each TCP connection concurrently, through the `Io` you supply (znfsd uses `std.Io.Threaded`). Every type here is safe to share among requests; the allocator must be thread-safe.
-* **Calls per connection:** a TCP connection, accepted or adopted, answers up to `max_calls` calls at once, each in a task of its own, and replies as each finishes, so replies may go out of order, matched by XID. Without a task to spare, a call is answered before the next is read. Each call in flight holds a buffer for its record, grown as its bytes arrive (at most doubling them), and, once it's read, one for its reply, freed when it ends: as large as its program's `Program.reply_bound` says its results can be for the call (NFS: 1 KiB, plus READ's and READDIR's and READDIRPLUS's counts and READLINK's path; MOUNT: a few bytes, plus DUMP's mount records and EXPORT's export rules, all of them), else `max_record` bytes (record buffers of 4 KiB or less are kept); they come from a `server.Pool`, by default `Pool.process`, whose `max_bytes` (256 MiB) and `max_bytes_per_address` (64 MiB) calls wait on while some call not waiting holds bytes, so calls can't all wait on each other. Connections sharing a pool, accepted or adopted, count against its `max_connections` (1024), its `max_connections_per_address` (128), and half the soft descriptor limit, which embedders may raise with `std.process.raiseFileDescriptorLimit`; past any, they're closed unserved. Addresses count IPv6 by /64 and IPv4-mapped as IPv4; an unspecified one counts in no address's caps. A reply that takes over `write_timeout` (2 minutes) to write, as when the peer stops reading, closes the connection, as do `record_timeout` (30 s) without the next bytes of a record part read, or of a new connection's first, and `idle_timeout` (6 minutes) with no call in flight and no bytes arriving; these need an `Io` with timeouts on reads (`std.Io.Threaded` has them).
+`service.Config`:
 
-## Identity and access
+| Field | Default | |
+| --- | --- | --- |
+| `binds` | | addresses to listen on; their ports are ignored |
+| `ports` | nfs 2049, mount 20048 | a `Ports`, per service |
+| `portmap` | `.auto` | `.auto` registers with the portmapper, failing with `error.NoPortmapper` if none answers; `.off` doesn't register |
+| `portmap_address` | `127.0.0.1:111` | where to find the portmapper |
+| `max_record` | 1 MiB + 4 KiB | largest TCP record |
+| `max_calls` | 16 | calls answered at once on one TCP connection |
+| `after_bind` | | runs once every port is bound and registered, before any request, as for saying it's ready; return false, with `diag` set, to stop |
+| `observer` | | a `server.Observer`, told of every call answered |
 
-* **One user:** every file access is the process's own; libnfsd never acts as a caller. Run it as the user who owns the exports; as root, it reaches everything (znfsd's `serve` refuses root).
-* **UID lists:** each rule's `Options` say which client UIDs (AUTH_SYS) write, `writers`, and which read, `readers`, each an `exports.Uids`: `.all` or a `.list`. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
-* **Procedures:** `nfs.classOf` sorts them: NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF answer any caller the host rule admits, as clients mount as root; LOOKUP, READ, READLINK, READDIR, and READDIRPLUS need a reader; the rest, which change files, and COMMIT, need a writer (`nfs.Class`). Other callers get ACCES, checked against the rule covering each handle, RENAME's and LINK's second included. MOUNT checks only host rules.
-* **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each only as the process's own access to the file allows; nothing for other callers.
-* **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent, whatever owner it asked for; SETATTR of an owner or group other than the file's answers PERM, and of its own changes nothing, so `cp -p` works where they match.
-* **Owner override:** for writers, the process opens a regular file it owns whatever its mode, by briefly granting itself read and write, as the Linux kernel server lets an owner; readers go without, so their opens change no mode.
-* **Kernel resolution:** on Linux, finding a file by its kernel handle needs `CAP_DAC_READ_SEARCH`, used when the process has it (a service manager can grant it alone, as systemd's `AmbientCapabilities=` does); without it, handles resolve by last-known path only.
+* **Errors:** a taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; the `Diagnostic` says which.
+* **Waking `rpcbind`:** on macOS, the probe for a portmapper first wakes launchd's on-demand `rpcbind`.
+* **Observing:** an `Observer` gets a `server.Observed` for each call: peer, protocol, program, version, procedure, RPC outcome, the program's own failing status in a successful reply (NFS's, and MNT's), result bytes, and time. It runs in the call's task, so keep it quick.
 
-## The export table
+### A portmapper of your own
 
-`exports.Table` holds `rules`, and the `groups` they name. A `Rule` is a canonical path, a `Client`, and `Options`:
+`service.run` never serves a portmapper. For hosts without one, run a `service.Portmapper`, as `znfsd portmap` does in a process of its own. `bind` probes for a portmapper, failing with `error.PortmapperRunning` if one answers, and binds UDP and TCP; after anything that must come between, such as dropping root, `serve` serves a `portmap.Server` table until canceled:
 
-* `Client.parse`: `host`, `*.domain`, an address or CIDR (IPv4-mapped peers, addresses, and CIDRs match as IPv4), `@GROUP`, or `*`. For a path, the most specific matching client's rule wins, whole: host, longest CIDR, longest domain, group, then `*`.
-* `Options`: `writers` (default none: read-only) and `readers` (default `.all`). `Options.apply` parses `writers=…` and `readers=…`, each `*` or `UID[+UID …]` (`Uids.parse`), into an arena you pass.
+```zig
+var table: libnfsd.portmap.Server = .init(gpa);
+defer table.deinit();
+var diag: libnfsd.service.Diagnostic = .{};
+var pmap: libnfsd.service.Portmapper = try .bind(io, gpa, &table, .{ .binds = &binds }, &diag);
+defer pmap.deinit(io);
+try pmap.serve(io, gpa);
+```
 
-Call `Table.check` on a table you build before serving it, and refuse it if it returns any `exports.Problem`, as znfsd does with its command line; serving doesn't check. It returns each, with a `message` naming the rule or group member at fault (`Problem.at`), and for a repeat the first (`Problem.first`): a rule path that isn't absolute, or exists but isn't canonical (`sys.canonical`), as a path reached through a link or `..` matches no request; a host or `*.domain` client, which nothing matches yet; a group among a group's members, which matching skips; and a second rule for one path and client (by `Client.format`'s form), of which the first wins. It stats each rule path that exists.
+`service.PortmapConfig`:
 
-A path's export is the longest rule path holding it. Export roots are recognized by device and inode wherever a path is built (MNT, LOOKUP, READDIRPLUS, creation) and respelled as their rule spells them, so a case-insensitive file system can't reach a nested root under its parent's rules (`Table.rootAt`, `Table.respell`); RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). The checks stat a rule path only when an entry's name could name its root, so they cost nothing in a table without nested exports.
+| Field | Default | |
+| --- | --- | --- |
+| `binds` | | addresses to listen on; their ports are ignored |
+| `port` | 111 | 0 picks one, and skips the probe |
+| `probe_address` | `127.0.0.1:port` | where to look for a portmapper already running |
+| `max_record` | 64 KiB | largest TCP record, which a full table's DUMP fits |
+| `max_calls` | 16 | calls answered at once on one TCP connection |
 
-Exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS only. Paths can't escape an export: every file is opened, stated, and has its link read without following symbolic links in any component.
+The table takes SET and UNSET only from loopback, holds at most `portmap.Server.max_mappings` (1024), and maps the portmapper itself once bound.
 
-To change exports while serving, build a new table and call `setTable` on `Mount` and `Nfs`. Keep the old table alive: requests already running may still read it. znfsd takes its exports from its command line, so never does.
+### Other transports and programs
 
-## Persistence hooks
+* **One message:** `server.dispatch(programs, ctx, message, out)` answers one RPC message into `out`, or returns null when no reply is due. `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need. `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets.
+* **One socket:** `server.serveUdp` and `server.serveTcp` serve one bound socket or listener without a portmapper, as `service.run` does for each.
+* **Programs of your own:** a `server.Program` is its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`. Give it a `failure`, naming the failing status of its own that a successful reply carries, so observers count it as an error.
 
-Without a hook, mount records are forgotten when the server restarts, as RFC 1813 lets them be; file handles outlive restarts through the kernel, needing no hook. A hook is a pointer and functions, set as a field before serving. It can't fail: log and carry on.
+## Mount records
 
-| Hook | Field | Calls |
-|---|---|---|
-| `mount.Store` | `Mount.store` | `mounted`, `unmounted`, and `unmountedAll`; at start, `Mount.restore` re-adds records without storing them again |
+Mount records live in memory, and are forgotten when the process ends, as RFC 1813 lets them be; file handles need nothing kept. To keep the records across restarts, set `Mount.store` before serving to a `mount.Store`: a pointer and the functions `mounted`, `unmounted`, and `unmountedAll`. They can't fail, so log and carry on. At start, `Mount.restore` re-adds each `Record` without storing it again, exempt from the limits.
 
-File handles are 64 bytes: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID (from the file system's UUID where it has one, else the device number; `volumes.Volumes`), inode, generation (on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS), and on Linux the kernel's own handle (`name_to_handle_at`). A handle resolves through its export: to its file's last-known path, kept in memory (bounded: two generations of 65536 paths and 16 MiB), while the file there is still the handle's; to the export root it names; else to where the kernel finds the file (`open_by_handle_at` on Linux, which needs `CAP_DAC_READ_SEARCH`; `fsgetpath` on macOS), if that lies in the export. Otherwise it's stale. MNT, LOOKUP, READDIRPLUS, and creation record paths, and renames move them. Fileids are inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
+## File handles
 
-## Other transports
+File handles are 64 bytes, a `Handle`: format version, export ID (`exports.exportId`, a hash of the export path), file-system ID, inode, generation, and on Linux the kernel's own handle (`name_to_handle_at`).
 
-`server.dispatch(programs, ctx, message, out)` answers one RPC message, writing into `out`, or returns null when none is due; `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need; `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets. `server.serveUdp` and `server.serveTcp` serve one bound socket or listener, as `service.run` does for each, without a portmapper.
-
-A program of your own is a `server.Program`: its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`. Give it a `failure`, naming the failing status of its own a successful call's results carry, so observers count it as an error.
-
-## Modules
-
-| Module | Holds |
-| --- | --- |
-| `service` | `run`, `Config`, `Registration`, `Ports`, `Diagnostic`: listening, registering, serving; `Portmapper` and `PortmapConfig`: a portmapper of your own |
-| `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, `Observer` |
-| `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Uids`, `exportId`: the export table and its matching |
-| `mount` | `Mount` (MOUNT v1–3; MNT in v3 only), `Store`, `Record` |
-| `nfs` | `Nfs` (NFS v3), `Class` and `classOf`, `Status`, and protocol constants |
-| `files` | `Files`, the path cache and handle resolution, `Key`, and `Entry` |
-| `volumes` | `Volumes`: file systems' stable IDs, and where to find files on them by handle |
-| `fh` | `Handle`: encoding and decoding file handles |
-| `quota` | `Limits`, and `peerOf`, how addresses count against them |
-| `portmap` | portmapper v2: `Server`, the table and its program, and `Client`, for probing and registering |
-| `rpc`, `xdr` | ONC RPC messages, AUTH_SYS, record marking, and XDR |
-| `sys` | the file-system calls, the owner override, and `canonical` |
-| `uncancelable` | `Allocator` and `groupConcurrent`: allocating and starting tasks with cancelation blocked, as a task canceled to stop must in Zig 0.17.1, whose `DebugAllocator` can swallow a cancelation; `Swallowing`, an allocator that does, for tests |
-
-Everything public is reachable, but the types, calls, and fields this guide names are the ones meant for embedders; the rest serve the protocols and tests, and may change. A test in [root.zig](root.zig) ("everything the guide names exists, and the guide names nothing else") lists each name the guide gives, failing when one is renamed or removed, or when the guide names one it doesn't list. A root re-exporting only these, with the rest under `libnfsd.internal`, is planned for before libnfsd's first tagged release.
+* **File-system ID:** from the file system's UUID where it has one, else the device number (`volumes.Volumes`), so handles survive reboots that renumber devices.
+* **Generation:** on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS.
+* **Resolution:** through the handle's export, to its file's last-known path while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, if that lies in the export (`open_by_handle_at` on Linux, `fsgetpath` on macOS). Otherwise it's stale.
+* **Last-known paths:** recorded by MNT, LOOKUP, READDIRPLUS, and creation, moved by renames, and kept in memory, bounded at two generations of 65536 paths and 16 MiB each.
+* **Kernel resolution on Linux:** needs `CAP_DAC_READ_SEARCH`, used when the process has it (systemd's `AmbientCapabilities=` grants it alone); without it, handles resolve by last-known path only.
+* **Fileids:** inodes on the export root's own file system; elsewhere, inodes with the file system's ID folded in, since clients see one device per mount.
 
 ## Limits
 
-* Reads and writes: up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply; pass `Nfs.init` a verifier that changes at each start, as `nfs.startVerifier` makes, so clients resend what a restart lost.
-* UDP replies: 65,535 bytes, so large reads need TCP.
-* Mount records: 256 per client address and 16384 in all, the last 2048 for addresses with under 16 (`Mount.limits`, a `quota.Limits`, which counts IPv6 addresses by /64 and an unspecified one in no address's limit; also each IPv6 /48, `quota.Site`, as `quota.site_share` (4) addresses, the reserve included, `Limits.admitsHeld`; and keeps the last of its total, `reserve`, for addresses holding fewer than `reserve_each`, so a few addresses can't shut out the rest). Past them, MNT of a path not yet recorded answers SERVERFAULT, and `Mount.restore` is exempt. Set the field before serving to change it.
+* **Transfers:** reads and writes up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply.
+* **UDP:** replies up to 65,535 bytes, so large reads need TCP; each socket answers one call at a time.
+* **Calls per connection:** a TCP connection, accepted or adopted, answers up to `max_calls` calls at once, each in a task of its own, replying as each finishes, matched by XID. Without a task to spare, a call is answered before the next is read.
+* **Buffers:** each call in flight holds a buffer for its record, grown as its bytes arrive, and then one for its reply: as large as its program's `Program.reply_bound` allows (NFS: 1 KiB, plus READ's, READDIR's, and READDIRPLUS's counts and READLINK's path; MOUNT: a few bytes, plus DUMP's records and EXPORT's rules), else `max_record`.
+* **The pool:** buffers come from a `server.Pool`, by default `Pool.process`, whose `max_bytes` (256 MiB) and `max_bytes_per_address` (64 MiB) calls wait on while some call that isn't waiting holds bytes, so calls can't all wait on each other.
+* **Connections:** connections sharing a pool count against its `max_connections` (1024), its `max_connections_per_address` (128), and half the soft descriptor limit, which an embedder may raise with `std.process.raiseFileDescriptorLimit`; past any, they're closed unserved.
+* **Timeouts:** a connection closes when a reply takes over `write_timeout` (2 minutes) to write, a record part or a new connection's first waits over `record_timeout` (30 s) for its next bytes, or after `idle_timeout` (6 minutes) with no call in flight and no bytes arriving. These need an `Io` with timeouts on reads, as `std.Io.Threaded` has.
+* **Addresses:** counted IPv6 by /64 and IPv4-mapped as IPv4 (`peerOf`); an unspecified address counts in no address's caps.
+* **Mount records:** 256 per address and 16384 in all (`Mount.limits`, a `quota.Limits`), keeping the last 2048 (`reserve`) for addresses holding fewer than 16 (`reserve_each`), so a few addresses can't shut out the rest. Each IPv6 /48 (`quota.Site`) holds at most `quota.site_share` (4) addresses' worth, the reserve included (`Limits.admitsHeld`). Past them, MNT of a path not yet recorded answers SERVERFAULT. Set the field before serving to change it.
+* **Threads:** each UDP socket is served in a loop, and each TCP connection concurrently, through the `Io` you supply (znfsd uses `std.Io.Threaded`). Every type here is safe to share among requests.
+
+## What's internal
+
+Everything public is reachable, but only what this guide names is meant for embedders; the rest serves the protocols and tests, and may change. A test in [root.zig](root.zig), "everything the guide names exists, and the guide names nothing else", lists each name given here and fails when one is renamed or removed, or when the guide names one it doesn't list. A root re-exporting only these, with the rest under `libnfsd.internal`, is planned before libnfsd's first tagged release.
+
+| Module | Holds |
+| --- | --- |
+| `service` | `run`, `Config`, `Registration`, `Ports`, and `Diagnostic`; `Portmapper` and `PortmapConfig` |
+| `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, and `Observer` |
+| `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Uids`, and `exportId` |
+| `mount` | `Mount`, `Store`, and `Record` |
+| `nfs` | `Nfs`, `Class` and `classOf`, `Status`, and the protocol's constants |
+| `files` | `Files`, the path cache and handle resolution, with `Key` and `Entry` |
+| `volumes` | `Volumes`: file systems' stable IDs, and finding files on them by handle |
+| `fh` | `Handle`: encoding and decoding file handles |
+| `quota` | `Limits`, and `peerOf`, how addresses count against them |
+| `portmap` | portmapper version 2: `Server`, the table and its program, and a client for probing and registering |
+| `rpc`, `xdr` | ONC RPC messages, AUTH_SYS, record marking, and XDR |
+| `sys` | the file-system calls, the owner override, and `canonical` |
+| `uncancelable` | `Allocator` and `groupConcurrent`, which allocate and start tasks with cancelation blocked; `Swallowing`, an allocator that swallows a cancelation, for tests |
 
 ## Not yet
 
 * **Host-name matching:** `host` and `*.domain` clients match only a caller's name, which nothing resolves yet (planned: forward-confirmed reverse DNS, cached), so such rules match no one. Use addresses or CIDRs.
-* NFS v4, and file-system backends other than the local one; see [DEVELOPMENT.md](../../DEVELOPMENT.md).
+* **Later:** NFS v4, and file-system backends other than the local one; see [DEVELOPMENT.md](../../DEVELOPMENT.md).
 
 ## Testing
 
