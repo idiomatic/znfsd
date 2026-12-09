@@ -51,7 +51,7 @@ Fedora 45's kernel (7.2.11) on the client also logged `BUG: Bad rss-counter stat
 | Round trips | `mount SERVER actimeo=0,lookupcache=none`, then `stat 10000`, `lookup 3000` | |
 | Directory syncs | `dirops 20` | `syncs 25`, started first |
 
-`fio`'s RW is `randread` or `randwrite`; its JSON stays in `/var/tmp/znfsd-perf/fio.json`. `dirops` makes its files, directories, and renames in the tool itself, so unlike the shell loop it replaced it times no process starts; it leaves them for `syncs` to classify (remove `/mnt/perf/dirops` as `perf` after, as root is no writer). `syncs` counts each traced call once by name, its `<... resumed>` line aside. `untar` and `rm` remove the old tree as `perf`, as root, no writer (and squashed by the kernel's nfsd), can't.
+`fio`'s RW is `randread` or `randwrite`; its JSON stays in `/var/tmp/znfsd-perf/fio.json`. `dirops` makes its files, directories, and renames in the tool itself, so it times no process starts; it leaves them for `syncs` to classify (remove `/mnt/perf/dirops` as `perf` after, as root is no writer). `syncs` counts each traced call once by name, its `<... resumed>` line aside. `untar` and `rm` remove the old tree as `perf`, as root can't: it's no writer of znfsd's export, and the kernel's nfsd squashes it.
 
 Then `perf-server report OUT` prints the profile's top costs by self time and including callees. znfsd's own frames don't unwind through `compiler_rt`; `perf annotate -s SYMBOL` shows where time goes within one.
 

@@ -1,6 +1,6 @@
 # Spec traceability
 
-Each claim in [AGENTS.md](../AGENTS.md), split from its bullet, with the code that implements it and what checks it. Retraced for the simplification (one user, UID lists, exports on the command line, no locking or stored state) at `9ce5d1f` (2026-12-08); [DEVELOPMENT.md](../DEVELOPMENT.md#traceability-findings) holds the findings, and says how to update this file.
+Each claim in [AGENTS.md](../AGENTS.md), split from its bullet, with the code that implements it and what checks it. Traced at `9ce5d1f` (2026-12-08); [DEVELOPMENT.md](../DEVELOPMENT.md#traceability-findings) holds the findings, and [its Traceability section](../DEVELOPMENT.md#traceability) says how to update this file.
 
 Code is cited by file and symbol, tests by file and name (`zig build test -Dtest-filter=NAME` runs one; [process] tests run the built `znfsd` as a process, [test/process/](../test/process/README.md)), [znfst](../test/torture/README.md) cases by name, and [interop](../test/interop/README.md) tests by name; symbols and names survive edits that line numbers don't.
 
@@ -24,13 +24,13 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | NFS v3 and mountd integrated; no NLM or NSM | [nfs], [mount]; [daemon] `serve` | [selftest] "every suite against libnfsd in-process"; znfst `rpc.no-locking`; [process] "root: serve registers NFS and MOUNT alone, and unregisters as it stops"; interop `registers-nfs-and-mount-only` | tested |
 | `znfsd portmap`, a process of its own | [portmapper] `run`; [service] `Portmapper` | [service] "a portmapper of its own serves UDP and TCP"; interop (its server's portmapper) | tested |
 | Hosts Linux and macOS | [build.zig] `check` targets | `zig build check`; CI Fedora, Alpine, macOS | tested |
-| Clients macOS 15.8+, Linux 6.12+, Windows 10+ | n/a | Interoperability routine (before the simplification: macOS 27.2, Linux 7.2, Windows 11); interop (Linux 7.2, at `9ce5d1f`) | partial: the oldest versions, and macOS and Windows since the simplification, unchecked |
+| Clients macOS 15.8+, Linux 6.12+, Windows 10+ | n/a | Interoperability routine (at `0f1ba9f`, before `60fb088`: macOS 27.2, Linux 7.2, Windows 11); interop (Linux 7.2, at `9ce5d1f`) | partial: the oldest versions, and macOS and Windows since `60fb088`, unchecked |
 | Clients mount without network locks | n/a (the client's) | interop `kernel-local-locks` (`local_lock=all`) | partial: macOS's `locallocks` and Windows's `-o nolock` by hand only |
 | libnfsd embeddable | [root]; [libnfsd guide](../src/libnfsd/README.md) | [root] "the guide's minimal server binds and serves until canceled", "everything the guide names exists, and the guide names nothing else" | tested |
 | Adopted connections: any family, every program, until closed or canceled, then closed | [server] `serveConnection` | [nfs] "a connection the embedder accepted carries MOUNT and NFS"; [fuzz] "fuzz connection" | tested |
 | Adopted connections' AUTH_SYS taken as given | [server] `serveConnection` (unspecified address) | [quota] "peers count IPv4 whole, IPv6 by /64, and unspecified addresses not at all" | partial: an adopted call's identity not asserted |
 | Trust boundaries | [SECURITY.md](../SECURITY.md) | Security review routine | n/a |
-| Agent hazards | [.coordination/README.md](../.coordination/README.md) | | n/a |
+| Agent hazards | `.coordination/README.md` (the main worktree's, uncommitted) | | n/a |
 | Docs kept current | | Documentation audit routine | n/a |
 
 ## Build

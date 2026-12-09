@@ -17,12 +17,12 @@ PATH/TO/znfsd defaults to `./zig-out/bin/znfsd`, and znfst to the one beside it;
 
 The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.1`, joined to this side's `10.99.0.2` by a veth pair), with `znfsd portmap --run-as nobody` as its portmapper, so its registrations are its own. Without namespaces, the server runs on loopback with this side's portmapper (the one running, else the host's `rpcbind`, else another `znfsd portmap`), and the registration test checks only that NFS and MOUNT are there, as the host's lockd and statd may be too. A run that was killed may leave the namespace and veth pair behind; the next removes them first.
 
-| Group | Client | Covers |
-|---|---|---|
-| znfst, own server | `znfst --server`, as UID 4321 | every case against a znfsd it starts as that user |
-| exports on the command line | the CLI, `rpcinfo` | `serve` as root exits 2; the portmapper holds NFS and MOUNT, and neither NLM nor NSM |
-| znfst, running server | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports on its command line: `writers=*`, nested, read-only, `writers=4242,readers=4243`, one admitting only this side, and one admitting no one |
-| kernel client | `mount -t nfs -o vers=3,tcp,local_lock=all` | `cp -a`, `rsync -a`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file (root's new file the server's user's), `rm -rf` of clones, each checked on the server's side too; UID 4322, in no `writers`, reading but neither writing nor creating; `flock` and `fcntl` locks kept on the client, a second owner refused; an unexported path refused; a restart of `serve` under the mount, files read and written by path after it |
+| Group | Tests | Client | Covers |
+|---|---|---|---|
+| znfst, own server | `znfst-own-server` | `znfst --server`, as UID 4321 | every case against a znfsd it starts as that user |
+| exports on the command line | `serve-refuses-root`, `registers-nfs-and-mount-only` | the CLI, `rpcinfo` | `serve` as root exits 2; the portmapper holds NFS and MOUNT, and neither NLM nor NSM |
+| znfst, running server | `znfst-target` | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports on its command line: `writers=*`, nested, read-only, `writers=4242,readers=4243`, one admitting only this side, and one admitting no one |
+| kernel client | `kernel-cp-a`, `kernel-rsync`, `kernel-git-clone`, `kernel-dd`, `kernel-truncate-touch`, `kernel-ls-l-and-df`, `kernel-rename`, `kernel-rm-rf`, `kernel-uid-lists`, `kernel-local-locks`, `kernel-unexported-refused`, `kernel-restart` | `mount -t nfs -o vers=3,tcp,local_lock=all` | `cp -a`, `rsync -a`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file (root's new file the server's user's), `rm -rf` of clones, each checked on the server's side too; UID 4322, in no `writers`, reading but neither writing nor creating; `flock` and `fcntl` locks kept on the client, a second owner refused; an unexported path refused; a restart of `serve` under the mount, files read and written by path after it |
 
 Kernel tests need root, the host's `nfs` module, and a privileged container (`--privileged`, or `--cap-add ALL` for Apple's `container`). Without them the group is skipped, or fails if `INTEROP_REQUIRE_KERNEL=1` (as in CI, whose runners load `nfs` and `nfsv3` on the host first); `0`, or leaving it unset, skips, and any other value is a usage error (exit 2).
 
