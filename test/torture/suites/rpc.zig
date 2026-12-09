@@ -6,7 +6,8 @@ const h = @import("../harness.zig");
 const T = h.T;
 
 pub const cases = [_]h.Case{
-    .{ .name = "rpc.null", .spec = "RFC 1813 §3.3.0, §5.2.0; NLM and NSM NULL", .run = null_ },
+    .{ .name = "rpc.null", .spec = "RFC 1813 §3.3.0, §5.2.0", .run = null_ },
+    .{ .name = "rpc.no-locking", .spec = "AGENTS.md Scope (no NLM or NSM); RFC 5531 §9 (PROG_UNAVAIL)", .run = noLocking },
     .{ .name = "rpc.prog-mismatch", .spec = "RFC 5531 §9 (PROG_MISMATCH); AGENTS.md Scope (NFS v3 only)", .run = progMismatch },
     .{ .name = "rpc.prog-unavail", .spec = "RFC 5531 §9 (PROG_UNAVAIL)", .run = progUnavail },
     .{ .name = "rpc.proc-unavail", .spec = "RFC 5531 §9 (PROC_UNAVAIL)", .run = procUnavail },
@@ -27,14 +28,26 @@ pub const cases = [_]h.Case{
 };
 
 fn null_(t: *T) !void {
-    for ([_]cl.Program{ .nfs, .mount, .nlm, .nsm }) |p| {
-        const served = if (p == .nlm) t.env.ports.nlm else if (p == .nsm) t.env.ports.nsm else 0;
-        if (served == null) continue;
+    for ([_]cl.Program{ .nfs, .mount }) |p| {
         const c = try t.conn(p);
         const r = try c.callOf(p, 0, "");
         defer r.deinit();
         try t.expect(r.outcome == .success, "{t} NULL: {any}", .{ p, r.outcome });
         try t.expectEq(@as(usize, 0), r.results.len, "NULL's results");
+    }
+}
+
+/// NLM and NSM aren't served on znfsd's ports; Linux's kernel serves
+/// neither there either, but on ports of their own.
+fn noLocking(t: *T) !void {
+    try t.only(.znfsd);
+    for ([_]cl.Program{ .nfs, .mount }) |p| {
+        const c = try t.conn(p);
+        for (cl.lock_programs) |lp| {
+            const r = try c.callRaw(lp.prog, lp.vers, 0, null, "");
+            defer r.deinit();
+            try t.expect(r.outcome == .prog_unavail, "{s} NULL on the {t} port: {any}, not PROG_UNAVAIL", .{ lp.name, p, r.outcome });
+        }
     }
 }
 

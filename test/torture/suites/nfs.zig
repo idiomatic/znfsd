@@ -25,7 +25,7 @@ pub const cases = [_]h.Case{
     .{ .name = "nfs.write-offset", .spec = "RFC 1813 §3.3.7", .run = writeOffset },
     .{ .name = "nfs.create-guarded", .spec = "RFC 1813 §3.3.8 (GUARDED)", .run = createGuarded },
     .{ .name = "nfs.create-unchecked", .spec = "AGENTS.md CREATE UNCHECKED of an existing file (only the size)", .run = createUnchecked },
-    .{ .name = "nfs.create-unchecked-unwritable", .spec = "AGENTS.md CREATE UNCHECKED of an existing file (else ACCES)", .run = createUncheckedUnwritable },
+    .{ .name = "nfs.create-unchecked-reader", .spec = "AGENTS.md CREATE UNCHECKED of an existing file (for writers); AGENTS.md Procedures", .run = createUncheckedReader },
     .{ .name = "nfs.create-exclusive", .spec = "RFC 1813 §3.3.8 (EXCLUSIVE); AGENTS.md New files (a retransmitted EXCLUSIVE CREATE)", .run = createExclusive },
     .{ .name = "nfs.mkdir-rmdir", .spec = "RFC 1813 §3.3.9, §3.3.13", .run = mkdirRmdir },
     .{ .name = "nfs.mknod-fifo", .spec = "RFC 1813 §3.3.11", .run = mknodFifo },
@@ -37,6 +37,8 @@ pub const cases = [_]h.Case{
     .{ .name = "nfs.fsinfo", .spec = "AGENTS.md FSINFO (every value)", .run = fsinfo },
     .{ .name = "nfs.pathconf", .spec = "RFC 1813 §3.3.20", .run = pathconf },
     .{ .name = "nfs.owner-override", .spec = "AGENTS.md Owner override", .run = ownerOverride },
+    .{ .name = "nfs.owner-override-reader", .spec = "AGENTS.md Owner override (for writers only)", .run = ownerOverrideReader },
+    .{ .name = "nfs.setattr-owner", .spec = "AGENTS.md Owners (SETATTR of another owner or group answers PERM)", .run = setattrOwner },
 };
 
 fn getattr(t: *T) !void {
@@ -266,15 +268,24 @@ fn createUnchecked(t: *T) !void {
     try t.expectStatus(.isdir, (try d.n.create(d.fh, "sub", .{ .unchecked = .{ .size = 0 } })).status);
 }
 
-fn createUncheckedUnwritable(t: *T) !void {
-    const d = try t.scratch();
-    const f = try d.file("f", "keep");
-    // Another user, in no group of the file's.
-    const other: cl.Cred = .{ .uid = t.env.cred.uid +% 1000, .gid = t.env.cred.gid +% 1000 };
-    const n2 = try t.nfsAs(other);
-    try t.expectStatus(.acces, (try n2.create(d.fh, "f", .{ .unchecked = .{ .size = 0 } })).status);
-    try t.expectEq(@as(u64, 4), (try d.n.attr(f)).size, "size after another user's UNCHECKED");
-    try t.expectStatus(.ok, (try n2.create(d.fh, "f", .{ .unchecked = .{} })).status);
+fn createUncheckedReader(t: *T) !void {
+    try t.only(.znfsd);
+    const path = try t.need(t.env.exports.lists, "no export with UID lists (--lists)");
+    const w = try t.nfsAs(h.lists.writer);
+    const root = try t.root(path);
+    const name = try t.str("znfst-{s}", .{try t.unique()});
+    const made = try w.create(root, name, .{ .guarded = .{ .mode = 0o666 } });
+    try t.expectStatus(.ok, made.status);
+    defer _ = w.remove(root, name) catch {};
+    try t.expectStatus(.ok, (try w.write(made.fh.?, 0, .file_sync, "keep")).status);
+    // A reader may not, whatever the file's mode.
+    const r = try t.nfsAs(h.lists.reader);
+    try t.expectStatus(.acces, (try r.create(root, name, .{ .unchecked = .{ .size = 0 } })).status);
+    try t.expectStatus(.acces, (try r.create(root, name, .{ .unchecked = .{} })).status);
+    try t.expectEq(@as(u64, 4), (try w.attr(made.fh.?)).size, "size after a reader's UNCHECKED");
+    // A writer may.
+    try t.expectStatus(.ok, (try w.create(root, name, .{ .unchecked = .{ .size = 0 } })).status);
+    try t.expectEq(@as(u64, 0), (try w.attr(made.fh.?)).size, "size after a writer's UNCHECKED");
 }
 
 fn createExclusive(t: *T) !void {
@@ -435,8 +446,41 @@ fn ownerOverride(t: *T) !void {
     try t.expect(std.mem.eql(u8, r.data, "secret"), "the owner read {s}", .{r.data});
     try t.expectStatus(.ok, (try d.n.write(f, 0, .file_sync, "S")).status);
     try t.expectEq(@as(u32, 0), (try d.n.attr(f)).mode & 0o7777, "mode after the owner's override");
-    // Not for others.
-    const other: cl.Cred = .{ .uid = t.env.cred.uid +% 1000, .gid = t.env.cred.gid +% 1000 };
-    const n2 = try t.nfsAs(other);
-    try t.expectStatus(.acces, (try n2.read(f, 0, 10)).status);
+}
+
+/// A reader gets what the file's mode allows the daemon, no override.
+fn ownerOverrideReader(t: *T) !void {
+    try t.only(.znfsd);
+    try t.needModes();
+    const path = try t.need(t.env.exports.lists, "no export with UID lists (--lists)");
+    const w = try t.nfsAs(h.lists.writer);
+    const root = try t.root(path);
+    const name = try t.str("znfst-{s}", .{try t.unique()});
+    const made = try w.create(root, name, .{ .guarded = .{ .mode = 0o644 } });
+    try t.expectStatus(.ok, made.status);
+    defer _ = w.remove(root, name) catch {};
+    try t.expectStatus(.ok, (try w.write(made.fh.?, 0, .file_sync, "secret")).status);
+    const r = try t.nfsAs(h.lists.reader);
+    try t.expectStatus(.ok, (try r.read(made.fh.?, 0, 10)).status);
+    try t.expectStatus(.ok, (try w.setattr(made.fh.?, .{ .mode = 0o000 })).status);
+    try t.expectStatus(.acces, (try r.read(made.fh.?, 0, 10)).status);
+    // The writer still reads it.
+    try t.expectStatus(.ok, (try w.read(made.fh.?, 0, 10)).status);
+}
+
+/// Owners stay the daemon's: setting the one a file has changes nothing,
+/// any other answers PERM, as `cp -p` and `rsync -a` need.
+fn setattrOwner(t: *T) !void {
+    try t.only(.znfsd);
+    const d = try t.scratch();
+    const f = try d.file("f", "");
+    const a = try d.n.attr(f);
+    try t.expectStatus(.ok, (try d.n.setattr(f, .{ .uid = a.uid, .gid = a.gid })).status);
+    try t.expectStatus(.perm, (try d.n.setattr(f, .{ .uid = a.uid +% 1 })).status);
+    try t.expectStatus(.perm, (try d.n.setattr(f, .{ .gid = a.gid +% 1 })).status);
+    try t.expectStatus(.perm, (try d.n.setattr(f, .{ .uid = a.uid +% 1, .mode = 0o600 })).status);
+    const after = try d.n.attr(f);
+    try t.expectEq(a.uid, after.uid, "owner after refused changes");
+    try t.expectEq(a.gid, after.gid, "group after refused changes");
+    try t.expectEq(a.mode & 0o7777, after.mode & 0o7777, "mode after a refused SETATTR");
 }

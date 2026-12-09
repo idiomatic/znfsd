@@ -20,14 +20,15 @@ pub const Profile = enum { znfsd, linux };
 /// The server's exports, as paths on the server. Only `rw` is required;
 /// cases needing another skip without it.
 pub const Exports = struct {
-    /// Read-write, root squashed (the default), admitting both addresses.
+    /// Every caller a writer (`writers=*`), admitting both addresses.
     rw: []const u8,
     /// Another export, a directory directly inside `rw`.
     nested: ?[]const u8 = null,
-    /// Read-only, holding a regular file.
+    /// No writers (read-only), holding a regular file.
     ro: ?[]const u8 = null,
-    /// Read-write with every caller squashed (`squash=all`).
-    all: ?[]const u8 = null,
+    /// UID lists: `writers=4242,readers=4243` (`lists.writer` and
+    /// `lists.reader`), both addresses; znfsd's alone.
+    lists: ?[]const u8 = null,
     /// Admitting the IPv4 address only.
     v4only: ?[]const u8 = null,
     /// Admitting neither address.
@@ -37,9 +38,13 @@ pub const Exports = struct {
 pub const Ports = struct {
     nfs: u16,
     mount: u16,
-    /// Null: no NLM to test (as when znfsd runs with `--no-portmap`).
-    nlm: ?u16 = null,
-    nsm: ?u16 = null,
+};
+
+/// The UIDs of the `lists` export's rule, and one in neither list.
+pub const lists = struct {
+    pub const writer: cl.Cred = .{ .uid = 4242, .gid = 4242 };
+    pub const reader: cl.Cred = .{ .uid = 4243, .gid = 4243 };
+    pub const other: cl.Cred = .{ .uid = 4244, .gid = 4244 };
 };
 
 pub const Env = struct {
@@ -52,14 +57,12 @@ pub const Env = struct {
     ports: Ports,
     exports: Exports,
     profile: Profile,
-    /// Whether the server acts as its callers (runs as root), so that
-    /// owners and squashing show.
-    root: bool,
+    /// Whether the server's own access is root's, so file modes never
+    /// refuse it (libnfsd in-process, run as root); znfsd refuses root.
+    server_root: bool = false,
     /// The credentials cases call with unless they choose others; the
     /// exports must be writable to them.
     cred: cl.Cred,
-    /// The UID squashed callers become, if known.
-    nobody: ?u32 = null,
     timeout_ms: u32 = 5000,
     /// The server's record timeout; null skips the case that waits it out.
     record_timeout_s: ?u32 = null,
@@ -84,12 +87,9 @@ pub const T = struct {
     /// Results and other allocations that last the case.
     arena: std.heap.ArenaAllocator,
     conns: std.ArrayList(*cl.Conn) = .empty,
-    /// Scratch directories to remove when the case ends: their parents
-    /// and names.
-    scratches: std.ArrayList(struct { parent: Fh, name: []const u8 }) = .empty,
-    /// NLM caller names to release with FREE_ALL when the case ends, so
-    /// no lock outlives its case.
-    lock_callers: std.ArrayList([]const u8) = .empty,
+    /// Scratch directories to remove when the case ends: their parents,
+    /// names, and who may remove them (null: `env.cred`).
+    scratches: std.ArrayList(struct { parent: Fh, name: []const u8, cred: ?cl.Cred = null }) = .empty,
     failure: ?[]u8 = null,
     skip_reason: []const u8 = "",
 
@@ -99,11 +99,9 @@ pub const T = struct {
 
     pub fn deinit(t: *T) void {
         for (t.conns.items) |c| c.deinit();
-        if (t.lock_callers.items.len > 0) t.releaseLocks();
         if (t.scratches.items.len > 0) t.cleanup();
         t.conns.deinit(t.gpa);
         t.scratches.deinit(t.gpa);
-        t.lock_callers.deinit(t.gpa);
         t.arena.deinit();
         if (t.failure) |f| t.gpa.free(f);
     }
@@ -138,9 +136,9 @@ pub const T = struct {
         });
     }
 
-    /// Skips unless the server acts as its callers.
-    pub fn needRoot(t: *T) !void {
-        if (!t.env.root) return t.skip("the server doesn't run as root, so owners don't show");
+    /// Skips if file modes don't refuse the server, as root's don't.
+    pub fn needModes(t: *T) !void {
+        if (t.env.server_root) return t.skip("the server runs as root, so file modes don't refuse it");
     }
 
     pub fn need(t: *T, v: anytype, why: []const u8) !@TypeOf(v.?) {
@@ -175,10 +173,6 @@ pub const T = struct {
         if (want != got) return t.fail("MOUNT status: want {s}, got {s}", .{ stName(cl.MountStatus, want), stName(cl.MountStatus, got) });
     }
 
-    pub fn expectNlm(t: *T, want: cl.NlmStat, got: cl.NlmStat) !void {
-        if (want != got) return t.fail("NLM status: want {s}, got {s}", .{ stName(cl.NlmStat, want), stName(cl.NlmStat, got) });
-    }
-
     pub fn writeTrace(t: *T, w: *Io.Writer) !void {
         for (t.conns.items) |c| {
             try w.print("  {s}:\n", .{c.label});
@@ -201,8 +195,6 @@ pub const T = struct {
         return switch (p) {
             .nfs => t.env.ports.nfs,
             .mount => t.env.ports.mount,
-            .nlm => t.env.ports.nlm orelse t.skip("no NLM port (the server runs without a portmapper)"),
-            .nsm => t.env.ports.nsm orelse t.skip("no NSM port (the server runs without a portmapper)"),
         };
     }
 
@@ -232,6 +224,10 @@ pub const T = struct {
         return .{ .t = t, .c = try t.conn(.mount) };
     }
 
+    pub fn mountAs(t: *T, cred: ?cl.Cred) !Mount {
+        return .{ .t = t, .c = try t.connAs(.mount, .v4, cred) };
+    }
+
     /// The root handle of `path`, which must mount.
     pub fn root(t: *T, path: []const u8) !Fh {
         const m = try t.mount();
@@ -256,44 +252,17 @@ pub const T = struct {
         return t.scratchIn(t.env.exports.rw);
     }
 
-    /// A caller name for NLM of the case's own, whose locks are released
-    /// when the case ends.
-    pub fn lockCaller(t: *T) ![]const u8 {
-        const name = try t.str("znfst-{s}", .{try t.unique()});
-        try t.lock_callers.append(t.gpa, name);
-        return name;
-    }
-
-    /// FREE_ALL of the case's caller names from both addresses, over
-    /// fresh connections. Failures are ignored.
-    fn releaseLocks(t: *T) void {
-        const port_number = t.env.ports.nlm orelse return;
-        for ([_]?net.IpAddress{ t.env.v4, t.env.v6 }) |maybe| {
-            var to = maybe orelse continue;
-            to.setPort(port_number);
-            const c = cl.Conn.connect(t.gpa, t.env.io, to, .nlm, t.env.cred, t.env.timeout_ms, "cleanup") catch continue;
-            defer c.deinit();
-            for (t.lock_callers.items) |name| {
-                var args: Args = .init(t.gpa);
-                defer args.deinit();
-                args.string(name) catch continue;
-                args.i32_(3) catch continue;
-                const r = c.callOf(.nlm, @backingInt(cl.NlmProc.free_all), args.bytes()) catch break;
-                r.deinit();
-            }
-        }
-    }
-
     /// Removes the scratch directories over a fresh connection, as the
     /// case's own may be broken. Failures are ignored.
     fn cleanup(t: *T) void {
         const to = t.addr(.v4, t.env.ports.nfs) catch return;
-        const c = cl.Conn.connect(t.gpa, t.env.io, to, .nfs, t.env.cred, t.env.timeout_ms, "cleanup") catch return;
-        defer c.deinit();
         var sub: T = .init(t.env, t.name);
         defer sub.arena.deinit();
-        const n: Nfs = .{ .t = &sub, .c = c };
-        for (t.scratches.items) |s| removeTree(n, s.parent, s.name, 0);
+        for (t.scratches.items) |s| {
+            const c = cl.Conn.connect(t.gpa, t.env.io, to, .nfs, s.cred orelse t.env.cred, t.env.timeout_ms, "cleanup") catch return;
+            defer c.deinit();
+            removeTree(.{ .t = &sub, .c = c }, s.parent, s.name, 0);
+        }
     }
 };
 
@@ -739,87 +708,3 @@ pub const Mount = struct {
         return out.items;
     }
 };
-
-// ---------------------------------------------------------------- NLM
-
-pub const Nlm = struct {
-    t: *T,
-    c: *cl.Conn,
-
-    pub fn call(l: Nlm, proc: cl.NlmProc, args: []const u8) ![]const u8 {
-        const r = try l.c.callOf(.nlm, @backingInt(proc), args);
-        defer r.deinit();
-        if (r.outcome != .success) return l.t.fail("NLM {t}: RPC {any}", .{ proc, r.outcome });
-        return l.t.a().dupe(u8, r.results);
-    }
-
-    /// nlm4_res: the cookie must come back.
-    fn res(l: Nlm, proc: cl.NlmProc, cookie: []const u8, results: []const u8) !cl.NlmStat {
-        var d: Decoder = .init(results);
-        const back = d.opaque_(1024) catch return l.t.fail("NLM {t}: no cookie", .{proc});
-        try l.t.expect(std.mem.eql(u8, back, cookie), "NLM {t}: cookie {x}, sent {x}", .{ proc, back, cookie });
-        return @fromBackingInt(@intCast(d.u32_() catch return l.t.fail("NLM {t}: no status", .{proc})));
-    }
-
-    pub fn lock(l: Nlm, lk: cl.Lock, o: struct { block: bool = false, exclusive: bool = true, reclaim: bool = false, proc: cl.NlmProc = .lock }) !cl.NlmStat {
-        var a: Args = .init(l.t.a());
-        const cookie = try l.t.unique();
-        try a.opaque_(cookie);
-        try a.boolean(o.block);
-        try a.boolean(o.exclusive);
-        try lk.encode(&a);
-        try a.boolean(o.reclaim);
-        try a.i32_(1); // our NSM state
-        return l.res(o.proc, cookie, try l.call(o.proc, a.bytes()));
-    }
-
-    pub fn unlock(l: Nlm, lk: cl.Lock) !cl.NlmStat {
-        var a: Args = .init(l.t.a());
-        const cookie = try l.t.unique();
-        try a.opaque_(cookie);
-        try lk.encode(&a);
-        return l.res(.unlock, cookie, try l.call(.unlock, a.bytes()));
-    }
-
-    pub fn cancel(l: Nlm, lk: cl.Lock, exclusive: bool) !cl.NlmStat {
-        var a: Args = .init(l.t.a());
-        const cookie = try l.t.unique();
-        try a.opaque_(cookie);
-        try a.boolean(true);
-        try a.boolean(exclusive);
-        try lk.encode(&a);
-        return l.res(.cancel, cookie, try l.call(.cancel, a.bytes()));
-    }
-
-    pub fn @"test"(l: Nlm, lk: cl.Lock, exclusive: bool) !struct { stat: cl.NlmStat, holder: ?cl.Holder = null } {
-        var a: Args = .init(l.t.a());
-        const cookie = try l.t.unique();
-        try a.opaque_(cookie);
-        try a.boolean(exclusive);
-        try lk.encode(&a);
-        var d: Decoder = .init(try l.call(.@"test", a.bytes()));
-        const back = d.opaque_(1024) catch return l.t.fail("TEST: no cookie", .{});
-        try l.t.expect(std.mem.eql(u8, back, cookie), "TEST: cookie changed", .{});
-        const stat: cl.NlmStat = @fromBackingInt(@intCast(d.u32_() catch return l.t.fail("TEST: no status", .{})));
-        if (stat != .denied) return .{ .stat = stat };
-        const h: cl.Holder = .{
-            .exclusive = d.boolean() catch return l.t.fail("TEST: bad holder", .{}),
-            .svid = d.i32_() catch return l.t.fail("TEST: bad holder", .{}),
-            .oh = d.opaque_(1024) catch return l.t.fail("TEST: bad holder", .{}),
-            .offset = d.u64_() catch return l.t.fail("TEST: bad holder", .{}),
-            .len = d.u64_() catch return l.t.fail("TEST: bad holder", .{}),
-        };
-        return .{ .stat = stat, .holder = h };
-    }
-
-    pub fn freeAll(l: Nlm, name: []const u8) !void {
-        var a: Args = .init(l.t.a());
-        try a.string(name);
-        try a.i32_(3);
-        _ = try l.call(.free_all, a.bytes());
-    }
-};
-
-pub fn nlm(t: *T, family: Family) !Nlm {
-    return .{ .t = t, .c = try t.connAs(.nlm, family, t.env.cred) };
-}

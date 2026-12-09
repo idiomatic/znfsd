@@ -1,7 +1,7 @@
 //! znfst's self-tests, run by `zig build test`: its encoders and parsers,
-//! and every suite against libnfsd served in-process, NFS, MOUNT, NLM, and
-//! NSM on one port, with the record timeout shortened to a second so the
-//! half-sent record's case runs too.
+//! and every suite against libnfsd served in-process, NFS and MOUNT on one
+//! port, with the record timeout shortened to a second so the half-sent
+//! record's case runs too.
 //!
 //! This module alone sees libnfsd whole: `znfst` gets only the wire
 //! module, and here `wire` is libnfsd itself, whose `xdr` and `rpc` are
@@ -34,7 +34,7 @@ test "every suite against libnfsd in-process" {
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "rw/outer/nested", "ro", "all", "v4only", "hidden" }) |p| try tmp.dir.createDirPath(io, p);
+    for ([_][]const u8{ "rw/outer/nested", "ro", "lists", "v4only", "hidden" }) |p| try tmp.dir.createDirPath(io, p);
     try tmp.dir.writeFile(io, .{ .sub_path = "ro/file", .data = "read-only\n" });
     var buf: [libnfsd.sys.max_path]u8 = undefined;
     const base = try arena.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
@@ -46,27 +46,25 @@ test "every suite against libnfsd in-process" {
     const rw = try path(arena, base, "rw");
     const nested = try path(arena, base, "rw/outer/nested");
     const ro = try path(arena, base, "ro");
-    const all = try path(arena, base, "all");
+    const lists = try path(arena, base, "lists");
     const v4only = try path(arena, base, "v4only");
     const hidden = try path(arena, base, "hidden");
-    const root = std.c.geteuid() == 0;
-    if (root) for ([_][]const u8{ rw, try path(arena, base, "rw/outer"), nested, all, v4only, hidden }) |p| {
-        try testing.expectEqual(0, std.c.chmod(try arena.dupeSentinel(u8, p, 0), 0o777));
-    };
 
     const v4: exports.Client = try .parse("127.0.0.1");
     const v6: exports.Client = try .parse("::1");
+    const all: exports.Options = .{ .writers = .all };
+    const listed: exports.Options = .{ .writers = .{ .list = &.{h.lists.writer.uid} }, .readers = .{ .list = &.{h.lists.reader.uid} } };
     const rules = [_]exports.Rule{
-        .{ .path = rw, .client = v4, .options = .{} },
-        .{ .path = rw, .client = v6, .options = .{} },
-        .{ .path = nested, .client = v4, .options = .{} },
-        .{ .path = nested, .client = v6, .options = .{} },
-        .{ .path = ro, .client = v4, .options = .{ .read_only = true } },
-        .{ .path = ro, .client = v6, .options = .{ .read_only = true } },
-        .{ .path = all, .client = v4, .options = .{ .squash = .all } },
-        .{ .path = all, .client = v6, .options = .{ .squash = .all } },
-        .{ .path = v4only, .client = v4, .options = .{} },
-        .{ .path = hidden, .client = try .parse("192.0.2.1"), .options = .{} },
+        .{ .path = rw, .client = v4, .options = all },
+        .{ .path = rw, .client = v6, .options = all },
+        .{ .path = nested, .client = v4, .options = all },
+        .{ .path = nested, .client = v6, .options = all },
+        .{ .path = ro, .client = v4, .options = .{} },
+        .{ .path = ro, .client = v6, .options = .{} },
+        .{ .path = lists, .client = v4, .options = listed },
+        .{ .path = lists, .client = v6, .options = listed },
+        .{ .path = v4only, .client = v4, .options = all },
+        .{ .path = hidden, .client = try .parse("192.0.2.1"), .options = all },
     };
     const table: exports.Table = .{ .rules = &rules };
     var files: libnfsd.files.Files = .init(gpa);
@@ -74,14 +72,7 @@ test "every suite against libnfsd in-process" {
     var mount: libnfsd.mount.Mount = .init(gpa, &table, &files);
     defer mount.deinit();
     var nfs: libnfsd.nfs.Nfs = .init(gpa, &table, &files, "znfst-in".*);
-    var locks: libnfsd.locks.Locks = .init(gpa);
-    defer locks.deinit();
-    var status: libnfsd.nsm.Nsm = .init(gpa, 1);
-    defer status.deinit();
-    var nlm: libnfsd.nlm.Nlm = .init(gpa, &nfs, &locks, &status);
-    defer nlm.deinit(io);
-    status.rebooted = nlm.rebooted();
-    const programs = [_]libnfsd.server.Program{ mount.program(), nfs.program(), nlm.program(), status.program() };
+    const programs = [_]libnfsd.server.Program{ mount.program(), nfs.program() };
 
     // Every program on one port, IPv4 and, where the host has it, IPv6.
     var listener4 = try (net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
@@ -104,12 +95,12 @@ test "every suite against libnfsd in-process" {
         .io = io,
         .v4 = .{ .ip4 = .loopback(0) },
         .v6 = if (listener6 != null) .{ .ip6 = .loopback(0) } else null,
-        .ports = .{ .nfs = port, .mount = port, .nlm = port, .nsm = port },
-        .exports = .{ .rw = rw, .nested = nested, .ro = ro, .all = all, .v4only = v4only, .hidden = hidden },
+        .ports = .{ .nfs = port, .mount = port },
+        .exports = .{ .rw = rw, .nested = nested, .ro = ro, .lists = lists, .v4only = v4only, .hidden = hidden },
         .profile = .znfsd,
-        .root = root,
-        .cred = if (root) .{ .uid = 4242, .gid = 4242 } else .{ .uid = std.c.getuid(), .gid = std.c.getgid() },
-        .nobody = if (root) (if (std.c.getpwnam("nobody")) |pw| pw.uid else null) else null,
+        // In-process, as root, libnfsd's access is root's.
+        .server_root = std.c.geteuid() == 0,
+        .cred = .{ .uid = std.c.getuid(), .gid = std.c.getgid() },
         .record_timeout_s = 1,
     };
 

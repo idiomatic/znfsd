@@ -1,5 +1,5 @@
 //! znfst's client: ONC RPC over TCP (record marking) and UDP, AUTH_SYS,
-//! and the arguments and results of NFS v3, MOUNT v3, NLM v4, and NSM v1.
+//! and the arguments and results of NFS v3 and MOUNT v3.
 //!
 //! It shares only XDR and RPC with the server (`wire`, libnfsd's
 //! [wire.zig](../../src/libnfsd/wire.zig)); the programs' numbers and
@@ -19,22 +19,24 @@ pub const Decoder = xdr.Decoder;
 
 // ---------------------------------------------------------------- constants
 
-/// Program numbers and versions (RFC 1813, appendix I; the Open Group's
-/// XNFS for NLM v4 and NSM).
+/// Program numbers and versions (RFC 1813, appendix I).
 pub const Program = enum(u32) {
     nfs = 100003,
     mount = 100005,
-    nlm = 100021,
-    nsm = 100024,
 
     pub fn version(p: Program) u32 {
         return switch (p) {
             .nfs => 3,
             .mount => 3,
-            .nlm => 4,
-            .nsm => 1,
         };
     }
+};
+
+/// NLM v4 and NSM v1 (the Open Group's XNFS), which znfsd doesn't serve:
+/// program numbers and versions, for calls that must find neither.
+pub const lock_programs = [_]struct { name: []const u8, prog: u32, vers: u32 }{
+    .{ .name = "NLM", .prog = 100021, .vers = 4 },
+    .{ .name = "NSM", .prog = 100024, .vers = 1 },
 };
 
 /// NFS v3 procedures (RFC 1813, section 3).
@@ -138,36 +140,6 @@ pub const MountStatus = enum(u32) {
 };
 /// MNTPATHLEN.
 pub const mnt_path_len = 1024;
-
-/// NLM v4 procedures and nlm4_stats.
-pub const NlmProc = enum(u32) {
-    null = 0,
-    @"test" = 1,
-    lock = 2,
-    cancel = 3,
-    unlock = 4,
-    granted = 5,
-    share = 20,
-    unshare = 21,
-    nm_lock = 22,
-    free_all = 23,
-};
-pub const NlmStat = enum(u32) {
-    granted = 0,
-    denied = 1,
-    denied_nolocks = 2,
-    blocked = 3,
-    denied_grace_period = 4,
-    deadlck = 5,
-    rofs = 6,
-    stale_fh = 7,
-    fbig = 8,
-    failed = 9,
-    _,
-};
-
-/// NSM v1 procedures; res_stat is 0 (STAT_SUCC) or 1 (STAT_FAIL).
-pub const NsmProc = enum(u32) { null = 0, stat = 1, mon = 2, unmon = 3, unmon_all = 4, simu_crash = 5, notify = 6 };
 
 /// The name of `v` in `E`, or its number.
 pub fn name(comptime E: type, v: u32, buf: []u8) []const u8 {
@@ -741,29 +713,6 @@ pub fn dirop(a: *Args, dir: Fh, n: []const u8) !void {
     try a.opaque_(dir.slice());
     try a.string(n);
 }
-
-// ---------------------------------------------------------------- NLM
-
-pub const Lock = struct {
-    caller: []const u8,
-    fh: []const u8,
-    oh: []const u8,
-    svid: i32,
-    offset: u64 = 0,
-    len: u64 = 0,
-
-    pub fn encode(l: Lock, a: *Args) !void {
-        try a.string(l.caller);
-        try a.opaque_(l.fh);
-        try a.opaque_(l.oh);
-        try a.i32_(l.svid);
-        try a.u64_(l.offset);
-        try a.u64_(l.len);
-    }
-};
-
-/// nlm4_holder, from a TEST that was denied.
-pub const Holder = struct { exclusive: bool, svid: i32, oh: []const u8, offset: u64, len: u64 };
 
 // ---------------------------------------------------------------- tests
 
