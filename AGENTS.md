@@ -57,17 +57,17 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Limit:** UID lists trust AUTH_SYS, so a host the rule admits can claim a writer's UID; the host rule is the boundary, as for every NFS v3 server with AUTH_SYS
 
 ### Exports
-* **Exports:** on `serve`'s command line only, `PATH[:OPTIONS[:CLIENTS]]` (`\:` escapes `:` in PATH; lists comma-separated; CLIENTS defaults to `*`), with `--group GROUP:CLIENT,...` (repeatable, merging by name); nothing stored, so changing them means restarting, which costs clients a pause (§9)
-* **Checks:** PATH must exist and is made canonical; a second rule for one path and canonical CLIENT key, an unknown `@GROUP`, and host and `*.domain` CLIENTs exit 2, naming the argument (and the earlier one, for a repeat); a group may hold groups, resolved transitively, and a cycle of them exits 2, naming the groups in it
+* **Exports:** on `serve`'s command line only, `PATH[:OPTIONS[:CLIENTS]]` (`\:` escapes `:` in PATH; lists comma-separated; CLIENTS defaults to `*`); nothing stored, so changing them means restarting, which costs clients a pause (§9)
+* **Checks:** PATH must exist and is made canonical; a CLIENT that isn't a CIDR, an address, or `*`, and a second rule for one path and canonical CLIENT key, exit 2, naming the argument (and the earlier one, for a repeat)
 * **No exports:** `serve` given none runs, logging that it exports nothing, and answers every MNT ACCES, as every host is a stranger
 * **Export options:** always sync, crossmnt, no subtree check, AUTH_SYS (and AUTH_NONE, as `nobody`)
 * **Strangers** (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
 * **MNT:** the path's links resolved first, ACCES unless the result lies inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
-* **MOUNT versions:** 1 to 3; MNT in version 3 only, versions 1 and 2 answering it NOTSUPP
+* **MOUNT versions:** 3 only, the only one registered with the portmapper; calls in any other version answer PROG_MISMATCH (low 3, high 3), as NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I)
+* **Limit:** macOS's `showmount` asks version 1 unless given `-3` (its manual, macOS 27.2), so there it's `showmount -3 -e`; whether macOS's automounter (`/net`) asks version 1 is unknown
 * **`..` at an export root:** LOOKUP answers the root itself, so no name leads above an export
 * **MOUNT EXPORT and DUMP:** only the caller's: exports admitting it, each with its rule's client, and its own mount records
-* **Rule matching:** the most specific CLIENT wins, whole, without merging: host, longest CIDR, longest `*.domain`, `@GROUP` (matching through the groups it holds), `*`; CLIENT keys canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one, as are `10.0.0.1/8` and `10.0.0.0/8`
-* **Host and `*.domain` CLIENTs:** refused, as no caller has a name until name matching is built ([DEVELOPMENT.md](DEVELOPMENT.md#to-do))
+* **Rule matching:** the most specific CLIENT wins, whole, without merging: the longest CIDR (an address being a /32 or /128), then `*`; CLIENT keys canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one, as are `10.0.0.1/8` and `10.0.0.0/8`
 * **Nested exports:** a path's export is the longest exported path holding it; another spelling of an export root (case-insensitive file systems) reaches it only under its own rules (§5)
 * **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * **Paths from clients or handles:** reached through descriptors following no symbolic link in any component, so none reaches outside its export (§5)
@@ -121,7 +121,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0 once they've unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
-* **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; a bad value (a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, a cycle of groups, `--run-as` naming no user, or another user without root, a user name no user has) exits 2 naming it, without the synopsis
+* **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; a bad value (a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` naming no user, or another user without root, a user name no user has) exits 2 naming it, without the synopsis
 
 ## Usage
 
@@ -130,19 +130,18 @@ znfsd --version | --help
 znfsd [--bind ADDR ...]
     serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
           [--run-as USER]
-          [--group GROUP:CLIENT[,CLIENT ...] ...]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
-CLIENT   CIDR | @GROUP | *                   # host and *.domain: to do
+CLIENT   CIDR | *                            # an address: a /32 or /128
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
 ID       UID | user name
 ```
 
 ## Status
-* **Status:** built, save host-name matching ([DEVELOPMENT.md](DEVELOPMENT.md#to-do)); results in [ARCHITECTURE.md](ARCHITECTURE.md) §15
+* **Status:** built; results in [ARCHITECTURE.md](ARCHITECTURE.md) §15
 * **Deferred, supported by design:** NFS v4.0, v4.1, and v4.2 (whose locking is in the protocol); pluggable file-system backends in libnfsd, the local file system being one
-* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, and `ro` and `rw`; see [CHANGELOG.md](CHANGELOG.md)
+* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, `--group` and `@GROUP` clients, host and `*.domain` clients, and MOUNT versions 1 and 2; see [CHANGELOG.md](CHANGELOG.md)
 * **Unresolved:** none
