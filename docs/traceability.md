@@ -2,16 +2,16 @@
 
 Each claim in [AGENTS.md](../AGENTS.md), split from its bullet, with the code that implements it and what checks it. Traced at `6781d59` plus the commits that added this file (2026-12-08); [DEVELOPMENT.md](../DEVELOPMENT.md#traceability-findings) holds the findings, and says how to update this file.
 
-Code is cited by file and symbol, tests by file and name (`zig build test -Dtest-filter=NAME` runs one), [znfst](../test/torture/README.md) cases by name, and [interop](../test/interop/README.md) groups by name; symbols and names survive edits that line numbers don't.
+Code is cited by file and symbol, tests by file and name (`zig build test -Dtest-filter=NAME` runs one; [process] tests run the built `znfsd` as a process, [test/process/](../test/process/README.md)), [znfst](../test/torture/README.md) cases by name, and [interop](../test/interop/README.md) groups by name; symbols and names survive edits that line numbers don't.
 
-**Status:** `tested`, an automated test checks it (unit, znfst, or interop); `routine`, only a by-hand routine in [DEVELOPMENT.md](../DEVELOPMENT.md#routine) checks it; `partial`, part of the claim is checked, the note says which isn't; `untested`, built but nothing checks it; `missing`, not built; `n/a`, a rule for agents or docs, not code.
+**Status:** `tested`, an automated test checks it (unit, process, znfst, or interop); `routine`, only a by-hand routine in [DEVELOPMENT.md](../DEVELOPMENT.md#routine) checks it; `partial`, part of the claim is checked, the note says which isn't; `untested`, built but nothing checks it; `missing`, not built; `n/a`, a rule for agents or docs, not code.
 
 | Status | Claims |
 | --- | ---: |
-| tested | 133 |
-| routine | 6 |
-| partial | 25 |
-| untested | 11 |
+| tested | 144 |
+| routine | 5 |
+| partial | 20 |
+| untested | 7 |
 | missing | 2 |
 | n/a | 13 |
 
@@ -41,12 +41,13 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | No task started while acting (asserted) | `assert(sys.actingAsServer())` in [server], [nsm], [nlm], [volumes] | Debug tests as root on Linux (CI) | tested |
 | Canceled tasks allocate and start tasks blocked, and pass `Canceled` on | [uncancelable] | the `Swallowing` tests in [server], [service], [nsm], [nlm], [control], [daemon] | tested |
 | Layering, tests' imports included | [layering] | [layering] "modules depend one way…", "a new edge, a cycle, and an unlisted file are caught" | tested |
-| Entry points (`build`, `test`, `torture`, `locktest`, `perf`, `crash`, `interop`, `check`) | [build.zig] | CI runs `test`, `check`, `build`, `torture`, `interop` | partial: `locktest`, `perf`, `crash` only by `check` |
+| Entry points (`build`, `test`, `process`, `process-build`, `torture`, `locktest`, `perf`, `crash`, `interop`, `check`) | [build.zig] | CI runs `test` (the process tests included), `check`, `build`, `torture`, `interop` | partial: `locktest`, `perf`, `crash` only by `check` |
 | `check`: macOS and Linux (musl, glibc), x86_64 and aarch64 | [build.zig] `check` | `zig build check` | tested |
 | znfst sees libnfsd only through `wire.zig` | [build.zig] (znfst's modules) | compile | tested |
 | znfst cases cite a line or section | [torture-main] | [torture-main] "every case has a unique name … and a spec" | tested |
 | `--target` requires `--profile` | [torture-main] `parseArgs` | | untested |
 | Open findings XFAIL; XPASS fails the run | [torture-main]; [known] | [selftest] "every expected failure names a case" | partial: XPASS failing the run unchecked |
+| Process tests: the built znfsd unprivileged, OS-chosen loopback ports, `--no-portmap`, a `/tmp` run directory; never the fixed ports nor a portmapper; every daemon stopped and reaped | [process] `Daemon`, `sparePort`, `forkExec` | `zig build test`; 8 runs at once, 3 rounds on macOS and 6 in Linux as a user and as root, by hand (2026-12-08) | tested |
 | interop: root on Linux, namespace, `znfsd portmap`, timeouts | [interop] | CI Fedora and Alpine; Interoperability routine | tested |
 | Kernel groups skip, or fail with `INTEROP_REQUIRE_KERNEL=1` | [interop] | CI (required) | tested |
 | CI: Fedora, Alpine (x86_64, aarch64) as root; macOS; fuzzing 100K and 20M weekly, 5 h | [ci] | CI | tested |
@@ -65,12 +66,12 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Any port collision fails | [service] `listen`, `inUse` | [service] "a port taken, over UDP or TCP, fails the start, naming it" | tested |
 | Any registration collision fails | [service] `register` | [service] "register with an existing portmapper, serve, and unregister" | tested |
 | `serve` registers at `127.0.0.1:111`, waking macOS's `rpcbind` | [service] `probe`; [portmap] `wakeMacos` | Interoperability routine (macOS host) | routine |
-| No portmapper: fails, naming `rpcbind`, `znfsd portmap`, `--no-portmap` | [service] `run`; [daemon] `serve` | [service] "no portmapper fails, as root too, unless off" | partial: the daemon's message unchecked |
+| No portmapper: fails, naming `rpcbind`, `znfsd portmap`, `--no-portmap` | [service] `run`; [daemon] `serve` | [service] "no portmapper fails, as root too, unless off"; [process] "serve with no portmapper fails, naming rpcbind, znfsd portmap, and --no-portmap" (Linux only) | tested |
 | `serve` never serves a portmapper | [daemon] `serve` | | tested by construction: no portmap program registered |
 | As root, registers from a reserved port (512–1023) kept until unregistering | [service] `openRegistrar`; [portmap] `Client.initReserved` | [service] "register with an existing portmapper…" (owner, as root in CI) | tested |
-| `--no-portmap`: no registration; NLM and NSM off; monitored hosts kept for the next start with them | [daemon] `serve` (`locking`) | [daemon] tests run `--no-portmap`; hosts kept checked by hand (2026-12-08, a real `serve` and `stop`) | partial: NLM and NSM being off, and hosts kept, unasserted by a test |
+| `--no-portmap`: no registration; NLM and NSM off; monitored hosts kept for the next start with them | [daemon] `serve` (`locking`) | [process] "--no-portmap serves no NLM or NSM, keeps monitored hosts, and advances the state to the next odd number" | tested |
 | `portmap`: v2 on UDP and TCP at each `--bind`, port 111 unless `--port` | [portmapper] `start`; [service] `Portmapper.bind`; [cli] `parsePortmap` | [cli] "portmap takes global binds and --run-as, and --port"; [service] "a portmapper of its own serves UDP and TCP" | tested |
-| `portmap` until SIGINT or SIGTERM, exit 0 | [portmapper] `run` | interop (stops it) | routine |
+| `portmap` until SIGINT or SIGTERM, exit 0 | [portmapper] `run` | [process] "portmap ends with exit 0 on SIGINT and SIGTERM" | tested |
 | `portmap --run-as` drops root once bound, gives nothing | [portmapper] `start`; [daemon] `become` | | untested: needs root and a user |
 | `portmap` exits 1 where one answers, or a port is taken | [portmapper] `start` | [portmapper] "portmap refuses to start where a portmapper answers" | partial: a taken port unchecked here (see [service]'s) |
 | Table: SET and UNSET only from loopback | [portmap] `Owner.of`, `isLocal` | [portmap] "only local callers change the table…" | tested |
@@ -130,7 +131,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | --- | --- | --- | --- |
 | UNSTABLE writes by COMMIT, others before the reply | [nfs] `write`, `commit` | znfst `nfs.write-stable`, `nfs.write-unstable-commit`; [nfs] "SETATTR and COMMIT sync a program while it runs" | partial: FILE_SYNC's `fsync` not seen by a sync log |
 | WRITE's wcc has no pre-op attributes | [nfs] `write` | [nfs] "WRITE replies carry post-op attributes but no pre-op ones…"; znfst `nfs.write-no-pre-op` | tested |
-| Write verifier: the start time | [nfs] `startVerifier`, called by [daemon] `serve` | [nfs] "the start verifier is the real clock's time" | partial: `serve`'s use untested |
+| Write verifier: the start time | [nfs] `startVerifier`, called by [daemon] `serve` | [nfs] "the start verifier is the real clock's time"; [process] "the write verifier is constant within a run and changes at each start" | tested |
 | Directory changes synced before the reply, both of RENAME's | [nfs] `synced`, `sync`; [sys] `syncDir` | [nfs] "directory changes reach stable storage before their replies" | tested |
 | A failed sync answers IO | [nfs] `sync` | | untested: no test makes a sync fail |
 | New files and directories synced; retransmitted EXCLUSIVE CREATE syncs again | [nfs] `createNew`, `createExclusive`, `mkdir` | [nfs] "directory changes reach stable storage…"; znfst `nfs.create-exclusive` | tested |
@@ -170,7 +171,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | SM_NOTIFY's name: case, first label, address literals | [nsm] `sameHost` | [nsm] "names of one host" | tested |
 | An address with one monitored name releases it | [nsm] `handleCall` (`.notify`) | [nlm] "a restart notice from an address with one monitored name releases it…" | tested |
 | SM_MON answers `stat_fail`, SM_UNMON changes nothing | [nsm] `handleCall` | znfst `nsm.mon-refused` | partial: SM_UNMON unchecked |
-| Restart: the next odd state number | [nsm] `nextState`; [state] `advance` | [nsm] "state numbers stay odd"; [state] "the state number advances at each start…" | tested |
+| Restart: the next odd state number | [nsm] `nextState`; [state] `advance` | [nsm] "state numbers stay odd"; [state] "the state number advances at each start…"; [process] "--no-portmap serves no NLM or NSM…" | tested |
 | SM_NOTIFY once bound and registered, 64 at once, five rounds 2 s apart | [daemon] `notifyRestart`, `Started`; [nsm] `notify` | [nsm] "silent hosts are told of a restart at once…"; Interoperability routine (recovery) | partial: the rounds and their spacing unchecked |
 | Grace: reclaims only, ~90 s after the first round, at most 150 s | [nlm] `startGrace`, `noticesSent`, `inGrace` | [nlm] "the grace period lasts past the first round of notices, but only so long", "lock, test, block, unlock, and grace" | tested |
 | Grace only when hosts were monitored before the start | [daemon] `serve` (`recovering`) | | untested |
@@ -189,8 +190,8 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Past a lock limit `denied_nolocks`; counted after splitting and joining; undoing a grant never refused | [locks] `acquiredChange`, `splits`, `revoke` | [locks] "limits count what taking and releasing a range leaves"; [nlm] "limits refuse with denied_nolocks"; znfst `nlm.split` | partial: `revoke` past a limit unchecked |
 | Mount records: memory, canonical, a stranger's UMNT trims only | [mount] `mnt`, `forgetWhere`, `trimmedPath` | [mount] "a stranger's UMNT removes its record without resolving the path"; znfst `mount.umnt` | tested |
 | Mount records 256, 16384, last 2048 for under 16; SERVERFAULT past; restored exempt | [mount] `Mount.limits`, `add`, `restore` | [mount] "mount records are limited per address and in all"; [root] "defaults…" | tested |
-| TCP: 1024 connections, half the descriptor limit, 128 per address | [server] `Pool`, `descriptorCap`; [main] (raise limit) | [server] "connections from one address are capped…", "listeners sharing a pool share its connection cap"; [root] "defaults…" | partial: the descriptor cap unchecked |
-| Accepting backs off while descriptors run out | [server] `serveTcp` (`backoff`) | | untested |
+| TCP: 1024 connections, half the descriptor limit, 128 per address | [server] `Pool`, `descriptorCap`; [main] (raise limit) | [server] "connections from one address are capped…", "listeners sharing a pool share its connection cap"; [root] "defaults…"; [process] "connections are capped at half the descriptor limit…" | tested |
+| Accepting backs off while descriptors run out | [server] `serveTcp` (`backoff`) | [process] "accepting backs off while descriptors run out, and resumes once they free" | tested |
 | 16 calls per connection, replies by XID | [server] `ConnectionOptions.max_calls`, `answer` | [server] "a connection answers calls concurrently, replies matched by XID"; znfst `record.pipelined` | tested |
 | Timeouts: write 2 min, record 30 s, idle 6 min | [server] `ConnectionOptions` | [server] "a peer that stops reading replies is closed", "a record whose next bytes don't come is closed…", "an idle connection is closed"; [root] "defaults…"; znfst `record.half-sent` | tested |
 | Wire bounds: records, datagrams, AUTH_SYS, NLM and NSM names | [server]; [rpc] `AuthSys.decode`, `max_auth_bytes`; [nlm] `max_string`; [nsm] | [rpc] "AUTH_SYS round trip and limits", "record marking joins fragments and limits size"; znfst `rpc.auth-badcred`, `record.largest`, `record.oversize-announced` | partial: NLM and NSM name bounds by fuzzing only |
@@ -204,9 +205,9 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | --- | --- | --- | --- |
 | Exit 0, 1, 2; `stop`, `activity`, `help` take no arguments | [main] `runReporting`; [cli] `parseNoting` | [main] "failures exit 1, and usage errors 2…"; [cli] "commands taking no arguments refuse them…" | tested |
 | A usage error prints the command's synopsis, the globals', or the whole usage | [cli] `writeUsageError`, `writeSynopsis` | [cli] "commands taking no arguments refuse them, and usage errors show the command's synopsis"; [portmapper] "portmap's usage errors print its synopsis" | tested |
-| A bad value exits 2 without the synopsis | [daemon] `serve`, `parseBinds`; [portmapper] `start` | [portmapper] "portmap's usage errors print its synopsis" (`--bind hal`); [daemon] "ephemeral entries given twice stop serve, naming both" | partial: `--run-as` refusals unchecked |
+| A bad value exits 2 without the synopsis | [daemon] `serve`, `parseBinds`; [portmapper] `start` | [portmapper] "portmap's usage errors print its synopsis" (`--bind hal`); [daemon] "ephemeral entries given twice stop serve, naming both"; [process] "--run-as refusals exit 2, naming it, without the synopsis" (not root: needs root; as root: no such user) | tested |
 | `add` idempotent, merging; `set` replacing, exit 1 without a rule | [commands] `exportCommand` | [commands] "commands edit the file…", "export set replaces a rule's options, where add merges them" | tested |
-| `export add` and `set` need PATH to exist | [commands] `exportPath` | | untested |
+| `export add` and `set` need PATH to exist | [commands] `exportPath` | [process] "export add and set through the daemon need PATH to exist" | tested |
 | Commands through the socket when the daemon runs, else the file | [main] `run`; [daemon] `command` | [main] "--socket none reaches no daemon, and commands edit the config file"; interop `export-add-through-daemon` | tested |
 | `lock` and `mount` need the daemon | [main] `run` | [main] "without the daemon, lock and mount lists are empty and their del fails" | tested |
 | `del HOST` drops the monitor; `mount del HOST PATH` only once idle | [daemon] `mountCommand`, `lockCommand`, `idle` | [daemon] "lock del releases a host's locks…", "mount list and del act on this run's records…" | tested |
@@ -218,11 +219,11 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Limit: a stored entry taking an ephemeral key is left out until restart | [daemon] `build` | [daemon] "a stored entry given an ephemeral one's key later is left out until serve restarts" | tested |
 | `--run-as`: drops root after binding; maps off | [daemon] `Drop`, `become`, `Started` | Interoperability routine (`--run-as`, 0f1ba9f) | routine |
 | `--run-as`: hands over files and directories only holding znfsd's | [daemon] `Drop.giveFile`, `onlyOurs` | [daemon] "--run-as takes a directory holding the config file and its socket, and nothing else" | tested |
-| Control socket at `CONFIG.sock`, mode 0600, directory made | [control] `besideConfig`, `listen`; [daemon] `listen` | [main] "the control socket defaults to the config file's path plus .sock"; [control] "the socket is its owner's alone…" | partial: the directory's making unchecked |
+| Control socket at `CONFIG.sock`, mode 0600, directory made | [control] `besideConfig`, `listen`; [daemon] `listen` | [main] "the control socket defaults to the config file's path plus .sock"; [control] "the socket is its owner's alone…"; [process] "SIGINT, SIGTERM, and stop through the socket each end serve with exit 0" (its directory made) | tested |
 | Socket path at most 103 or 107 bytes, else exit 2 | [control] `max_path`; [main] `run` | [control] "paths too long for a socket address are refused"; [main] "a socket path too long is refused" | tested |
 | Requests at most 4096 words of 16 MiB | [control] `readRequest`, `readPart` | [control] "the socket is its owner's alone, and requests hold at most 4096 words" | tested |
 | Peers: only the daemon's user and root; commands trust only theirs | [control] `serve`, `peerUid`, `Trust` | [control] "commands trust only themselves, root, and sockets…", "each end of the control socket knows the other's user" | partial: refusing another user needs two users |
-| Claim before changing state; stale replaced under `SOCKET.lock` | [control] `listen`; [daemon] `serve` | [daemon] "a second serve leaves the running daemon's state alone"; [control] "listen replaces only a socket", "a stale socket is claimed under its lock…", "closing removes only the socket file bound" | tested |
+| Claim before changing state; stale replaced under `SOCKET.lock` | [control] `listen`; [daemon] `serve` | [daemon] "a second serve leaves the running daemon's state alone"; [control] "listen replaces only a socket", "a stale socket is claimed under its lock…", "closing removes only the socket file bound"; [process] "a second serve on a running daemon's socket exits 1…" | tested |
 | 5 s to send and 5 s to take the reply | [control] `default_deadline`, `watchdog` | [control] "send a command to a listening daemon" (a silent peer) | tested |
 | `--socket none`: commands edit the file; `stop`, `activity` fail | [main] `run` | [main] "--socket none reaches no daemon…" | tested |
 | `activity`: snapshot contents, `ephemeral` marks | [daemon] `writeSnapshot`; [activity] | [daemon] "a stored entry given an ephemeral one's key later…" (exports); [activity] "record calls, by procedure and client, newest first" | tested |
@@ -250,7 +251,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Hand edits never overwritten | [config] `Edit.commit` | [config] "an edit refuses to overwrite a change saved since it read the file" | tested |
 | Rereading on need, at most once a second, by identity | [daemon] `refresh`, `refreshAt`; [config] `identify` | [daemon] "hand edits apply when the rules are next needed…", "a hand edit applies as requests arrive…"; interop `hand-edit-applies`, `kernel-mount-rereads-hand-edit` | tested |
 | Bad file: each problem logged once per change; rules kept; commands refuse | [daemon] `rereadIfChanged`; [config] `readFrom` | [daemon] "hand edits apply…"; [commands] "a bad file is refused…"; interop `bad-edit-keeps-rules` | tested |
-| SIGHUP ignored | [daemon] `serve` (`sigwait` loop) | | untested |
+| SIGHUP ignored | [daemon] `serve` (`sigwait` loop) | [process] "SIGHUP is ignored, and a hand edit still applies by reread" | tested |
 | Limit: a save in the rename's instant is lost | | | n/a: a Limit |
 | State format: `state N`, `monitor NAME ADDRESS`, `%XX` | [state] `render`, `decode` | [state] "the state number advances…"; [fuzz] "fuzz state file" | tested |
 | State read once, at most 64 MiB; unknown lines refuse the start | [state] `open`, `max_size` | [state] "a state file past 64 MiB is refused, unread", "a state file znfsd didn't write is refused" | tested |
@@ -294,6 +295,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 [nsm]: ../src/libnfsd/nsm.zig
 [portmap]: ../src/libnfsd/portmap.zig
 [portmapper]: ../src/znfsd/portmapper.zig
+[process]: ../test/process/process.zig
 [quota]: ../src/libnfsd/quota.zig
 [root]: ../src/libnfsd/root.zig
 [rpc]: ../src/libnfsd/rpc.zig

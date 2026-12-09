@@ -124,6 +124,32 @@ fn guestTool(b: *std.Build, tool: @TypeOf(guest_tools[0]), target: std.Build.Res
     });
 }
 
+/// The process tests (test/process): the built znfsd, run unprivileged as
+/// processes of their own, calling it with znfst's client. `znfsd` is the
+/// binary they run; null for `check`, which only type-checks them.
+fn processTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, znfsd: ?std.Build.LazyPath, filters: []const []const u8) *std.Build.Step.Compile {
+    const options = b.addOptions();
+    if (znfsd) |path| options.addOptionPath("znfsd", path) else options.addOption([]const u8, "znfsd", "");
+    const client = b.createModule(.{
+        .root_source_file = b.path("test/torture/client.zig"),
+        .imports = &.{.{ .name = "wire", .module = b.createModule(.{ .root_source_file = b.path("src/libnfsd/wire.zig") }) }},
+    });
+    return b.addTest(.{
+        .name = "process-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/process/process.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "process_options", .module = options.createModule() },
+            },
+        }),
+        .filters = filters,
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -170,6 +196,17 @@ pub fn build(b: *std.Build) void {
     const guest_tests = b.addTest(.{ .root_module = guestModule(b, target, optimize), .filters = filters });
     test_step.dependOn(&b.addRunArtifact(guest_tests).step);
 
+    // The built znfsd as a process of its own: signals, restarts, the
+    // state file across them, and the descriptor limit.
+    const process_tests = processTests(b, target, optimize, main.znfsd.getEmittedBin(), filters);
+    const run_process = b.addRunArtifact(process_tests);
+    // It runs znfsd, which the test binary's hash doesn't cover whole.
+    run_process.has_side_effects = true;
+    test_step.dependOn(&run_process.step);
+    b.step("process", "Run the process tests: znfsd run unprivileged as processes of its own (test/process)").dependOn(&run_process.step);
+    // The test binary, for running in a container (ZNFSD names the znfsd).
+    b.step("process-build", "Install the process tests' binary as bin/process-test").dependOn(&b.addInstallArtifact(process_tests, .{}).step);
+
     // ARCHITECTURE.md's module dependencies, checked against the sources.
     const paths = b.addOptions();
     paths.addOptionPathUntracked("root", b.path("."));
@@ -199,6 +236,9 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&each.znfst.step);
         check_step.dependOn(&locker(b, b.resolveTargetQuery(query), optimize).step);
         for (guest_tools) |tool| check_step.dependOn(&guestTool(b, tool, b.resolveTargetQuery(query), optimize).step);
+        const process_check = processTests(b, b.resolveTargetQuery(query), optimize, null, &.{});
+        process_check.name = b.fmt("process-test-{s}", .{triple});
+        check_step.dependOn(&process_check.step);
         for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {
             check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
         }
