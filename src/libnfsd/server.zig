@@ -75,7 +75,7 @@ pub const Context = struct {
     io: Io,
     from: net.IpAddress,
     protocol: net.Protocol,
-    /// Told of every call answered, as for an activity monitor.
+    /// Told of every call answered.
     observer: ?*const Observer = null,
 };
 
@@ -209,11 +209,12 @@ fn encodeStatus(out: []u8, xid: u32, reply: rpc.Reply) []const u8 {
 
 /// Serves RPC over UDP on `socket` until canceled.
 pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socket: net.Socket, observer: ?*const Observer) Io.Cancelable!void {
-    const buf = allocUncancelable(io, gpa, u8, 2 * max_datagram) catch {
+    var unblocked: uncancelable.Allocator = .{ .io = io, .child = gpa };
+    const buf = unblocked.allocator().alloc(u8, 2 * max_datagram) catch {
         log.err("udp: out of memory", .{});
         return;
     };
-    defer freeUncancelable(io, gpa, buf);
+    defer unblocked.allocator().free(buf);
     const in = buf[0..max_datagram];
     const out = buf[max_datagram..];
     while (true) {
@@ -424,20 +425,27 @@ pub fn serveTcp(
         backoff = .zero;
         // Admitted before its task starts, so a flood starts none.
         const peer = peerOf(stream.socket.address);
-        pool.admit(io, gpa, peer) catch |err| {
-            stream.close(io);
-            switch (err) {
-                error.Canceled => return error.Canceled,
-                else => |e| throttled(.warn, "tcp: refusing {f}: {t}").log(io, .{ stream.socket.address, e }),
-            }
-            continue;
-        };
+        if (!try admit(io, gpa, pool, stream, peer)) continue;
         uncancelable.groupConcurrent(&connections, io, serveAdmitted, .{ io, gpa, programs, stream, options, peer }) catch |err| {
             pool.leave(io, peer);
             throttled(.warn, "tcp connection: {t}").log(io, .{err});
             stream.close(io);
         };
     }
+}
+
+/// Counts `stream` in `pool` as `peer`'s and returns true, else closes it,
+/// logging why, and returns false.
+fn admit(io: Io, gpa: std.mem.Allocator, pool: *Pool, stream: net.Stream, peer: ?Peer) Io.Cancelable!bool {
+    pool.admit(io, gpa, peer) catch |err| {
+        stream.close(io);
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => |e| throttled(.warn, "tcp: refusing {f}: {t}").log(io, .{ stream.socket.address, e }),
+        }
+        return false;
+    };
+    return true;
 }
 
 /// Record buffers up to this size outlive their calls, for the next, and
@@ -454,57 +462,16 @@ const Slot = struct {
     /// Bytes reserved from the pool.
     held: usize = 0,
 
-    // These allocate and free with cancelation blocked, lest the allocator
-    // swallow it (see `uncancelable`), as do a connection's slots and UDP's
-    // buffer (`allocUncancelable`), the tasks connections and calls run in
-    // (`uncancelable.groupConcurrent`), and handlers (`dispatch`).
-
-    /// Grows the record buffer to hold exactly `capacity` bytes, if smaller.
-    fn grow(slot: *Slot, io: Io, gpa: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!void {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
-        try slot.message.ensureTotalCapacityPrecise(gpa, capacity);
-    }
-
-    fn allocateReply(slot: *Slot, io: Io, gpa: std.mem.Allocator, size: usize) std.mem.Allocator.Error!void {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
-        slot.out = try gpa.alloc(u8, size);
-    }
-
     /// Frees the call's buffers but a small record buffer, and returns
     /// what they held to the pool.
     fn finish(slot: *Slot, io: Io, gpa: std.mem.Allocator, pool: *Pool, peer: ?Peer) void {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
         gpa.free(slot.out);
         slot.out = &.{};
         if (slot.message.capacity > kept_record) slot.message.clearAndFree(gpa);
         pool.release(io, peer, slot.held);
         slot.held = 0;
     }
-
-    /// Frees the small record buffer `finish` keeps.
-    fn free(slot: *Slot, io: Io, gpa: std.mem.Allocator) void {
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
-        slot.message.deinit(gpa);
-    }
 };
-
-/// `gpa.alloc` with cancelation blocked; see `Slot`.
-fn allocUncancelable(io: Io, gpa: std.mem.Allocator, comptime T: type, n: usize) std.mem.Allocator.Error![]T {
-    const protection = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(protection);
-    return gpa.alloc(T, n);
-}
-
-/// `gpa.free` with cancelation blocked; see `Slot`.
-fn freeUncancelable(io: Io, gpa: std.mem.Allocator, memory: anytype) void {
-    const protection = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(protection);
-    gpa.free(memory);
-}
 
 /// Pool bytes a record buffer of `capacity` holds.
 fn recordHeld(capacity: usize) usize {
@@ -534,6 +501,7 @@ const Reading = enum(u8) {
 /// One connection's state, shared by its reader and its calls.
 const Connection = struct {
     io: Io,
+    /// Allocates with cancelation blocked (`serveAdmitted`).
     gpa: std.mem.Allocator,
     programs: []const Program,
     options: ConnectionOptions,
@@ -592,7 +560,7 @@ const Connection = struct {
             try c.reserve(held - slot.held, slot.held);
             slot.held = held;
         }
-        try slot.grow(c.io, c.gpa, capacity);
+        try slot.message.ensureTotalCapacityPrecise(c.gpa, capacity);
     }
 
     /// Answers the call in `slot`, then frees the slot.
@@ -612,7 +580,7 @@ const Connection = struct {
             },
         };
         slot.held += room;
-        slot.allocateReply(c.io, c.gpa, room) catch {
+        slot.out = c.gpa.alloc(u8, room) catch {
             throttled(.warn, "tcp: out of memory").log(c.io, .{});
             return c.broken();
         };
@@ -628,6 +596,18 @@ const Connection = struct {
     /// A reply can't be sent, so stop reading calls too.
     fn broken(c: *Connection) void {
         c.stream.shutdown(c.io, .both) catch {};
+    }
+
+    /// Logs why the connection is closing, shutting it down too when a
+    /// reply stalled.
+    fn stale(c: *Connection, err: Stale) void {
+        switch (err) {
+            error.Idle, error.RecordStalled => throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err }),
+            error.ReplyStalled => {
+                throttled(.warn, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err });
+                c.broken();
+            },
+        }
     }
 
     /// Fails when the connection should be closed.
@@ -770,24 +750,18 @@ pub fn serveConnection(
     options: ConnectionOptions,
 ) Io.Cancelable!void {
     const peer = peerOf(stream.socket.address);
-    options.pool.admit(io, gpa, peer) catch |err| {
-        stream.close(io);
-        switch (err) {
-            error.Canceled => return error.Canceled,
-            else => |e| {
-                throttled(.warn, "tcp: refusing {f}: {t}").log(io, .{ stream.socket.address, e });
-                return;
-            },
-        }
-    };
+    if (!try admit(io, gpa, options.pool, stream, peer)) return;
     return serveAdmitted(io, gpa, programs, stream, options, peer);
 }
 
 /// Serves a connection `options.pool` admitted, counted among its open
-/// ones until it ends.
+/// ones until it ends. Its slots and their buffers are allocated with
+/// cancelation blocked, lest the allocator swallow it (`uncancelable`), as
+/// are its calls' tasks (`uncancelable.groupConcurrent`) and handlers
+/// (`dispatch`).
 fn serveAdmitted(
     io: Io,
-    gpa: std.mem.Allocator,
+    child_gpa: std.mem.Allocator,
     programs: []const Program,
     stream: net.Stream,
     options: ConnectionOptions,
@@ -795,14 +769,16 @@ fn serveAdmitted(
 ) Io.Cancelable!void {
     defer options.pool.leave(io, peer);
     defer stream.close(io);
-    const slots = allocUncancelable(io, gpa, Slot, @max(1, options.max_calls)) catch return;
+    var unblocked: uncancelable.Allocator = .{ .io = io, .child = child_gpa };
+    const gpa = unblocked.allocator();
+    const slots = gpa.alloc(Slot, @max(1, options.max_calls)) catch return;
     @memset(slots, .{});
     defer {
         for (slots) |*s| {
             s.finish(io, gpa, options.pool, peer);
-            s.free(io, gpa);
+            s.message.deinit(gpa);
         }
-        freeUncancelable(io, gpa, slots);
+        gpa.free(slots);
     }
     var read_buf: [16 * 1024]u8 = undefined;
     var write_buf: [16 * 1024]u8 = undefined;
@@ -827,13 +803,8 @@ fn serveAdmitted(
     while (true) {
         const slot = c.takeSlot() catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.Idle, error.RecordStalled => {
-                throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err });
-                break;
-            },
-            error.ReplyStalled => {
-                throttled(.warn, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, err });
-                c.broken();
+            error.Idle, error.RecordStalled, error.ReplyStalled => |e| {
+                c.stale(e);
                 break;
             },
         };
@@ -848,11 +819,7 @@ fn serveAdmitted(
             switch (cause) {
                 error.Canceled => return error.Canceled,
                 error.EndOfStream => {},
-                error.Idle, error.RecordStalled => throttled(.info, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, cause }),
-                error.ReplyStalled => {
-                    throttled(.warn, "tcp: {f}: {t}").log(c.io, .{ c.ctx.from, cause });
-                    c.broken();
-                },
+                error.Idle, error.RecordStalled, error.ReplyStalled => |e| c.stale(e),
                 else => throttled(.warn, "tcp read: {f}: {t}").log(c.io, .{ c.ctx.from, cause }),
             }
             break;
@@ -1037,15 +1004,9 @@ test "serve over UDP and TCP on loopback" {
 
     const stream = try tcp.socket.address.connect(io, .{ .mode = .stream });
     defer stream.close(io);
-    var write_buf: [128]u8 = undefined;
-    var writer = stream.writer(io, &write_buf);
-    try rpc.record.write(&writer.interface, call);
-    try writer.interface.flush();
-    var read_buf: [128]u8 = undefined;
-    var reader = stream.reader(io, &read_buf);
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(testing.allocator);
-    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+    try roundTrip(stream, call, &reply);
     try testing.expectEqualStrings("art\x00", reply.items[24..]);
 }
 
@@ -1365,27 +1326,44 @@ test "connections from one address are capped, IPv6 by /64" {
     }
 }
 
+/// A program whose procedure 1 waits up to `patience` for procedure 2 to
+/// open its gate, answering SYSTEM_ERR if it doesn't.
+const Gate = struct {
+    open: Io.Event = .unset,
+    patience: Io.Duration,
+
+    fn handle(ptr: *anyopaque, ctx: Context, call: rpc.Call, _: *Io.Writer) rpc.Reply {
+        const gate: *Gate = @ptrCast(@alignCast(ptr));
+        switch (call.proc) {
+            1 => gate.open.waitTimeout(ctx.io, .{ .duration = .{ .raw = gate.patience, .clock = .awake } }) catch return .system_err,
+            2 => gate.open.set(ctx.io),
+            else => return .proc_unavail,
+        }
+        return .success;
+    }
+
+    fn program(gate: *Gate) Program {
+        return .{ .prog = 400000, .low = 1, .high = 1, .ptr = gate, .handle = handle };
+    }
+
+    /// Sends procedure `proc`'s call, as XID 10 + `proc`.
+    fn send(w: *Io.Writer, proc: u32) !void {
+        var call_buf: [64]u8 = undefined;
+        var cw: Io.Writer = .fixed(&call_buf);
+        const call: rpc.Call = .{ .xid = 10 + proc, .prog = 400000, .vers = 1, .proc = proc, .cred = .none, .verf = .none, .args = &.{} };
+        try call.encode(.init(&cw));
+        try rpc.record.write(w, cw.buffered());
+        try w.flush();
+    }
+};
+
 test "calls from one address wait for its room, not others'" {
     const io = testing.io;
     // Procedure 1 waits briefly for procedure 2, which, from the same
     // address, can't run until 1 returns its buffers.
-    const Gate = struct {
-        open: Io.Event = .unset,
-
-        fn handle(ptr: *anyopaque, ctx: Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
-            _ = results;
-            const gate: *@This() = @ptrCast(@alignCast(ptr));
-            switch (call.proc) {
-                1 => gate.open.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch return .system_err,
-                2 => gate.open.set(ctx.io),
-                else => return .proc_unavail,
-            }
-            return .success;
-        }
-    };
     for ([_][]const u8{ "10.0.0.1", "10.0.0.2" }, [_]rpc.AcceptStat{ .system_err, .success }) |second, stat| {
-        var gate: Gate = .{};
-        const programs = [_]Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &gate, .handle = Gate.handle }};
+        var gate: Gate = .{ .patience = .fromMilliseconds(200) };
+        const programs = [_]Program{gate.program()};
         var pool: Pool = .{ .max_bytes_per_address = 4096 };
         const options: ConnectionOptions = .{ .max_record = 4096, .pool = &pool };
         var group: Io.Group = .init;
@@ -1417,22 +1395,8 @@ test "a connection answers calls concurrently, replies matched by XID" {
     const io = testing.io;
     // Procedure 1 waits for procedure 2, so answering one call at a time
     // would time out.
-    const Gate = struct {
-        open: Io.Event = .unset,
-
-        fn handle(ptr: *anyopaque, ctx: Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
-            _ = results;
-            const gate: *@This() = @ptrCast(@alignCast(ptr));
-            switch (call.proc) {
-                1 => gate.open.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return .system_err,
-                2 => gate.open.set(ctx.io),
-                else => return .proc_unavail,
-            }
-            return .success;
-        }
-    };
-    var gate: Gate = .{};
-    const programs = [_]Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &gate, .handle = Gate.handle }};
+    var gate: Gate = .{ .patience = .fromSeconds(5) };
+    const programs = [_]Program{gate.program()};
     const pair = try testPair();
     defer pair[1].close(io);
     var group: Io.Group = .init;
@@ -1441,14 +1405,7 @@ test "a connection answers calls concurrently, replies matched by XID" {
 
     var write_buf: [128]u8 = undefined;
     var writer = pair[1].writer(io, &write_buf);
-    for ([_]u32{ 1, 2 }) |proc| {
-        var call_buf: [64]u8 = undefined;
-        var w: Io.Writer = .fixed(&call_buf);
-        const call: rpc.Call = .{ .xid = 10 + proc, .prog = 400000, .vers = 1, .proc = proc, .cred = .none, .verf = .none, .args = &.{} };
-        try call.encode(.init(&w));
-        try rpc.record.write(&writer.interface, w.buffered());
-        try writer.interface.flush();
-    }
+    for ([_]u32{ 1, 2 }) |proc| try Gate.send(&writer.interface, proc);
     var read_buf: [128]u8 = undefined;
     var reader = pair[1].reader(io, &read_buf);
     var reply: std.ArrayList(u8) = .empty;
@@ -1481,16 +1438,10 @@ test "an idle connection holds no call buffers" {
     try testing.expect(counting.allocated_bytes - counting.freed_bytes < 64 * 1024);
 
     // A call takes buffers for its time only, but a small record buffer.
-    var write_buf: [128]u8 = undefined;
-    var writer = pair[1].writer(io, &write_buf);
     var call_buf: [64]u8 = undefined;
-    try rpc.record.write(&writer.interface, encodeCall(&call_buf, 400000, 1, 1, "art\x00"));
-    try writer.interface.flush();
-    var read_buf: [128]u8 = undefined;
-    var reader = pair[1].reader(io, &read_buf);
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(testing.allocator);
-    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+    try roundTrip(pair[1], encodeCall(&call_buf, 400000, 1, 1, "art\x00"), &reply);
     try testing.expectEqualStrings("art\x00", reply.items[24..]);
     for (0..100) |_| {
         if (@atomicLoad(usize, &pool.held, .monotonic) == 0) break;
@@ -1503,22 +1454,8 @@ test "calls wait for room in their pool" {
     const io = testing.io;
     // Procedure 1 waits briefly for procedure 2, which can't run until 1
     // returns its buffers.
-    const Gate = struct {
-        open: Io.Event = .unset,
-
-        fn handle(ptr: *anyopaque, ctx: Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
-            _ = results;
-            const gate: *@This() = @ptrCast(@alignCast(ptr));
-            switch (call.proc) {
-                1 => gate.open.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch return .system_err,
-                2 => gate.open.set(ctx.io),
-                else => return .proc_unavail,
-            }
-            return .success;
-        }
-    };
-    var gate: Gate = .{};
-    const programs = [_]Program{.{ .prog = 400000, .low = 1, .high = 1, .ptr = &gate, .handle = Gate.handle }};
+    var gate: Gate = .{ .patience = .fromMilliseconds(100) };
+    const programs = [_]Program{gate.program()};
     const pair = try testPair();
     defer pair[1].close(io);
     var pool: Pool = .{ .max_bytes = 4096 };
@@ -1529,12 +1466,7 @@ test "calls wait for room in their pool" {
     var write_buf: [128]u8 = undefined;
     var writer = pair[1].writer(io, &write_buf);
     for ([_]u32{ 1, 2 }) |proc| {
-        var call_buf: [64]u8 = undefined;
-        var w: Io.Writer = .fixed(&call_buf);
-        const call: rpc.Call = .{ .xid = 10 + proc, .prog = 400000, .vers = 1, .proc = proc, .cred = .none, .verf = .none, .args = &.{} };
-        try call.encode(.init(&w));
-        try rpc.record.write(&writer.interface, w.buffered());
-        try writer.interface.flush();
+        try Gate.send(&writer.interface, proc);
         // Procedure 2 goes only once 1 holds its reply buffer, so 2 is the
         // one that waits, whichever call's task would run first.
         if (proc == 1) for (0..1000) |_| {
@@ -1598,21 +1530,11 @@ test "an idle connection is closed" {
     try group.concurrent(io, serveConnection, .{ io, testing.allocator, &programs, pair[0], options });
 
     // A call answered, then nothing: the server closes its end.
-    var write_buf: [128]u8 = undefined;
-    var writer = pair[1].writer(io, &write_buf);
     var call_buf: [64]u8 = undefined;
-    try rpc.record.write(&writer.interface, encodeCall(&call_buf, 400000, 1, 1, "art\x00"));
-    try writer.interface.flush();
-    var read_buf: [128]u8 = undefined;
-    var reader = pair[1].reader(io, &read_buf);
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(testing.allocator);
-    try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
-    var byte: [1]u8 = undefined;
-    var data: [1][]u8 = .{&byte};
-    const closed = try io.operateTimeout(.{ .net_read = .{ .socket_handle = pair[1].socket.handle, .data = &data } }, timeout);
-    try testing.expectEqual(0, (try closed.net_read).data_len);
+    try roundTrip(pair[1], encodeCall(&call_buf, 400000, 1, 1, "art\x00"), &reply);
+    try expectClosed(pair[1]);
 }
 
 test "listeners sharing a pool share its connection cap" {
