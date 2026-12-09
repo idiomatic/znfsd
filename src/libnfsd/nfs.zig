@@ -940,9 +940,9 @@ const Request = struct {
     }
 
     /// Opens the directory holding `f`, for lookups only, so its search
-    /// permission suffices, and checks the entry is still `f`.
+    /// permission suffices, and checks the entry is still `f`; for `/`,
+    /// which has none, `/` itself, its entry `.`.
     fn openParent(f: Found, p: *sys.Parent) Status {
-        if (std.fs.path.dirname(f.path) == null) return .inval;
         const e = p.open(f.path);
         if (e != .SUCCESS) return if (e == .ACCES) .acces else .stale;
         var attr: sys.Attr = undefined;
@@ -2617,6 +2617,37 @@ test "SETATTR, LINK, and the owner override need only search permission on the d
     try e.opaque_(&root);
     try e.string("hard");
     _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
+}
+
+test "SETATTR and LINK of an exported / reach the OS, as of any export root" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    f.rules[0].path = "/";
+    const root = try mntHandle(&f, "/");
+    var attr: sys.Attr = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat("/", &attr));
+
+    // Its own mode, set again, so nothing changes: a user's server is
+    // refused by the OS; root's succeeds, unless `/` is read-only (macOS's
+    // sealed system volume).
+    var a: Args = .{};
+    var e = a.start(root);
+    try sattrMode(e, attr.mode & 0o7777);
+    try e.boolean(false); // no guard
+    var d: xdr.Decoder = .init(try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+    const st = try d.enumeration(Status);
+    if (std.c.geteuid() == 0)
+        try testing.expect(st == .ok or st == .rofs)
+    else
+        try testing.expectEqual(Status.perm, st);
+
+    // LINK of `/`, a directory, is ISDIR, as of any.
+    e = a.start(root);
+    try e.opaque_(&root);
+    try e.string("hal9000");
+    _ = try expectStatus(.isdir, try f.call(nfs, @backingInt(Proc.link), a.bytes()));
 }
 
 test "SETATTR and COMMIT sync a program while it runs" {

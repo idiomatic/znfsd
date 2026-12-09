@@ -340,9 +340,7 @@ From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read who
   * `chmodFd`, `effectiveCapabilities`, and `Handle.eql` are public for tests alone ([sys.zig:403](src/libnfsd/sys.zig:403), [sys.zig:964](src/libnfsd/sys.zig:964), [fh.zig:71](src/libnfsd/fh.zig:71));
   * `describe(error.UnknownUser)` is never shown ([arguments.zig:27](src/znfsd/arguments.zig:27));
   * `cli.parse` serves tests alone without saying so ([cli.zig:38](src/znfsd/cli.zig:38))
-* **Known, from the tidy:**
-  * with `/` exported, SETATTR of the root's mode, owner, or times, and LINK of the root, answer INVAL, as `openParent` refuses `/` (inferred);
-  * `znfst --server` refuses root, a reason gone since `serve` runs as root
+* **Known, from the tidy:** `znfst --server` refuses root, a reason gone since `serve` runs as root
 
 ### For the next security audit
 
