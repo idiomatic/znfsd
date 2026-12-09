@@ -75,12 +75,17 @@ pub const Parent = struct {
         const slash = std.mem.lastIndexOfScalar(u8, full, '/') orelse return .INVAL;
         const dir = if (slash + 1 == full.len) full else if (slash == 0) "/" else full[0..slash];
         p.name = if (slash + 1 == full.len) "." else full[slash + 1 ..];
-        if (dir.len > max_path) return .NAMETOOLONG;
-        @memcpy(p.dir_buf[0..dir.len], dir);
-        p.dir_buf[dir.len] = 0;
-        return openDirSafe(p.dir_buf[0..dir.len :0], &p.fd);
+        return openDirSafe(toZ(&p.dir_buf, dir) orelse return .NAMETOOLONG, &p.fd);
     }
 };
+
+/// `s` copied into `buf`, NUL-terminated; null if it's longer than a path.
+pub fn toZ(buf: *[max_path + 1]u8, s: []const u8) ?[:0]const u8 {
+    if (s.len > max_path) return null;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
 
 /// `fstatat` relative to `dir`, without following a final symbolic link.
 pub fn statAt(dir: c.fd_t, path: [*:0]const u8, attr: *Attr) E {
@@ -244,7 +249,6 @@ pub fn fstat(fd: Fd, attr: *Attr) E {
     return .SUCCESS;
 }
 
-/// Writes all of `data` at `offset`.
 /// `offset + done` as a file offset, or null past the largest.
 fn fileOffset(offset: u64, done: usize) ?c.off_t {
     return std.math.cast(c.off_t, std.math.add(u64, offset, done) catch return null);
@@ -400,10 +404,6 @@ pub fn chmodFd(fd: Fd, mode: u32) E {
     return check(c.fchmod(fd, @intCast(mode & 0o7777)));
 }
 
-pub fn chownFd(fd: Fd, uid: ?u32, gid: ?u32) E {
-    return check(c.fchown(fd, uid orelse std.math.maxInt(u32), gid orelse std.math.maxInt(u32)));
-}
-
 /// A time to set: unchanged, now, or a given time.
 pub const SetTime = union(enum) {
     omit,
@@ -462,24 +462,17 @@ fn overrideMutex(dev: u64, ino: u64) *std.Io.Mutex {
 /// Opens like `openVerified`, but when refused for want of permission on a
 /// file this process's user owns, briefly grants the owner read and write
 /// to open it, as a local owner could: an owner may always change a file's
-/// mode, and a file stays usable once open. Linux's kernel server calls this the owner override.
+/// mode, and a file stays usable once open. Linux's kernel server calls
+/// this the owner override.
 pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) std.Io.Cancelable!E {
     const e = openVerified(path, flags, ino, fd, attr);
     if (e != .ACCES) return e;
     const owner = c.geteuid();
-    const full = std.mem.span(path);
-    const dir_path = std.fs.path.dirname(full) orelse return e;
-    const base = std.fs.path.basename(full);
-    var dir_buf: [max_path + 1]u8 = undefined;
-    @memcpy(dir_buf[0..dir_path.len], dir_path);
-    dir_buf[dir_path.len] = 0;
-    var dir: Fd = undefined;
-    if (openDirSafe(dir_buf[0..dir_path.len :0], &dir) != .SUCCESS) return e;
-    defer closeFd(dir);
-    var name_buf: [max_path + 1]u8 = undefined;
-    @memcpy(name_buf[0..base.len], base);
-    name_buf[base.len] = 0;
-    const name = name_buf[0..base.len :0];
+    var parent: Parent = undefined;
+    if (parent.open(path) != .SUCCESS) return e;
+    defer closeFd(parent.fd);
+    const dir = parent.fd;
+    const name = parent.name;
     var found: Attr = undefined;
     if (statAt(dir, name, &found) != .SUCCESS or found.ino != ino) return .STALE;
     const m = overrideMutex(found.dev, ino);
@@ -593,11 +586,14 @@ pub fn makeDev(major: u32, minor: u32) u64 {
         (minor & 0xff) | (@as(u64, minor & ~@as(u32, 0xff)) << 12);
 }
 
+/// The parts of a device number as `Attr` gives it (`rdev`), for NFS.
+pub fn devParts(rdev: u64) struct { u32, u32 } {
+    if (builtin.os.tag.isDarwin()) return .{ @intCast(rdev >> 24 & 0xff), @intCast(rdev & 0xffffff) };
+    return .{ @truncate(rdev >> 32), @truncate(rdev) };
+}
+
 pub fn isRoot() bool {
-    return switch (builtin.os.tag) {
-        .linux => std.os.linux.geteuid() == 0,
-        else => c.geteuid() == 0,
-    };
+    return c.geteuid() == 0;
 }
 
 /// File-system capacity, from `statfs` (macOS) or `statvfs` (Linux).
@@ -744,7 +740,7 @@ pub const KernelHandle = struct {
 
     /// The type bits a handle of ours can carry: its low byte (file
     /// systems' types are all below 256) and the two flags.
-    pub const type_bits: u32 = 0x300ff;
+    const type_bits: u32 = 0x300ff;
 };
 
 /// `struct file_handle`, with room for what a handle of ours carries.
@@ -842,9 +838,7 @@ pub fn openForVolume(dir: Fd, name: [*:0]const u8, is_dir: bool, fd: *Fd) E {
         if (is_dir and openIn(dir, name, .{ .DIRECTORY = true }, 0, fd) == .SUCCESS) return .SUCCESS;
         return openIn(dir, name, .{ .PATH = true }, 0, fd);
     }
-    const O_EXEC: u32 = 0x40000000; // with O_DIRECTORY, O_SEARCH
-    const search: c.O = @bitCast(@as(u32, @bitCast(c.O{ .DIRECTORY = true })) | O_EXEC);
-    return openIn(dir, if (is_dir) name else ".", search, 0, fd);
+    return openIn(dir, if (is_dir) name else ".", dir_search, 0, fd);
 }
 
 /// Linux's `struct statfs` on 64-bit systems.
@@ -966,6 +960,23 @@ pub fn canonical(path: []const u8, out: *[max_path]u8, result: *[]const u8) E {
     return .SUCCESS;
 }
 
+/// On Linux, this thread's effective capabilities, from `/proc`.
+pub fn effectiveCapabilities() !u64 {
+    const linux = std.os.linux;
+    const rc = linux.open("/proc/thread-self/status", .{}, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    const fd: Fd = @intCast(rc);
+    defer closeFd(fd);
+    var buf: [4096]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return error.Unexpected;
+    const key = "\nCapEff:\t";
+    const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
+    const start = i + key.len;
+    const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
+    return std.fmt.parseInt(u64, buf[start..end], 16);
+}
+
 fn errno() E {
     return @fromBackingInt(@intCast(c._errno().*));
 }
@@ -1073,23 +1084,6 @@ test "safe stats and link reads refuse links before the last component" {
     try testing.expectEqual(E.LOOP, fsStat(path, &s));
 }
 
-/// This thread's effective capabilities, from `/proc`.
-pub fn effectiveCapabilities() !u64 {
-    const linux = std.os.linux;
-    const rc = linux.open("/proc/thread-self/status", .{}, 0);
-    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
-    const fd: Fd = @intCast(rc);
-    defer closeFd(fd);
-    var buf: [4096]u8 = undefined;
-    const n = linux.read(fd, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS) return error.Unexpected;
-    const key = "\nCapEff:\t";
-    const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
-    const start = i + key.len;
-    const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
-    return std.fmt.parseInt(u64, buf[start..end], 16);
-}
-
 test "an owner opens their own file whatever its mode" {
     if (isRoot()) return error.SkipZigTest; // root needs no override
     const io = testing.io;
@@ -1117,39 +1111,39 @@ test "an owner opens their own file whatever its mode" {
 }
 
 test "owner overrides at once leave the file's mode as it was" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [max_path]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
-    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/ro", .{buf[0..n]}, 0);
-    defer std.testing.allocator.free(path);
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/ro", .{buf[0..n]}, 0);
+    defer testing.allocator.free(path);
     const Override = struct {
         fn run(p: [*:0]const u8, ino: u64) std.Io.Cancelable!void {
             var fd: Fd = undefined;
             var at: Attr = undefined;
-            const e = try openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at);
+            const e = try openOwned(testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at);
             if (e == .SUCCESS) closeFd(fd);
         }
     };
     for (0..200) |_| {
         try tmp.dir.writeFile(io, .{ .sub_path = "ro", .data = "x" });
-        try std.testing.expectEqual(0, c.chmod(path, 0o444));
+        try testing.expectEqual(0, c.chmod(path, 0o444));
         var a: Attr = undefined;
-        try std.testing.expectEqual(E.SUCCESS, lstat(path, &a));
+        try testing.expectEqual(E.SUCCESS, lstat(path, &a));
         var group: std.Io.Group = .init;
         defer group.cancel(io);
         for (0..8) |_| try group.concurrent(io, Override.run, .{ path.ptr, a.ino });
         try group.await(io);
-        try std.testing.expectEqual(E.SUCCESS, lstat(path, &a));
-        try std.testing.expectEqual(0o444, a.mode & 0o777);
+        try testing.expectEqual(E.SUCCESS, lstat(path, &a));
+        try testing.expectEqual(0o444, a.mode & 0o777);
         try tmp.dir.deleteFile(io, "ro");
     }
 }
 
 test "an override held up on one file holds up none of another stripe's" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [max_path]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -1157,7 +1151,7 @@ test "an override held up on one file holds up none of another stripe's" {
     try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
     var z: [max_path + 1]u8 = undefined;
     var hal: Attr = undefined;
-    try std.testing.expectEqual(E.SUCCESS, lstat(try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{root}, 0), &hal));
+    try testing.expectEqual(E.SUCCESS, lstat(try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{root}, 0), &hal));
     var art_z: [max_path + 1]u8 = undefined;
     var art: Attr = undefined;
     const art_path = for (0..1000) |i| {
@@ -1165,10 +1159,10 @@ test "an override held up on one file holds up none of another stripe's" {
         const name = try std.fmt.bufPrint(&name_buf, "art{d}", .{i});
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "2001" });
         const p = try std.fmt.bufPrintSentinel(&art_z, "{s}/{s}", .{ root, name }, 0);
-        try std.testing.expectEqual(E.SUCCESS, lstat(p, &art));
+        try testing.expectEqual(E.SUCCESS, lstat(p, &art));
         if (overrideMutex(art.dev, art.ino) != overrideMutex(hal.dev, hal.ino)) break p;
     } else return error.SkipZigTest;
-    try std.testing.expectEqual(0, c.chmod(art_path, 0o444));
+    try testing.expectEqual(0, c.chmod(art_path, 0o444));
 
     // As an open blocking on hal would hold it.
     const held = overrideMutex(hal.dev, hal.ino);
@@ -1178,7 +1172,7 @@ test "an override held up on one file holds up none of another stripe's" {
         fn run(p: [*:0]const u8, ino: u64, done: *std.atomic.Value(bool)) void {
             var fd: Fd = undefined;
             var at: Attr = undefined;
-            const e = openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at) catch return;
+            const e = openOwned(testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at) catch return;
             if (e == .SUCCESS) closeFd(fd);
             done.store(true, .release);
         }
@@ -1190,7 +1184,7 @@ test "an override held up on one file holds up none of another stripe's" {
         if (done.load(.acquire)) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     }
-    try std.testing.expect(done.load(.acquire));
+    try testing.expect(done.load(.acquire));
 }
 
 test "offsets past the largest file offset" {

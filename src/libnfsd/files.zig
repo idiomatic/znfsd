@@ -79,7 +79,7 @@ const Generations = struct {
         return kv.value;
     }
 
-    /// `key`'s path, wherever it is, for tests and showing.
+    /// `key`'s path, wherever it is, for tests.
     fn peek(g: *const Generations, key: Key) ?[]const u8 {
         return g.young.get(key) orelse g.old.get(key);
     }
@@ -101,14 +101,6 @@ const Generations = struct {
             return err;
         };
         g.young_bytes += copy.len;
-    }
-
-    fn remove(g: *Generations, gpa: std.mem.Allocator, key: Key) void {
-        if (g.young.fetchRemove(key)) |kv| {
-            g.young_bytes -= kv.value.len;
-            gpa.free(kv.value);
-        }
-        if (g.old.fetchRemove(key)) |kv| gpa.free(kv.value);
     }
 
     /// After a directory moves from `old` to `new`, moves the paths of
@@ -157,10 +149,6 @@ pub const Files = struct {
         f.paths.deinit(f.gpa);
     }
 
-    fn lock(f: *Files, io: Io) Io.Cancelable!void {
-        return f.mutex.lock(io);
-    }
-
     /// The handle, in the export `export_id`, of `dir`'s entry `name`,
     /// statted as `attr`: its file system's stable ID, and on Linux the
     /// kernel's handle.
@@ -186,7 +174,7 @@ pub const Files = struct {
 
     /// Whether the file at `path`, reached without following links and
     /// statted into `attr`, is `h`'s.
-    pub fn isHandles(f: *Files, io: Io, h: fh.Handle, path: [*:0]const u8, attr: *sys.Attr) Volumes.Error!bool {
+    fn isHandles(f: *Files, io: Io, h: fh.Handle, path: [*:0]const u8, attr: *sys.Attr) Volumes.Error!bool {
         var parent: sys.Parent = undefined;
         if (parent.open(path) != .SUCCESS) return false;
         defer sys.closeFd(parent.fd);
@@ -197,7 +185,7 @@ pub const Files = struct {
 
     /// Records `path` as where `h`'s file is.
     pub fn remember(f: *Files, io: Io, h: fh.Handle, path: []const u8) Error!void {
-        try f.lock(io);
+        try f.mutex.lock(io);
         defer f.mutex.unlock(io);
         try f.paths.put(f.gpa, Key.of(h), path);
     }
@@ -205,21 +193,15 @@ pub const Files = struct {
     /// Records many paths at once. `entries` must stay valid during the
     /// call.
     pub fn rememberAll(f: *Files, io: Io, entries: []const Entry) Error!void {
-        try f.lock(io);
+        try f.mutex.lock(io);
         defer f.mutex.unlock(io);
         for (entries) |e| try f.paths.put(f.gpa, e.key, e.path);
-    }
-
-    pub fn forget(f: *Files, io: Io, h: fh.Handle) Io.Cancelable!void {
-        try f.lock(io);
-        defer f.mutex.unlock(io);
-        f.paths.remove(f.gpa, Key.of(h));
     }
 
     /// After the directory `h` moves from `old` to `new`, records its path
     /// and moves those of everything beneath it.
     pub fn moveDir(f: *Files, io: Io, h: fh.Handle, old: []const u8, new: []const u8) Error!void {
-        try f.lock(io);
+        try f.mutex.lock(io);
         defer f.mutex.unlock(io);
         try f.paths.put(f.gpa, Key.of(h), new);
         try f.paths.renamePrefix(f.gpa, old, new);
@@ -228,7 +210,7 @@ pub const Files = struct {
     /// A last-known path of a file, through any export, copied into
     /// `arena`, for showing.
     pub fn pathOf(f: *Files, io: Io, arena: std.mem.Allocator, fsid: u64, inode: u64) !?[]const u8 {
-        try f.lock(io);
+        try f.mutex.lock(io);
         defer f.mutex.unlock(io);
         for ([_]*const Generations.Map{ &f.paths.young, &f.paths.old }) |m| {
             var it = m.iterator();
@@ -282,23 +264,17 @@ pub const Files = struct {
 
     /// `h`'s last-known path, copied into `out`.
     fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
-        try f.lock(io);
+        try f.mutex.lock(io);
         defer f.mutex.unlock(io);
-        const p = f.paths.get(f.gpa, Key.of(h)) orelse return null;
-        if (p.len > sys.max_path) return null;
-        @memcpy(out[0..p.len], p);
-        out[p.len] = 0;
-        return out[0..p.len :0];
+        return sys.toZ(out, f.paths.get(f.gpa, Key.of(h)) orelse return null);
     }
 
     /// The export root `h` names, as its rule spells it, so root handles
     /// always resolve, even before any lookup.
     fn exportRoot(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError!?[:0]const u8 {
         for (table.rules) |rule| {
-            if (exports.exportId(rule.path) != h.export_id or rule.path.len > sys.max_path) continue;
-            @memcpy(out[0..rule.path.len], rule.path);
-            out[rule.path.len] = 0;
-            const path = out[0..rule.path.len :0];
+            if (exports.exportId(rule.path) != h.export_id) continue;
+            const path = sys.toZ(out, rule.path) orelse continue;
             if (!try f.isHandles(io, h, path, attr)) continue;
             try f.cacheQuietly(io, h, path);
             return path;
@@ -312,11 +288,8 @@ pub const Files = struct {
 /// another. False if the root can't be statted.
 pub fn onFileSystemOf(root: []const u8, attr: sys.Attr) bool {
     var buf: [sys.max_path + 1]u8 = undefined;
-    if (root.len > sys.max_path) return false;
-    @memcpy(buf[0..root.len], root);
-    buf[root.len] = 0;
     var r: sys.Attr = undefined;
-    if (sys.lstatSafe(buf[0..root.len :0], &r) != .SUCCESS) return false;
+    if (sys.lstatSafe(sys.toZ(&buf, root) orelse return false, &r) != .SUCCESS) return false;
     return sameFileSystem(r, attr);
 }
 
@@ -338,11 +311,8 @@ fn byKernel(h: fh.Handle, root: []const u8, out: *[sys.max_path + 1]u8) ?[:0]con
         .macos, .ios, .tvos, .watchos, .visionos => {},
         else => return null,
     }
-    if (root.len > sys.max_path) return null;
     var z: [sys.max_path + 1]u8 = undefined;
-    @memcpy(z[0..root.len], root);
-    z[root.len] = 0;
-    const root_z = z[0..root.len :0];
+    const root_z = sys.toZ(&z, root) orelse return null;
     var dir: sys.Fd = undefined;
     var path: [:0]const u8 = undefined;
     if (builtin.os.tag == .linux) {
@@ -399,8 +369,6 @@ test "the cache stays bounded, keeping what's used" {
     try testing.expectEqual(Generations.max_bytes, g.young_bytes);
     try g.put(gpa, key(i), &big);
     try testing.expectEqual(big.len, g.young_bytes);
-    g.remove(gpa, key(i));
-    try testing.expectEqual(0, g.young_bytes);
 }
 
 test "renaming a directory moves the paths beneath it" {
@@ -416,9 +384,9 @@ test "renaming a directory moves the paths beneath it" {
     try files.remember(io, h(2), "/srv/a/b/c");
     try files.remember(io, h(3), "/srv/ab");
     try files.moveDir(io, h(1), "/srv/a", "/srv/z");
-    try testing.expectEqualStrings("/srv/z", files.paths.get(testing.allocator, .{ .export_id = 1, .fsid = 0, .inode = 1 }).?);
-    try testing.expectEqualStrings("/srv/z/b/c", files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 2 }).?);
-    try testing.expectEqualStrings("/srv/ab", files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 3 }).?);
+    try testing.expectEqualStrings("/srv/z", files.paths.get(testing.allocator, .of(h(1))).?);
+    try testing.expectEqualStrings("/srv/z/b/c", files.paths.peek(.of(h(2))).?);
+    try testing.expectEqualStrings("/srv/ab", files.paths.peek(.of(h(3))).?);
 
     // A path grown past the limit is forgotten, not kept to overflow later.
     var deep: [sys.max_path - 8]u8 = @splat('d');
@@ -427,8 +395,8 @@ test "renaming a directory moves the paths beneath it" {
     var long: [256]u8 = @splat('n');
     @memcpy(long[0..5], "/srv/");
     try files.moveDir(io, h(1), "/srv/z", &long);
-    try testing.expect(files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 4 }) == null);
-    try testing.expect(files.paths.peek(.{ .export_id = 1, .fsid = 0, .inode = 2 }) != null);
+    try testing.expect(files.paths.peek(.of(h(4))) == null);
+    try testing.expect(files.paths.peek(.of(h(2))) != null);
     var out: [sys.max_path + 1]u8 = undefined;
     var attr: sys.Attr = undefined;
     try testing.expectError(error.Stale, files.resolve(io, h(4), &no_exports, &out, &attr));
