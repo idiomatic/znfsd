@@ -1208,7 +1208,6 @@ const Request = struct {
         }
         if (e == .SUCCESS) {
             e = sys.setTimesFd(fd, .{ .at = atime }, .{ .at = mtime });
-            if (e == .SUCCESS) e = settle(w, .{}, .reg);
             if (e == .SUCCESS) e = syncChange(fd);
             sys.closeFd(fd);
             if (e == .SUCCESS) e = w.sync();
@@ -2753,7 +2752,7 @@ test "CREATE UNCHECKED over an existing file applies only the size" {
     defer testing.allocator.free(hal_path);
     var fd: sys.Fd = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.openSafe(hal_path, .{}, 0, &fd));
-    try testing.expectEqual(sys.E.SUCCESS, sys.chmodFd(fd, 0o640));
+    try testing.expectEqual(0, std.c.fchmod(fd, 0o640));
     sys.closeFd(fd);
 
     // Mode 0600 and size 3: the mode stays 0640.
@@ -2786,7 +2785,7 @@ test "CREATE UNCHECKED truncates for writers, by the owner override" {
     defer testing.allocator.free(hal_path);
     var fd: sys.Fd = undefined;
     try testing.expectEqual(sys.E.SUCCESS, sys.openSafe(hal_path, .{}, 0, &fd));
-    try testing.expectEqual(sys.E.SUCCESS, sys.chmodFd(fd, 0o444));
+    try testing.expectEqual(0, std.c.fchmod(fd, 0o444));
     sys.closeFd(fd);
     const writer = f.uid;
     f.rules[0].options.writers = .{ .list = &.{writer} };
@@ -3512,8 +3511,25 @@ test "a handle made up for a case-variant nested export's file finds it only und
 fn kernelResolves() bool {
     if (builtin.os.tag.isDarwin()) return true;
     if (builtin.os.tag != .linux) return false;
-    const caps = sys.effectiveCapabilities() catch return false;
+    const caps = effectiveCapabilities() catch return false;
     return caps & (1 << 2) != 0;
+}
+
+/// On Linux, this thread's effective capabilities, from `/proc`.
+fn effectiveCapabilities() !u64 {
+    const linux = std.os.linux;
+    const rc = linux.open("/proc/thread-self/status", .{}, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    const fd: sys.Fd = @intCast(rc);
+    defer sys.closeFd(fd);
+    var buf: [4096]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return error.Unexpected;
+    const key = "\nCapEff:\t";
+    const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
+    const start = i + key.len;
+    const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
+    return std.fmt.parseInt(u64, buf[start..end], 16);
 }
 
 /// A server restarted: the same exports, nothing cached.

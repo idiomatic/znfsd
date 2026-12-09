@@ -397,7 +397,8 @@ pub fn truncateFd(fd: Fd, size: u64) E {
     return check(c.ftruncate(fd, std.math.cast(c.off_t, size) orelse return .FBIG));
 }
 
-pub fn chmodFd(fd: Fd, mode: u32) E {
+/// For tests: the server changes modes through directories (`chmodIn`).
+fn chmodFd(fd: Fd, mode: u32) E {
     return check(c.fchmod(fd, @intCast(mode & 0o7777)));
 }
 
@@ -955,23 +956,6 @@ pub fn canonical(path: []const u8, out: *[max_path]u8, result: *[]const u8) E {
     const resolved = realpath(z[0..path.len :0], out) orelse return errno();
     result.* = std.mem.span(resolved);
     return .SUCCESS;
-}
-
-/// On Linux, this thread's effective capabilities, from `/proc`.
-pub fn effectiveCapabilities() !u64 {
-    const linux = std.os.linux;
-    const rc = linux.open("/proc/thread-self/status", .{}, 0);
-    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
-    const fd: Fd = @intCast(rc);
-    defer closeFd(fd);
-    var buf: [4096]u8 = undefined;
-    const n = linux.read(fd, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS) return error.Unexpected;
-    const key = "\nCapEff:\t";
-    const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
-    const start = i + key.len;
-    const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
-    return std.fmt.parseInt(u64, buf[start..end], 16);
 }
 
 fn errno() E {

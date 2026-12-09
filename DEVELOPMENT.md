@@ -336,8 +336,6 @@ From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read who
   * an `after_bind` failure stopping `service.run` and unregistering ([service.zig:155](src/libnfsd/service.zig:155));
   * [AGENTS.md](AGENTS.md)'s wire bounds in the defaults test ([root.zig:21](src/libnfsd/root.zig:21))
 * **Low: dead or misplaced code:**
-  * `createExclusive`'s `settle(w, .{}, .reg)` does nothing ([nfs.zig:1198](src/libnfsd/nfs.zig:1198));
-  * `chmodFd`, `effectiveCapabilities`, and `Handle.eql` are public for tests alone ([sys.zig:403](src/libnfsd/sys.zig:403), [sys.zig:964](src/libnfsd/sys.zig:964), [fh.zig:71](src/libnfsd/fh.zig:71));
   * `describe(error.UnknownUser)` is never shown ([arguments.zig:27](src/znfsd/arguments.zig:27));
   * `cli.parse` serves tests alone without saying so ([cli.zig:38](src/znfsd/cli.zig:38))
 * **Known, from the tidy:** `znfst --server` refuses root, a reason gone since `serve` runs as root

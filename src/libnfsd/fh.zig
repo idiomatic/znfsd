@@ -68,7 +68,7 @@ pub const Handle = struct {
 
     /// Whether two handles name the same file through the same export,
     /// whatever kernel handles they carry.
-    pub fn eql(a: Handle, b: Handle) bool {
+    fn eql(a: Handle, b: Handle) bool {
         return a.export_id == b.export_id and a.fsid == b.fsid and a.inode == b.inode and a.generation == b.generation;
     }
 };
