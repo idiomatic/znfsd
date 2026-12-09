@@ -442,11 +442,21 @@ pub fn chmodIn(dir: Fd, name: [*:0]const u8, mode: u32) E {
     return check(c.fchmodat(dir, name, @intCast(mode & 0o7777), c.AT.SYMLINK_NOFOLLOW));
 }
 
-/// Serializes owner overrides, and mode changes made meanwhile, so none
-/// restores a mode another set briefly as the file's own. Held only for
-/// calls that don't wait (a stat, two mode changes, and a nonblocking open),
-/// and taken as the server.
-var override_mutex: std.Io.Mutex = .init;
+/// Serialize owner overrides of a file, and mode changes made meanwhile,
+/// so none restores a mode another set briefly as the file's own: one per
+/// stripe of files, by device and inode, so an open that blocks (a hung
+/// network or FUSE file system) holds up only the files sharing its
+/// stripe. Taken as the server.
+var override_mutexes: [override_stripes]std.Io.Mutex = @splat(.init);
+const override_stripes = 64;
+
+/// The mutex for overrides of the file `dev` and `ino` name.
+fn overrideMutex(dev: u64, ino: u64) *std.Io.Mutex {
+    var h: std.hash.Wyhash = .init(0);
+    h.update(std.mem.asBytes(&dev));
+    h.update(std.mem.asBytes(&ino));
+    return &override_mutexes[h.final() % override_stripes];
+}
 
 /// Opens like `openVerified`, but when refused for want of permission on a
 /// file the effective user owns (the caller being acted as, else this
@@ -470,10 +480,13 @@ pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd,
     @memcpy(name_buf[0..base.len], base);
     name_buf[base.len] = 0;
     const name = name_buf[0..base.len :0];
-    try lockAsServer(&override_mutex, io);
-    defer override_mutex.unlock(io);
+    var found: Attr = undefined;
+    if (statAt(dir, name, &found) != .SUCCESS or found.ino != ino) return .STALE;
+    const m = overrideMutex(found.dev, ino);
+    try lockAsServer(m, io);
+    defer m.unlock(io);
     var before: Attr = undefined;
-    if (statAt(dir, name, &before) != .SUCCESS or before.ino != ino) return .STALE;
+    if (statAt(dir, name, &before) != .SUCCESS or before.ino != ino or before.dev != found.dev) return .STALE;
     if (before.uid != owner or before.mode & std.posix.S.IFMT != std.posix.S.IFREG) return e;
     const mode = before.mode & 0o7777;
     if (chmodIn(dir, name, mode | 0o600) != .SUCCESS) return e;
@@ -493,11 +506,19 @@ pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd,
     return .SUCCESS;
 }
 
-/// `chmodIn`, never during an owner override, which would restore the mode
-/// it read before this change.
-pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, mode: u32) (std.Io.Cancelable || ResumeError)!E {
-    try lockAsServer(&override_mutex, io);
-    defer override_mutex.unlock(io);
+/// `chmodIn` of the file `ino`, never during an owner override of it,
+/// which would restore the mode it read before this change; `STALE` if
+/// `name` names another file.
+pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, ino: u64, mode: u32) (std.Io.Cancelable || ResumeError)!E {
+    var found: Attr = undefined;
+    const se = statAt(dir, name, &found);
+    if (se != .SUCCESS) return se;
+    if (found.ino != ino) return .STALE;
+    const m = overrideMutex(found.dev, ino);
+    try lockAsServer(m, io);
+    defer m.unlock(io);
+    var now: Attr = undefined;
+    if (statAt(dir, name, &now) != .SUCCESS or now.ino != ino or now.dev != found.dev) return .STALE;
     return chmodIn(dir, name, mode);
 }
 
@@ -1518,6 +1539,52 @@ test "owner overrides at once leave the file's mode as it was" {
         try std.testing.expectEqual(0o444, a.mode & 0o777);
         try tmp.dir.deleteFile(io, "ro");
     }
+}
+
+test "an override held up on one file holds up none of another stripe's" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [max_path]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // hal, held up, and art, in another stripe.
+    try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
+    var z: [max_path + 1]u8 = undefined;
+    var hal: Attr = undefined;
+    try std.testing.expectEqual(E.SUCCESS, lstat(try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{root}, 0), &hal));
+    var art_z: [max_path + 1]u8 = undefined;
+    var art: Attr = undefined;
+    const art_path = for (0..1000) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "art{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "2001" });
+        const p = try std.fmt.bufPrintSentinel(&art_z, "{s}/{s}", .{ root, name }, 0);
+        try std.testing.expectEqual(E.SUCCESS, lstat(p, &art));
+        if (overrideMutex(art.dev, art.ino) != overrideMutex(hal.dev, hal.ino)) break p;
+    } else return error.SkipZigTest;
+    try std.testing.expectEqual(0, c.chmod(art_path, 0o444));
+
+    // As an open blocking on hal would hold it.
+    const held = overrideMutex(hal.dev, hal.ino);
+    try held.lock(io);
+    defer held.unlock(io);
+    const Override = struct {
+        fn run(p: [*:0]const u8, ino: u64, done: *std.atomic.Value(bool)) void {
+            var fd: Fd = undefined;
+            var at: Attr = undefined;
+            const e = openOwned(std.testing.io, p, .{ .ACCMODE = .WRONLY }, ino, &fd, &at) catch return;
+            if (e == .SUCCESS) closeFd(fd);
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var task = try io.concurrent(Override.run, .{ art_path.ptr, art.ino, &done });
+    defer task.cancel(io);
+    for (0..200) |_| {
+        if (done.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(done.load(.acquire));
 }
 
 test "offsets past the largest file offset" {

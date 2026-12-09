@@ -993,7 +993,7 @@ const Request = struct {
         if (pe != .ok) return pe;
         defer sys.closeFd(parent.fd);
         if (s.mode) |mode| if (kind != .lnk) {
-            const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, mode & 0o7777);
+            const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, f.handle.inode, mode & 0o7777);
             if (e != .SUCCESS) return .fromErrno(e);
         };
         if (s.uid != null or s.gid != null) {

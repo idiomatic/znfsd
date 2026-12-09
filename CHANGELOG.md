@@ -218,3 +218,5 @@ All notable changes to znfsd are documented here. The format follows [Keep a Cha
 * A LOCK whose host is dropped while it's granted, and can't then be stored again, is refused with `denied_nolocks` and its lock released, rather than granted with its host unstored
 * New hosts polling a held lock no longer rewrite and sync the state file at every attempt: a new host's write keeps hosts dropped within the last 5 seconds, so each is written once
 * On macOS, `znfsd portmap` no longer takes a call from a reserved port for root's, as any user there can bind one; registrations there are all `unknown`'s
+* On macOS, a thread that can't return from acting as a caller to the server's identity ends the process, rather than serving later requests as that caller
+* Owner overrides and SETATTR's mode changes wait only on those of the same file (64 stripes by device and inode), not on every file's, so an open that hangs on one file system no longer holds up other clients' overrides; SETATTR's mode change answers `NFS3ERR_STALE` if its file's name has come to name another file
