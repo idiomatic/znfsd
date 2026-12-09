@@ -107,12 +107,13 @@ jobs:
       - run: zig build
       - run: zig build torture
       - run: zig-out/bin/znfsd --version
-      # Unprivileged, without a portmapper: NLM and NSM cases skip.
+      # Unprivileged, without a portmapper.
       - run: zig-out/bin/znfst --server zig-out/bin/znfsd
 
   fuzz:
     runs-on: ubuntu-latest
-    # As root, so acting as callers comes into play.
+    # As root, which holds CAP_DAC_READ_SEARCH, so finding files by the
+    # kernel's handle comes into play.
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     steps:
       - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
