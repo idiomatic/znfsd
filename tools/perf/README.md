@@ -1,6 +1,6 @@
 # Performance baseline tools
 
-[`perf-server`](server.zig) and [`perf-client`](client.zig) run the [Performance](../../DEVELOPMENT.md#performance) baseline: znfsd and Linux's kernel nfsd as root in one Fedora VM, a Linux client in another, on terrarium's `znfsd` named network ([Test tiers](../../DEVELOPMENT.md#test-tiers)). They're guest tools, static Zig binaries built on the host, sharing [guest.zig](../guest.zig); each command runs system commands (`dnf`, `mount`, `dd`, `fio`, `strace`, `perf`) with a timeout of its own and kills a command's whole process group past it, as coreutils' `timeout` does. Give each `exec` a timeout too. Exit status 0, 1 on a failure (said on stderr), and 2 on a usage error, which prints the synopsis.
+[`perf-server`](server.zig) and [`perf-client`](client.zig) run the [Performance](../../DEVELOPMENT.md#performance) baseline: znfsd (as the user `perf`, the export's owner, with only `CAP_DAC_READ_SEARCH`, `writers=501`) and Linux's kernel nfsd in one Fedora VM, a Linux client in another, on terrarium's `znfsd` named network ([Test tiers](../../DEVELOPMENT.md#test-tiers)). They're guest tools, static Zig binaries built on the host, sharing [guest.zig](../guest.zig); each command runs system commands (`dnf`, `mount`, `dd`, `fio`, `strace`, `perf`) with a timeout of its own and kills a command's whole process group past it, as coreutils' `timeout` does. Give each `exec` a timeout too. Exit status 0, 1 on a failure (said on stderr), and 2 on a usage error, which prints the synopsis.
 
 ```
 perf-server prep | user | storage [GIB] | znfsd BIN | kernel | stop | drop | trim | cpu
@@ -35,7 +35,7 @@ terrarium put CLIENT /tmp/znfsd-linux/bin/perf-client /root/perf-client
 
 ## Setup
 
-Server: `perf-server prep`, `user`, `storage 4`, then `perf-server znfsd /root/znfsd` (or `kernel`). Client: `perf-client prep`, reboot (`systemctl reboot`, then `terrarium wait CLIENT --reboot`), `user`, and `mount SERVER [OPTIONS]`, which prints the mount's flags from `nfsstat -m`. Don't run `setenforce`: Fedora 45's kernel oopsed in SELinux on it, and on `drop_caches` with SELinux on, which is why `perf-client prep` turns it off at boot. Fetch the tree on the client: `curl -LO https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz` (SHA-256 `1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24`), then `xz -d`.
+Server: `perf-server prep`, `user`, `storage 4`, then `perf-server znfsd /root/znfsd` (or `kernel`). Client: `perf-client prep`, reboot (`systemctl reboot`, then `terrarium wait CLIENT --reboot`), `user`, and `mount SERVER [OPTIONS]`, which mounts with `vers=3,proto=tcp,local_lock=all` and the OPTIONS, and prints the mount's flags from `nfsstat -m`. Don't run `setenforce`: Fedora 45's kernel oopsed in SELinux on it, and on `drop_caches` with SELinux on, which is why `perf-client prep` turns it off at boot. Fetch the tree on the client: `curl -LO https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz` (SHA-256 `1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24`), then `xz -d`.
 
 `prep` deletes the default route through the named network's interface (`enp0s2`), which points at the VM's own address, makes `/etc/nsswitch.conf` resolve hosts by files and DNS, and resolves through 1.1.1.1. The loop file lives on the server's 5 GB root, so run `perf-server trim` after deleting large files, or writes fail with ENOSPC.
 
@@ -51,7 +51,7 @@ Fedora 45's kernel (7.2.11) on the client also logged `BUG: Bad rss-counter stat
 | Round trips | `mount SERVER actimeo=0,lookupcache=none`, then `stat 10000`, `lookup 3000` | |
 | Directory syncs | `dirops 20` | `syncs 25`, started first |
 
-`fio`'s RW is `randread` or `randwrite`; its JSON stays in `/var/tmp/znfsd-perf/fio.json`. `dirops` makes its files, directories, and renames in the tool itself, so unlike the shell loop it replaced it times no process starts; it leaves them for `syncs` to classify (remove `/mnt/perf/dirops` as `perf` after, as root is squashed). `syncs` counts each traced call once by name, its `<... resumed>` line aside. `untar` and `rm` remove the old tree as `perf`, as root, squashed, can't.
+`fio`'s RW is `randread` or `randwrite`; its JSON stays in `/var/tmp/znfsd-perf/fio.json`. `dirops` makes its files, directories, and renames in the tool itself, so unlike the shell loop it replaced it times no process starts; it leaves them for `syncs` to classify (remove `/mnt/perf/dirops` as `perf` after, as root is no writer). `syncs` counts each traced call once by name, its `<... resumed>` line aside. `untar` and `rm` remove the old tree as `perf`, as root, no writer (and squashed by the kernel's nfsd), can't.
 
 Then `perf-server report OUT` prints the profile's top costs by self time and including callees. znfsd's own frames don't unwind through `compiler_rt`; `perf annotate -s SYMBOL` shows where time goes within one.
 

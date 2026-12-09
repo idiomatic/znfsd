@@ -111,24 +111,24 @@ fn storage(g: Guest, gib: u32) !void {
     try g.print("{s}\n", .{lastLine(try g.output(10, &.{ "df", "-hT", export_path }))});
 }
 
-/// znfsd as root, acting as each caller, on its fixed ports, registered
-/// with the VM's rpcbind; default squash (root), read-write.
+/// znfsd as the test user, the export's owner, with only
+/// CAP_DAC_READ_SEARCH (to find files by handle), on its fixed ports,
+/// registered with the VM's rpcbind; the test user writes, all read.
 fn znfsd(g: Guest, bin: []const u8, clients: []const u8) !void {
     _ = try g.succeeds(60, &.{ "systemctl", "stop", "nfs-server", "rpc-statd", "nfs-mountd" });
     _ = try g.succeeds(30, &.{ "exportfs", "-ua" });
     _ = try g.succeeds(60, &.{ "systemctl", "stop", "znfsd-perf" });
     _ = try g.succeeds(10, &.{ "systemctl", "reset-failed", "znfsd-perf" });
     try g.run(60, &.{ "systemctl", "start", "rpcbind" });
-    try g.removeFile(state_dir ++ "/state");
-    try g.removeFile(state_dir ++ "/znfsd.conf");
     // Installed where SELinux lets systemd run it, as znfsd for pidof.
     try g.run(30, &.{ "install", "-m", "755", bin, "/usr/local/bin/znfsd" });
     _ = try g.succeeds(30, &.{ "restorecon", "/usr/local/bin/znfsd" });
-    const spec = try std.fmt.allocPrint(g.arena, "{s}:rw:{s}", .{ export_path, clients });
+    const spec = try std.fmt.allocPrint(g.arena, "{s}:writers={d}:{s}", .{ export_path, guest.uid, clients });
     try g.run(30, &.{
-        "systemd-run", "--unit=znfsd-perf",    "--collect", "/usr/local/bin/znfsd",
-        "--state",     state_dir ++ "/state",  "--config",  state_dir ++ "/znfsd.conf",
-        "--socket",    "/run/znfsd-perf.sock", "serve",     spec,
+        "systemd-run",                             "--unit=znfsd-perf",    "--collect",
+        "-p",                                      "User=" ++ guest.user,  "-p",
+        "AmbientCapabilities=CAP_DAC_READ_SEARCH", "/usr/local/bin/znfsd", "serve",
+        spec,
     });
     try g.sleep(2000);
     try g.run(10, &.{ "systemctl", "is-active", "znfsd-perf" });
@@ -136,7 +136,7 @@ fn znfsd(g: Guest, bin: []const u8, clients: []const u8) !void {
     try g.print("{s}\n", .{pids});
 }
 
-/// Linux's nfsd on the same storage: sync, root squash, as znfsd's export.
+/// Linux's nfsd on the same storage: sync, root squash, read-write.
 fn kernel(g: Guest, clients: []const u8) !void {
     _ = try g.succeeds(60, &.{ "systemctl", "stop", "znfsd-perf" });
     try g.run(30, &.{ "nfsconf", "--set", "nfsd", "vers3", "y" });
