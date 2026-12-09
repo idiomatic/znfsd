@@ -1868,7 +1868,7 @@ test "a file reached through two exports keeps each one's rules" {
     try f.tmp.dir.hardLink("share/hal", f.tmp.dir, "other/hal", io, .{});
     var other_buf: [sys.max_path]u8 = undefined;
     const other = try std.fmt.bufPrint(&other_buf, "{s}/other", .{std.fs.path.dirname(f.root).?});
-    const rules = [_]exports.Rule{ f.rules[0], .{ .path = other, .client = .any, .options = .{} } };
+    const rules = [_]exports.Rule{ f.rules[0], .{ .path = other, .client = .any, .options = .{ .readers = .all } } };
     f.table.rules = &rules;
 
     const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
@@ -1897,7 +1897,7 @@ test "the owner override is for writers only" {
     try f.init();
     defer f.deinit();
     const io = testing.io;
-    f.rules[0].options.writers = .{ .list = &.{} };
+    f.rules[0].options = .{ .readers = .all };
     const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
     try f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o000), .{});
     defer f.tmp.dir.setFilePermissions(io, "share/hal", .fromMode(0o644), .{}) catch {};
@@ -3299,7 +3299,7 @@ test "RENAME's and LINK's second handle needs a writer under its own rule" {
     var rules = [_]exports.Rule{
         f.rules[0],
         // A nested export every UID reads and none writes.
-        .{ .path = ro_path, .client = .any, .options = .{} },
+        .{ .path = ro_path, .client = .any, .options = .{ .readers = .all } },
     };
     f.table = .{ .rules = &rules };
     const root = try f.rootHandle();

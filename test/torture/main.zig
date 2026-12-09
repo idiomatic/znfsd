@@ -272,7 +272,7 @@ const Fixture = struct {
         try argv.appendSlice(arena, &.{
             try std.fmt.allocPrint(arena, "{s}:writers=*:{s}", .{ p.rw, both }),
             try std.fmt.allocPrint(arena, "{s}:writers=*:{s}", .{ p.nested, both }),
-            try std.fmt.allocPrint(arena, "{s}:readers=*:{s}", .{ p.ro, both }),
+            try std.fmt.allocPrint(arena, "{s}:writers=,readers=*:{s}", .{ p.ro, both }),
             try std.fmt.allocPrint(arena, "{s}:writers={d},readers={d}:{s}", .{ p.lists, h.lists.writer.uid, h.lists.reader.uid, both }),
             try std.fmt.allocPrint(arena, "{s}:writers=*:127.0.0.1", .{p.v4only}),
             try std.fmt.allocPrint(arena, "{s}:writers=*:192.0.2.1", .{p.hidden}),

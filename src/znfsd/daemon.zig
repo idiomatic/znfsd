@@ -1,6 +1,7 @@
-//! `serve`: the daemon. It refuses root, builds the export table from its
-//! arguments, and runs libnfsd's service, MOUNT and NFS, as the user who
-//! started it, until SIGINT or SIGTERM; nothing is stored.
+//! `serve`: the daemon. It refuses root unless told whom to run as, builds
+//! the export table from its arguments, and runs libnfsd's service, MOUNT
+//! and NFS, as the user who started it or `--run-as`'s, until SIGINT or
+//! SIGTERM; nothing is stored.
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,16 +10,22 @@ const posix = std.posix;
 const libnfsd = @import("libnfsd");
 const exports = libnfsd.exports;
 const cli = @import("cli.zig");
+const users = @import("users.zig");
 const arguments = @import("arguments.zig");
 
 pub fn serve(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Writer) !u8 {
-    // Every file access is the daemon's own, so as root every caller a
-    // writer list admits could reach any file.
-    if (libnfsd.sys.isRoot()) {
-        try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName)\n");
-        return 2;
+    var system: users.System = .{ .arena = arena };
+    var prepared = try prepare(arena, invocation, system.database(), stderr) orelse return 2;
+    try arguments.writeRules(stderr, prepared.table, system.database());
+    try stderr.flush();
+    // Root is dropped once every port is bound and registered (from a
+    // reserved port, so the registrations are the superuser's), before
+    // anything is served.
+    var drop: Drop = undefined;
+    if (prepared.run_as) |user| {
+        drop = .{ .user = user };
+        prepared.config.after_bind = drop.hook();
     }
-    const prepared = try prepare(arena, invocation, stderr) orelse return 2;
 
     var files: libnfsd.files.Files = .init(gpa);
     defer files.deinit();
@@ -67,15 +74,31 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocatio
     }
 }
 
-/// What `serve` runs: the service's configuration and the export table.
+/// `--run-as`'s drop, as `Config.after_bind`.
+const Drop = struct {
+    user: users.User,
+
+    fn hook(d: *Drop) libnfsd.service.AfterBind {
+        return .{ .ptr = d, .call = call };
+    }
+
+    fn call(ptr: *anyopaque, diag: *libnfsd.service.Diagnostic) bool {
+        const d: *Drop = @ptrCast(@alignCast(ptr));
+        return users.become(d.user, diag);
+    }
+};
+
+/// What `serve` runs: the service's configuration, the export table, and
+/// the user to drop root for.
 const Prepared = struct {
     config: libnfsd.service.Config,
     table: *const exports.Table,
+    run_as: ?users.User,
 };
 
-/// Parses `serve`'s arguments; null, reported to `stderr`, on a usage
-/// error or a bad value, for exit 2.
-fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Writer) !?Prepared {
+/// Parses `serve`'s arguments, names looked up in `db`; null, reported to
+/// `stderr`, on a usage error or a bad value, for exit 2.
+fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, db: users.Database, stderr: *Io.Writer) !?Prepared {
     const options = cli.parseServe(arena, invocation.command.args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -83,8 +106,13 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Wri
             return null;
         },
     };
+    const run_as = try runAs(arena, options.run_as, stderr) orelse return null;
     const binds = try parseBinds(arena, invocation.globals, stderr) orelse return null;
-    const table = try arguments.table(arena, options.groups, options.exports, stderr) orelse return null;
+    var context: arguments.Context = .{
+        .own_uid = if (run_as.user) |u| u.uid else std.c.geteuid(),
+        .db = db,
+    };
+    const table = try arguments.table(arena, options.groups, options.exports, &context, stderr) orelse return null;
     var ports: libnfsd.service.Ports = .{};
     if (options.nfs_port) |p| ports.nfs = p;
     if (options.mount_port) |p| ports.mount = p;
@@ -95,7 +123,35 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, stderr: *Io.Wri
             .portmap = if (options.no_portmap) .off else .auto,
         },
         .table = table,
+        .run_as = run_as.user,
     };
+}
+
+/// Whom `serve` runs as: itself, or as root, `--run-as`'s user; null,
+/// reported to `stderr`, for root without `--run-as`, `--run-as` without
+/// root, or a user no one is.
+fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *Io.Writer) !?struct { user: ?users.User } {
+    const root = libnfsd.sys.isRoot();
+    const n = name orelse {
+        // Every file access is the daemon's own, so as root every caller
+        // a writer list admits could reach any file.
+        if (!root) return .{ .user = null };
+        try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n");
+        return null;
+    };
+    if (!root) {
+        try stderr.writeAll("znfsd: --run-as needs root\n");
+        return null;
+    }
+    const user = try users.lookup(arena, n) orelse {
+        try stderr.print("znfsd: --run-as {s}: no such user\n", .{n});
+        return null;
+    };
+    if (user.uid == 0) {
+        try stderr.print("znfsd: --run-as {s}: that user is root\n", .{n});
+        return null;
+    }
+    return .{ .user = user };
 }
 
 /// The `--bind` addresses, else `0.0.0.0` and `::`; null, reported to
@@ -141,7 +197,8 @@ fn runService(
 const testing = std.testing;
 
 fn prepareTest(arena: std.mem.Allocator, args: []const []const u8, err: *Io.Writer) !?Prepared {
-    return prepare(arena, try cli.parse(arena, args), err);
+    var system: users.System = .{ .arena = arena };
+    return prepare(arena, try cli.parse(arena, args), system.database(), err);
 }
 
 test "serve's ports, binds, and portmapper from its arguments" {
@@ -155,7 +212,9 @@ test "serve's ports, binds, and portmapper from its arguments" {
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     var err: Io.Writer.Allocating = .init(arena);
 
-    const p = (try prepareTest(arena, &.{ "--bind", "::1", "serve", "--no-portmap", "--nfs-port", "12049", dir }, &err.writer)).?;
+    // As root, serve needs --run-as.
+    const as: []const []const u8 = if (libnfsd.sys.isRoot()) &.{ "--run-as", "nobody" } else &.{};
+    const p = (try prepareTest(arena, try std.mem.concat(arena, []const u8, &.{ &.{ "--bind", "::1", "serve", "--no-portmap", "--nfs-port", "12049", dir }, as }), &err.writer)).?;
     try testing.expectEqualStrings("", err.written());
     try testing.expectEqual(12049, p.config.ports.nfs);
     try testing.expectEqual(20048, p.config.ports.mount);
@@ -163,10 +222,46 @@ test "serve's ports, binds, and portmapper from its arguments" {
     try testing.expectEqual(1, p.config.binds.len);
     try testing.expectEqual(1, p.table.rules.len);
 
-    const defaults = (try prepareTest(arena, &.{ "serve", dir }, &err.writer)).?;
+    const defaults = (try prepareTest(arena, try std.mem.concat(arena, []const u8, &.{ &.{ "serve", dir }, as }), &err.writer)).?;
     try testing.expectEqual(2049, defaults.config.ports.nfs);
     try testing.expectEqual(.auto, defaults.config.portmap);
     try testing.expectEqual(2, defaults.config.binds.len);
+    if (libnfsd.sys.isRoot()) {
+        // The default writer is --run-as's user.
+        const nobody = std.c.getpwnam("nobody").?;
+        try testing.expectEqual(nobody.uid, defaults.run_as.?.uid);
+        try testing.expectEqualSlices(u32, &.{nobody.uid}, defaults.table.rules[0].options.writers.list);
+    } else {
+        try testing.expectEqual(null, defaults.run_as);
+    }
+}
+
+test "serve's default writer is its own user, and names are the system's" {
+    // As root, serve needs --run-as, which its own test covers.
+    if (libnfsd.sys.isRoot()) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var err: Io.Writer.Allocating = .init(arena);
+
+    const p = (try prepareTest(arena, &.{ "serve", dir }, &err.writer)).?;
+    try testing.expectEqualSlices(u32, &.{std.c.geteuid()}, p.table.rules[0].options.writers.list);
+    try testing.expectEqual(0, p.table.rules[0].options.readers.list.len);
+
+    // `root` is a name every host has, UID 0.
+    const named = (try prepareTest(arena, &.{ "serve", try std.fmt.allocPrint(arena, "{s}:readers=root", .{dir}) }, &err.writer)).?;
+    try testing.expectEqualSlices(u32, &.{0}, named.table.rules[0].options.readers.list);
+    try testing.expectEqualStrings("", err.written());
+
+    // The log names root beside its UID.
+    var system: users.System = .{ .arena = arena };
+    try arguments.writeRules(&err.writer, named.table, system.database());
+    try testing.expect(std.mem.endsWith(u8, err.written(), "; readers 0 (root)\n"));
 }
 
 test "serve's usage errors print its synopsis, and bad values name themselves without it" {
@@ -175,16 +270,42 @@ test "serve's usage errors print its synopsis, and bad values name themselves wi
     const arena = arena_state.allocator();
     const cases = [_]struct { []const []const u8, []const u8 }{
         .{ &.{ "serve", "--no-portmap" }, "znfsd: serve: give at least one export\nusage: znfsd serve " },
-        .{ &.{ "serve", "--run-as", "art", "/srv" }, "znfsd: serve: unknown option\nusage: znfsd serve " },
+        .{ &.{ "serve", "--stat-port", "1", "/srv" }, "znfsd: serve: unknown option\nusage: znfsd serve " },
+        .{ &.{ "serve", "/:writers=znfsd-no-such-user" }, "znfsd: /:writers=znfsd-no-such-user: no user is named znfsd-no-such-user\n" },
+        // Only root drops to a user, and only to one that exists.
+        if (libnfsd.sys.isRoot())
+            .{ &.{ "serve", "--run-as", "znfsd-no-such-user", "/" }, "znfsd: --run-as znfsd-no-such-user: no such user\n" }
+        else
+            .{ &.{ "serve", "--run-as", "nobody", "/" }, "znfsd: --run-as needs root\n" },
+        if (libnfsd.sys.isRoot())
+            .{ &.{ "serve", "--run-as", "root", "/" }, "znfsd: --run-as root: that user is root\n" }
+        else
+            .{ &.{ "serve", "--run-as", "root", "/" }, "znfsd: --run-as needs root\n" },
         .{ &.{ "--bind", "hal", "serve", "/" }, "znfsd: --bind hal: not an IP address\n" },
         .{ &.{ "serve", "/:rw" }, "znfsd: /:rw: an option isn't " },
         .{ &.{ "serve", "/nonexistent/skynet" }, "znfsd: /nonexistent/skynet: /nonexistent/skynet can't be reached: NOENT\n" },
     };
     for (cases) |c| {
         var err: Io.Writer.Allocating = .init(arena);
-        try testing.expectEqual(null, try prepareTest(arena, c[0], &err.writer));
+        // As root, serve needs --run-as, lest it refuse before the error
+        // the case is for.
+        var args = c[0];
+        const runs_as = for (args) |a| {
+            if (std.mem.eql(u8, a, "--run-as")) break true;
+        } else false;
+        if (libnfsd.sys.isRoot() and !runs_as) {
+            args = try std.mem.concat(arena, []const u8, &.{ args, &.{ "--run-as", "nobody" } });
+        }
+        try testing.expectEqual(null, try prepareTest(arena, args, &err.writer));
         try testing.expectStringStartsWith(err.written(), c[1]);
         // A synopsis only for usage errors.
         try testing.expectEqual(std.mem.endsWith(u8, c[1], "usage: znfsd serve "), std.mem.indexOf(u8, err.written(), "usage:") != null);
+    }
+    // As root, without --run-as: refused, naming whom to run as.
+    if (libnfsd.sys.isRoot()) {
+        var err: Io.Writer.Allocating = .init(arena);
+        try testing.expectEqual(null, try prepareTest(arena, &.{ "serve", "/" }, &err.writer));
+        try testing.expectStringStartsWith(err.written(), "znfsd: serve won't run as root; ");
+        try testing.expect(std.mem.indexOf(u8, err.written(), "--run-as") != null);
     }
 }

@@ -7,6 +7,7 @@ const cli = @import("cli.zig");
 const arguments = @import("arguments.zig");
 const daemon = @import("daemon.zig");
 const portmapper = @import("portmapper.zig");
+const users = @import("users.zig");
 
 const usage = cli.usage;
 const version = @import("build_options").version;
@@ -130,4 +131,5 @@ test {
     _ = arguments;
     _ = daemon;
     _ = portmapper;
+    _ = users;
 }

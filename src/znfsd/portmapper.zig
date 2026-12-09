@@ -7,6 +7,7 @@ const posix = std.posix;
 const libnfsd = @import("libnfsd");
 const service = libnfsd.service;
 const cli = @import("cli.zig");
+const users = @import("users.zig");
 const daemon = @import("daemon.zig");
 
 /// Runs the portmapper until SIGINT or SIGTERM.
@@ -60,13 +61,13 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         },
     };
     const binds = try daemon.parseBinds(arena, invocation.globals, stderr) orelse return .{ .exit = 2 };
-    var user: ?User = null;
+    var user: ?users.User = null;
     if (options.run_as) |name| {
         if (!libnfsd.sys.isRoot()) {
             try stderr.writeAll("znfsd: --run-as needs root\n");
             return .{ .exit = 2 };
         }
-        user = User.lookup(arena, name) orelse {
+        user = try users.lookup(arena, name) orelse {
             try stderr.print("znfsd: --run-as {s}: no such user\n", .{name});
             return .{ .exit = 2 };
         };
@@ -81,41 +82,13 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         }
         return .{ .exit = 1 };
     };
-    if (user) |u| if (!become(u.name, u.uid, u.gid, &diag)) {
+    if (user) |u| if (!users.become(u, &diag)) {
         pmap.deinit(io);
         try stderr.print("znfsd: {s}\n", .{diag.message()});
         return .{ .exit = 1 };
     };
     return .{ .bound = pmap };
 }
-
-const User = struct {
-    name: [:0]const u8,
-    uid: u32,
-    gid: u32,
-
-    fn lookup(arena: std.mem.Allocator, name: []const u8) ?User {
-        const z = arena.dupeSentinel(u8, name, 0) catch return null;
-        const pw = std.c.getpwnam(z) orelse return null;
-        return .{ .name = z, .uid = pw.uid, .gid = pw.gid };
-    }
-};
-
-/// Drops root for the user `name`, for good: its groups, then its GID and
-/// UID; checks that root can't be taken back.
-fn become(name: [:0]const u8, uid: u32, gid: u32, diag: *service.Diagnostic) bool {
-    if (initgroups(name, @bitCast(gid)) != 0 or std.c.setgid(gid) != 0 or std.c.setuid(uid) != 0) {
-        diag.set("--run-as {s}: can't drop root", .{name});
-        return false;
-    }
-    if (std.c.setuid(0) == 0) {
-        diag.set("--run-as {s}: root wasn't dropped", .{name});
-        return false;
-    }
-    return true;
-}
-
-extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 
 /// Serves until canceled; if it stops on its own, wakes `run`'s `sigwait`.
 fn serve(pmap: *service.Portmapper, io: Io, gpa: std.mem.Allocator, failure: *?anyerror) void {

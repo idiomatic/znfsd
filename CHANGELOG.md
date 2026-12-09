@@ -9,9 +9,10 @@ The first release.
 ### Added
 
 * `znfsd serve`: an NFS v3 server with MOUNT (versions 1 to 3) built in, over TCP and UDP on ports 2049 and 20048 at each `--bind` (default every address, IPv4 and IPv6), for macOS 15.8+, Linux 6.12+, and Windows 10+ clients mounting with local locks; all 22 NFS procedures
-* One user: `serve` runs as whoever starts it and refuses root (exit 2), reading and writing every file as that user, so it needs no privilege, and new files are that user's
+* One user: `serve` runs as whoever starts it, reading and writing every file as that user, so it needs no privilege, and new files are that user's; as root it exits 2 unless given `--run-as USER`, which binds and registers as root, then takes USER's UID, GID, and groups for good, keeping no capability, before serving
 * Exports on `serve`'s command line, `PATH[:OPTIONS[:CLIENTS]]`, with clients as CIDRs, `@GROUP`s (`--group`), or `*`, the most specific winning whole; nothing is stored, and a bad export exits 2, naming it
-* UID lists: each rule's `writers=` and `readers=` name the AUTH_SYS UIDs that may change and read files (default no writers and every reader); other admitted callers get attributes and mounts only, and ACCESS answers by the lists, within the daemon's own access
+* UID lists: each rule's `writers=` and `readers=` name the AUTH_SYS UIDs, or user names, looked up once at start, that may change and read files, `*` for all, or nothing for none; by default the daemon's user writes and no one else reads, so an export is private until shared; other admitted callers get attributes and mounts only, and ACCESS answers by the lists, within the daemon's own access
+* `serve` logs each rule at start as resolved: path, client, writers, and readers, names beside UIDs
 * Confinement: paths are reached without following links in any component, `..` stops at an export root, nested exports keep their own rules, export roots can't be moved, removed, or replaced, and hosts no rule covers are refused before anything is resolved; MOUNT's EXPORT and DUMP show a caller only its own
 * Durability: directory changes, new files, and SETATTR reach storage before their replies, as RFC 1813 asks; UNSTABLE writes by COMMIT, under a write verifier that changes at each start
 * File handles that survive renames and restarts, name file systems by UUID so they survive reboots and device renumbering, and go stale when their file is removed, even if its inode number is reused; found by the kernel when their last-known path fails (on Linux with only `CAP_DAC_READ_SEARCH` granted, as systemd's `AmbientCapabilities=` does; on macOS with no privilege)
@@ -21,7 +22,7 @@ The first release.
 * Registration of NFS and MOUNT with the host's portmapper, waking macOS's on-demand `rpcbind`; `--no-portmap` to run without one, and `--nfs-port` and `--mount-port` for further instances
 * `znfsd portmap`: a portmapper of its own for hosts without `rpcbind` (Alpine containers), with `--port` and `--run-as USER`
 * SIGINT and SIGTERM stop the daemon after it unregisters, SIGHUP is ignored; `--version`, `--help`, and exit statuses 0, 1, and 2
-* libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`
+* libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`; export options default to no writers and no readers, and UID lists take names only through the embedder's `exports.Uids.Names`
 * Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, with `SHA256SUMS` and build provenance
 * [README.md](README.md) with a systemd unit and a launchd property list, [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md), and the [specifications](docs/specifications/README.md) relied on
 * Tests: unit and loopback tests, fuzz targets for every parser of untrusted input, [`znfst`](test/torture/README.md)'s protocol cases, [process tests](test/process/README.md) of the built daemon, and [`interop`](test/interop/README.md) with Linux's NFS client, all in CI
@@ -30,7 +31,8 @@ The first release.
 
 For those who ran an earlier, untagged build:
 
-* `serve` runs as its user, not root, and acts as no caller: list clients' UIDs in `writers=` and `readers=`, and run it as the exports' owner (systemd's `User=`, launchd's `UserName`)
+* `serve` runs as its user, or as root with `--run-as USER`, and acts as no caller: list clients' UIDs in `writers=` and `readers=`, and run it as the exports' owner (systemd's `User=`, launchd's `UserName`, or `--run-as`)
+* Exports default to the daemon's user as their only writer and no readers, not every reader: give `readers=*` for the earlier default
 * Exports and groups are given only on `serve`'s command line; changing them means a restart
 * Clients mount without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
 * `serve` registers NFS and MOUNT alone
@@ -40,5 +42,5 @@ For those who ran an earlier, untagged build:
 
 * NLM and NSM (lockd and statd), with `--lock-port` and `--stat-port`
 * The config file, the state file, and the control socket (`--config`, `--state`, `--socket`), and with them the `export`, `group`, `map`, `mount`, `lock`, `stop`, and `activity` commands
-* `rw`, `ro`, `squash=`, maps (`map=`, `--map`), and `serve --run-as`
+* `rw`, `ro`, `squash=`, and maps (`map=`, `--map`)
 * libnfsd's `nlm`, `nsm`, `locks`, and `callback` modules, `exports.MapEntry`, `exports.Ids`, `Table.maps`, and `Options.read_only`

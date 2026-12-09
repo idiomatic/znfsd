@@ -4,27 +4,54 @@ const std = @import("std");
 const net = std.Io.net;
 const sys = @import("sys.zig");
 
-/// Client UIDs (AUTH_SYS): all, or those listed.
+/// Client UIDs (AUTH_SYS): all, or those listed, perhaps none.
 pub const Uids = union(enum) {
     all,
     list: []const u32,
 
-    pub const ParseError = error{BadUids};
+    pub const none: Uids = .{ .list = &.{} };
 
-    /// Parses `*` or `UID[+UID ...]`, the list in `arena`.
-    pub fn parse(arena: std.mem.Allocator, text: []const u8) (ParseError || std.mem.Allocator.Error)!Uids {
+    pub const ParseError = error{
+        /// Not `*`, nothing, or IDs joined by `+`; or, with no `Names`
+        /// given, an ID that isn't a UID.
+        BadUids,
+        /// A name `Names` found no user for.
+        UnknownUser,
+    };
+
+    /// User names' UIDs, from the embedder's user database: libnfsd has
+    /// none. `lookup` returns null for a name no user has.
+    pub const Names = struct {
+        ptr: *anyopaque,
+        lookup: *const fn (ptr: *anyopaque, name: []const u8) ?u32,
+    };
+
+    /// Parses `*` (all), nothing (none), or `ID[+ID ...]`, the list in
+    /// `arena`. An ID of digits only is a UID; any other is a user name,
+    /// looked up in `names`, and with none given, refused.
+    pub fn parse(arena: std.mem.Allocator, text: []const u8, names: ?Names) (ParseError || std.mem.Allocator.Error)!Uids {
         if (std.mem.eql(u8, text, "*")) return .all;
-        if (text.len == 0) return error.BadUids;
+        if (text.len == 0) return none;
         const list = try arena.alloc(u32, std.mem.countScalar(u8, text, '+') + 1);
         var it = std.mem.splitScalar(u8, text, '+');
         for (list) |*u| {
             const word = it.next().?;
-            // Digits only: no sign, no `_`, no base prefix.
-            if (word.len == 0) return error.BadUids;
-            for (word) |ch| if (!std.ascii.isDigit(ch)) return error.BadUids;
-            u.* = std.fmt.parseInt(u32, word, 10) catch return error.BadUids;
+            // `*` only alone, as it would hide the others.
+            if (word.len == 0 or std.mem.eql(u8, word, "*")) return error.BadUids;
+            u.* = if (isUid(word))
+                // Digits only: no sign, no `_`, no base prefix.
+                std.fmt.parseInt(u32, word, 10) catch return error.BadUids
+            else if (names) |n|
+                n.lookup(n.ptr, word) orelse return error.UnknownUser
+            else
+                return error.BadUids;
         }
         return .{ .list = list };
+    }
+
+    fn isUid(word: []const u8) bool {
+        for (word) |ch| if (!std.ascii.isDigit(ch)) return false;
+        return true;
     }
 
     pub fn has(u: Uids, uid: u32) bool {
@@ -34,7 +61,7 @@ pub const Uids = union(enum) {
         };
     }
 
-    /// Writes `*` or `UID[+UID ...]`, as `parse` reads it.
+    /// Writes `*`, nothing, or `UID[+UID ...]`, as `parse` reads it.
     pub fn format(u: Uids, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (u) {
             .all => try w.writeByte('*'),
@@ -47,21 +74,21 @@ pub const Uids = union(enum) {
 };
 
 /// How a rule exports its path: which client UIDs may change it, and
-/// which may read it. A writer reads too.
+/// which may read it. A writer reads too. Both default to none, so a rule
+/// shares nothing until its lists say.
 pub const Options = struct {
-    /// Default none: read-only.
-    writers: Uids = .{ .list = &.{} },
-    readers: Uids = .all,
+    writers: Uids = .none,
+    readers: Uids = .none,
 
     pub const ParseError = error{UnknownOption} || Uids.ParseError;
 
     /// Applies one `OPTION` word (`writers=...`, `readers=...`), lists in
-    /// `arena`.
-    pub fn apply(o: *Options, arena: std.mem.Allocator, word: []const u8) (ParseError || std.mem.Allocator.Error)!void {
+    /// `arena`, names looked up in `names` (`Uids.parse`).
+    pub fn apply(o: *Options, arena: std.mem.Allocator, word: []const u8, names: ?Uids.Names) (ParseError || std.mem.Allocator.Error)!void {
         if (std.mem.startsWith(u8, word, "writers=")) {
-            o.writers = try .parse(arena, word["writers=".len..]);
+            o.writers = try .parse(arena, word["writers=".len..], names);
         } else if (std.mem.startsWith(u8, word, "readers=")) {
-            o.readers = try .parse(arena, word["readers=".len..]);
+            o.readers = try .parse(arena, word["readers=".len..], names);
         } else {
             return error.UnknownOption;
         }
@@ -639,37 +666,62 @@ test "options: UID lists" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // By default, no writers and every reader: read-only.
+    // By default, no writers and no readers: nothing shared.
     var o: Options = .{};
-    try testing.expect(!o.mayWrite(0));
-    try testing.expect(o.mayRead(0) and o.mayRead(4242));
+    for ([_]u32{ 0, 501, 4242 }) |uid| try testing.expect(!o.mayWrite(uid) and !o.mayRead(uid));
 
-    try o.apply(arena, "writers=501+1000");
-    try o.apply(arena, "readers=2001");
+    try o.apply(arena, "writers=501+1000", null);
+    try o.apply(arena, "readers=2001", null);
     try testing.expect(o.mayWrite(501) and o.mayWrite(1000));
     try testing.expect(!o.mayWrite(2001) and !o.mayWrite(0));
     // A writer reads too; others only if listed.
     try testing.expect(o.mayRead(501) and o.mayRead(2001));
     try testing.expect(!o.mayRead(0) and !o.mayRead(4242));
 
-    try o.apply(arena, "writers=*");
+    try o.apply(arena, "writers=*", null);
     try testing.expect(o.mayWrite(0) and o.mayWrite(4242) and o.mayRead(4242));
-    try o.apply(arena, "readers=0");
+    try o.apply(arena, "readers=0", null);
     try testing.expect(o.readers.has(0) and !o.readers.has(1));
+    // Nothing is none.
+    try o.apply(arena, "writers=", null);
+    try o.apply(arena, "readers=", null);
+    try testing.expect(!o.mayWrite(0) and !o.mayRead(0));
 
-    for ([_][]const u8{ "writers=", "readers=+1", "writers=1+", "writers=hal", "writers=-1", "writers=4294967296", "writers=0x10", "readers=1_0" }) |bad| {
-        try testing.expectError(error.BadUids, o.apply(arena, bad));
+    // Names are the embedder's: without a database, refused.
+    for ([_][]const u8{ "readers=+1", "writers=1+", "writers=1++2", "writers=hal", "writers=-1", "writers=4294967296", "writers=0x10", "readers=1_0", "readers=*+1", "readers=1+*" }) |bad| {
+        try testing.expectError(error.BadUids, o.apply(arena, bad, null));
     }
     for ([_][]const u8{ "rw", "ro", "squash=all", "map=art", "async" }) |gone| {
-        try testing.expectError(error.UnknownOption, o.apply(arena, gone));
+        try testing.expectError(error.UnknownOption, o.apply(arena, gone, null));
     }
 
     var buf: [64]u8 = undefined;
-    for ([_][]const u8{ "*", "0", "501+1000+4294967295" }) |text| {
+    for ([_][]const u8{ "*", "", "0", "501+1000+4294967295" }) |text| {
         var w: std.Io.Writer = .fixed(&buf);
-        try (try Uids.parse(arena, text)).format(&w);
+        try (try Uids.parse(arena, text, null)).format(&w);
         try testing.expectEqualStrings(text, w.buffered());
     }
+}
+
+test "options: names, looked up in the embedder's database; digits a UID" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Db = struct {
+        fn lookup(_: *anyopaque, name: []const u8) ?u32 {
+            if (std.mem.eql(u8, name, "art")) return 501;
+            // A name of digits would be taken as a UID, never looked up.
+            if (std.mem.eql(u8, name, "1000")) return 7;
+            return null;
+        }
+    };
+    var unused: u8 = 0;
+    const names: Uids.Names = .{ .ptr = &unused, .lookup = Db.lookup };
+    try testing.expectEqualSlices(u32, &.{ 501, 1000, 2 }, (try Uids.parse(arena, "art+1000+2", names)).list);
+    try testing.expectError(error.UnknownUser, Uids.parse(arena, "art+skynet", names));
+    try testing.expectError(error.BadUids, Uids.parse(arena, "art+", names));
+    try testing.expectError(error.BadUids, Uids.parse(arena, "4294967296", names));
+    try testing.expectEqual(Uids.all, try Uids.parse(arena, "*", names));
 }
 
 test "CIDRs contain addresses, including IPv4-mapped ones" {

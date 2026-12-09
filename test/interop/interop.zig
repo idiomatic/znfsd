@@ -63,7 +63,7 @@ const server_gid: c.gid_t = 4321;
 const other_uid: c.uid_t = 4322;
 /// The kernel client's export: root (in-process checks) and the server's
 /// user write; everyone reads.
-const exp_options = std.fmt.comptimePrint("writers=0+{d}", .{server_uid});
+const exp_options = std.fmt.comptimePrint("writers=0+{d},readers=*", .{server_uid});
 
 /// Seconds a command may take unless it says otherwise.
 const default_timeout = 600;
@@ -578,7 +578,8 @@ const Ctx = struct {
         }, .{ .cwd = x.w });
     }
 
-    /// `serve` refuses root, exiting 2, before binding anything.
+    /// `serve` refuses root without `--run-as`, exiting 2, before binding
+    /// anything.
     fn serveRefusesRoot(x: *Ctx) !bool {
         const r = try x.run(&.{ x.bin, "serve", "--no-portmap", "--nfs-port", "12049", "--mount-port", "12048", try x.path("exp") }, .{ .timeout = 30 });
         return x.check(r.outcome == .exited and r.outcome.exited == 2, "serve as root didn't exit 2", .{});
@@ -955,7 +956,7 @@ const Ctx = struct {
     fn serveArgv(x: *Ctx) ![]const []const u8 {
         return x.arena.dupe([]const u8, &.{
             x.bin,                                                                "--bind",                                                           "0.0.0.0",                                                       "serve",
-            try x.fmt("{s}:{s}:{s}", .{ try x.path("exp"), exp_options, x.cli }), try x.fmt("{s}:writers=*", .{try x.path("t/rw")}),                  try x.fmt("{s}:writers=*", .{try x.path("t/rw/outer/nested")}),  try x.fmt("{s}:readers=*", .{try x.path("t/ro")}),
+            try x.fmt("{s}:{s}:{s}", .{ try x.path("exp"), exp_options, x.cli }), try x.fmt("{s}:writers=*", .{try x.path("t/rw")}),                  try x.fmt("{s}:writers=*", .{try x.path("t/rw/outer/nested")}),  try x.fmt("{s}:writers=,readers=*", .{try x.path("t/ro")}),
             try x.fmt("{s}:writers=4242,readers=4243", .{try x.path("t/lists")}), try x.fmt("{s}:writers=*:{s}", .{ try x.path("t/v4only"), x.cli }), try x.fmt("{s}:writers=*:192.0.2.1", .{try x.path("t/hidden")}),
         });
     }

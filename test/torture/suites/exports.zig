@@ -14,7 +14,7 @@ pub const cases = [_]h.Case{
     .{ .name = "exports.root-rename-rmdir", .spec = "AGENTS.md Export roots (RENAME and RMDIR answer ACCES)", .run = rootRenameRmdir },
     .{ .name = "exports.holder-rename", .spec = "AGENTS.md Export roots (or of a directory holding one)", .run = holderRename },
     .{ .name = "exports.onto-root", .spec = "AGENTS.md Export roots (RENAME or LINK onto one's place)", .run = ontoRoot },
-    .{ .name = "exports.ro-refusals", .spec = "AGENTS.md UID lists (default no writers); AGENTS.md Procedures (else ACCES); Linux: NFS3ERR_ROFS", .run = roRefusals },
+    .{ .name = "exports.ro-refusals", .spec = "AGENTS.md UID lists (nothing for none); AGENTS.md Procedures (else ACCES); Linux: NFS3ERR_ROFS", .run = roRefusals },
     .{ .name = "exports.ro-access", .spec = "RFC 1813 §3.3.4; AGENTS.md ACCESS", .run = roAccess },
     .{ .name = "exports.writer", .spec = "AGENTS.md UID lists; AGENTS.md Procedures (changes need a writer)", .run = writer },
     .{ .name = "exports.reader", .spec = "AGENTS.md Procedures (reads need a reader, changes a writer)", .run = reader },

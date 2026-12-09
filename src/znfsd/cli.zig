@@ -71,6 +71,8 @@ pub const Serve = struct {
     nfs_port: ?u16 = null,
     mount_port: ?u16 = null,
     no_portmap: bool = false,
+    /// The user to run as, once bound, when started as root.
+    run_as: ?[]const u8 = null,
     /// `GROUP:CLIENT[,CLIENT ...]`, unparsed.
     groups: []const []const u8 = &.{},
     /// `PATH[:OPTIONS[:CLIENTS]]`, unparsed.
@@ -78,7 +80,7 @@ pub const Serve = struct {
 };
 
 /// `serve` options that take a value.
-const ServeOption = enum { @"nfs-port", @"mount-port", group };
+const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as", group };
 
 pub const ServeError = error{ MissingValue, UnknownOption, BadPort, NoExport, OutOfMemory };
 
@@ -104,6 +106,7 @@ pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError
         switch (option) {
             .@"nfs-port" => s.nfs_port = try parsePort(value),
             .@"mount-port" => s.mount_port = try parsePort(value),
+            .@"run-as" => s.run_as = value,
             .group => try groups.append(arena, value),
         }
     }
@@ -227,8 +230,11 @@ test "serve options, repeated groups, and exports" {
     const s = try parseServe(arena.allocator(), &.{
         "--nfs-port", "12049",           "--no-portmap", "/srv/media",
         "--group",    "lab:10.1.0.0/16", "--group",      "ops:fd00::/8",
-        "/srv/home",
+        "/srv/home",  "--run-as",        "art",
     });
+    try testing.expectEqualStrings("art", s.run_as.?);
+    try testing.expectEqual(null, (try parseServe(arena.allocator(), &.{"/srv"})).run_as);
+    try testing.expectError(error.MissingValue, parseServe(arena.allocator(), &.{ "/srv", "--run-as" }));
     try testing.expectEqual(12049, s.nfs_port.?);
     try testing.expectEqual(null, s.mount_port);
     try testing.expect(s.no_portmap);
@@ -258,7 +264,7 @@ test "portmap takes global binds, --port, and --run-as" {
     try testing.expectError(error.MissingValue, parsePortmap(&.{"--port"}));
     try testing.expectError(error.MissingValue, parsePortmap(&.{"--run-as"}));
     try testing.expectError(error.BadPort, parsePortmap(&.{ "--port", "skynet" }));
-    // --run-as is portmap's alone now, not a global option.
+    // --run-as is portmap's and serve's, not a global option.
     try testing.expectError(error.UnknownOption, parseTest(&.{ "--run-as", "art", "portmap" }));
 }
 
@@ -296,6 +302,7 @@ test "usage errors show the command's synopsis, or the global options'" {
     try testing.expectEqualStrings(
         \\znfsd: serve: give at least one export
         \\usage: znfsd serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
+        \\                   [--run-as USER]
         \\                   [--group GROUP:CLIENT[,CLIENT ...] ...]
         \\                   PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
         \\

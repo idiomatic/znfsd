@@ -75,6 +75,7 @@ src/
     main.zig         global flags, run a command
     cli.zig          argument parsing
     usage.txt        help output
+    users.zig        user names, dropping root
     arguments.zig    serve's exports and groups
     daemon.zig       serve
     portmapper.zig   znfsd portmap
@@ -118,10 +119,11 @@ libnfsd/nfs: exports, fh, files, mount, rpc, server, sys, xdr
 libnfsd/fuzz: exports, fh, files, mount, nfs, portmap, rpc, server, sys, xdr
 libnfsd/root: exports, fh, files, fuzz, mount, nfs, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
 znfsd/cli:
-znfsd/arguments: libnfsd
-znfsd/daemon: libnfsd, arguments, cli
-znfsd/portmapper: libnfsd, cli, daemon
-znfsd/main: arguments, cli, daemon, portmapper
+znfsd/users: libnfsd
+znfsd/arguments: libnfsd, users
+znfsd/daemon: libnfsd, arguments, cli, users
+znfsd/portmapper: libnfsd, cli, daemon, users
+znfsd/main: arguments, cli, daemon, portmapper, users
 ```
 
 ---

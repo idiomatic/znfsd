@@ -7,12 +7,13 @@
 //! `/tmp`, so test binaries can run at once. Every daemon started is
 //! stopped and reaped before its test returns; on Linux, one whose test
 //! process dies is killed with it. As root (only on Linux, in a throwaway
-//! container), `serve` runs as `nobody`, as it refuses root.
+//! container), `serve` is started as `nobody`, as it refuses root.
 //!
 //! Root cases (named `root: ...`, below) run only on Linux as root with
 //! ZNFSD_PROCESS_ROOT=1 and nothing at 127.0.0.1:111, as in a throwaway
-//! container: `serve` refusing root, and `znfsd portmap` on port 111, with
-//! `--run-as` and with `serve` registering. Elsewhere they skip.
+//! container: `serve` refusing root without `--run-as`, `serve --run-as`,
+//! and `znfsd portmap` on port 111, with `--run-as` and with `serve`
+//! registering. Elsewhere they skip.
 //!
 //! Each test names the AGENTS.md line it checks.
 
@@ -43,6 +44,18 @@ fn isRoot() bool {
 const writer: cl.Cred = .{ .uid = 1001, .gid = 1001 };
 const reader: cl.Cred = .{ .uid = 1002, .gid = 1002 };
 const stranger: cl.Cred = .{ .uid = 1003, .gid = 1003 };
+
+/// The UID `serve` runs as, unless given `--run-as`: the tests', or as
+/// root, `nobody`'s.
+fn daemonUid() !u32 {
+    return if (isRoot()) (try serveUser()).uid else std.c.geteuid();
+}
+
+/// A client claiming the daemon's own UID.
+fn daemonCred() !cl.Cred {
+    const uid = try daemonUid();
+    return .{ .uid = uid, .gid = uid };
+}
 
 // ---------------------------------------------------------------- run directory
 
@@ -571,9 +584,9 @@ test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
 }
 
 // AGENTS.md, Identity and access, UID lists: "each rule's `writers` and
-// `readers` list client UIDs (AUTH_SYS), or `*` for all; default no
-// writers, `readers=*`; a writer is a reader too"; Procedures; ACCESS;
-// and Exports, MNT: "UID lists don't apply".
+// `readers` list client UIDs (AUTH_SYS) ..., `*` for all, or nothing
+// (`readers=`) for none; ... a writer is a reader too"; Procedures;
+// ACCESS; and Exports, MNT: "UID lists don't apply".
 test "UID lists: a writer writes, a reader reads but can't write, and others can't look up" {
     const r = try Run.init();
     defer r.deinit();
@@ -582,8 +595,8 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
     try Io.Dir.cwd().createDir(r.io, open_dir, .default_dir);
     try r.write("open/seed", "seed\n");
     const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
-    // `open` with the defaults: read-only, to every UID.
-    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{open_dir});
+    // `open`: read-only, to every UID.
+    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:writers=,readers=*:127.0.0.1", .{open_dir});
     var d = try Daemon.start(r, .{ .args = &.{ try r.exportWith(uids), open_export } });
     defer d.deinit();
     errdefer d.showLog();
@@ -604,7 +617,7 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
         try testing.expectEqual(cl.Status.ok, (try n.commit(made)).status);
         const seed = try handle(try n.lookup(root, "seed"));
         try testing.expectEqual(cl.Status.ok, try n.read(seed, 5));
-        // With the defaults, no one writes, not even this export's writer.
+        // With no writers, no one writes, not even this export's writer.
         try testing.expectEqual(cl.Status.acces, statusOf(try n.create(open_root, "made")));
         try testing.expectEqual(cl.Status.ok, statusOf(try n.lookup(open_root, "seed")));
     }
@@ -752,7 +765,7 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
     const r = try Run.init();
     defer r.deinit();
     const missing = try r.path("missing");
-    const cases = [_][]const u8{ missing, try r.exportWith("rw"), try r.exportWith("writers=art") };
+    const cases = [_][]const u8{ missing, try r.exportWith("rw"), try r.exportWith("writers=1+znfsd-no-such-user") };
     for (cases) |arg| {
         var d = try Daemon.spawnOnly(r, .{ .args = &.{arg} });
         defer d.deinit();
@@ -762,6 +775,110 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
         try testing.expect(std.mem.indexOf(u8, text, arg) != null);
         try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
     }
+    // A name no user has is named.
+    const text = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s}: no user is named znfsd-no-such-user\n", .{cases[2]});
+    var d = try Daemon.spawnOnly(r, .{ .args = &.{cases[2]} });
+    defer d.deinit();
+    _ = try d.wait(10_000);
+    try testing.expectEqualStrings(text, try d.logText());
+}
+
+// AGENTS.md, Identity and access, UID lists: "default `writers` the
+// daemon's user's UID (after `--run-as`) and `readers` empty, so an
+// export is its user's alone"; and Start: "`serve` logs each rule as
+// resolved".
+test "by default, an export is the daemon's own UID's alone, as its log says" {
+    const r = try Run.init();
+    defer r.deinit();
+    try r.write("share/seed", "seed\n");
+    const own = try daemonCred();
+    var d = try Daemon.start(r, .{ .args = &.{try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share})} });
+    defer d.deinit();
+    errdefer d.showLog();
+    const root = (try mnt(&d, r.share, stranger)).?;
+    const asked = cl.access.read | cl.access.lookup | cl.access.modify | cl.access.extend | cl.access.delete;
+    {
+        const n: Nfs = try .open(&d, own);
+        defer n.close();
+        try testing.expectEqual(asked, try n.access(root, asked));
+        const seed = try handle(try n.lookup(root, "seed"));
+        try testing.expectEqual(cl.Status.ok, try n.read(seed, 5));
+        const made = try handle(try n.create(root, "made"));
+        try testing.expectEqual(cl.Status.ok, (try n.write(made, 0, "made\n")).status);
+        try testing.expectEqual(cl.Status.ok, (try n.commit(made)).status);
+    }
+    for ([_]cl.Cred{ writer, reader, stranger, .{ .uid = 0, .gid = 0 } }) |cred| {
+        if (cred.uid == own.uid) continue;
+        const n: Nfs = try .open(&d, cred);
+        defer n.close();
+        try testing.expectEqual(@as(u32, 0), try n.access(root, asked));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.lookup(root, "seed")));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    try d.stop();
+    try testing.expectEqualStrings("made\n", try r.read("share/made"));
+    try testing.expectError(error.FileNotFound, r.read("share/skynet"));
+    const log = try d.logText();
+    const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d}", .{ r.share, own.uid });
+    try testing.expect(std.mem.indexOf(u8, log, line) != null);
+    try testing.expect(std.mem.indexOf(u8, log, "; readers none\n") != null);
+}
+
+// AGENTS.md, Identity and access, User names: "an ID of digits only is a
+// UID, any other a name, looked up once, at start, ... and taken as that
+// UID"; and Start: "names beside their UIDs".
+test "a user name in writers stands for its UID" {
+    const r = try Run.init();
+    defer r.deinit();
+    // `nobody` is on every host: 65534 on Linux, 4294967294 on macOS.
+    const pw = std.c.getpwnam("nobody") orelse return error.NoUserNobody;
+    const named: cl.Cred = .{ .uid = pw.uid, .gid = pw.gid };
+    const args = try std.fmt.allocPrint(r.arena.allocator(), "writers=nobody,readers={d}", .{reader.uid});
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith(args)} });
+    defer d.deinit();
+    errdefer d.showLog();
+    const root = (try mnt(&d, r.share, stranger)).?;
+    {
+        const n: Nfs = try .open(&d, named);
+        defer n.close();
+        _ = try handle(try n.create(root, "by-nobody"));
+    }
+    {
+        const n: Nfs = try .open(&d, reader);
+        defer n.close();
+        _ = try handle(try n.lookup(root, "by-nobody"));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    // The daemon's own UID, no longer the default writer, is no one here.
+    if (try daemonUid() != named.uid) {
+        const n: Nfs = try .open(&d, try daemonCred());
+        defer n.close();
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.lookup(root, "by-nobody")));
+    }
+    try d.stop();
+    const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d} (nobody); readers {d}\n", .{ r.share, named.uid, reader.uid });
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
+}
+
+// AGENTS.md, Identity and access, UID lists: "or nothing (`readers=`) for
+// none".
+test "empty lists admit no one, not even the daemon's own UID" {
+    const r = try Run.init();
+    defer r.deinit();
+    try r.write("share/seed", "seed\n");
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("writers=,readers=")} });
+    defer d.deinit();
+    errdefer d.showLog();
+    const root = (try mnt(&d, r.share, stranger)).?;
+    for ([_]cl.Cred{ try daemonCred(), writer, .{ .uid = 0, .gid = 0 } }) |cred| {
+        const n: Nfs = try .open(&d, cred);
+        defer n.close();
+        try testing.expectEqual(cl.Status.ok, try n.getattr(root));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.lookup(root, "seed")));
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    try d.stop();
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none\n") != null);
 }
 
 // AGENTS.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
@@ -1004,10 +1121,10 @@ fn getport(r: *Run, prog: u32, vers: u32) !u32 {
     return dec.u32_();
 }
 
-// AGENTS.md, Identity and access, Not root: "`serve` as root exits 2,
-// saying to run it as the exports' owner (systemd's `User=`, launchd's
-// `UserName`)".
-test "root: serve refuses root, exit 2, saying whom to run it as" {
+// AGENTS.md, Identity and access, Not root: "`serve` as root exits 2
+// unless given `--run-as USER`, saying to run it as the exports' owner
+// (systemd's `User=`, launchd's `UserName`) or with `--run-as`".
+test "root: serve refuses root without --run-as, exit 2, saying whom to run it as" {
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
@@ -1016,7 +1133,7 @@ test "root: serve refuses root, exit 2, saying whom to run it as" {
     const e = try d.wait(10_000);
     const text = try d.logText();
     try testing.expectEqual(@as(?u8, 2), e.code);
-    for ([_][]const u8{ "root", "User=", "UserName" }) |word| {
+    for ([_][]const u8{ "root", "User=", "UserName", "--run-as" }) |word| {
         try testing.expect(std.mem.indexOf(u8, text, word) != null);
     }
     try testing.expect(std.mem.indexOf(u8, text, "usage") == null);
@@ -1048,6 +1165,61 @@ test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     try pm.stop();
 }
 
+// AGENTS.md, Identity and access, `--run-as USER`: "as root, `serve` binds
+// every port, then takes USER's UID, primary GID, and supplementary groups
+// for good, before serving anything, keeping no capability"; UID lists:
+// "default `writers` the daemon's user's UID (after `--run-as`)"; and
+// Network and portmapper, Registration.
+test "root: serve --run-as drops root once bound, serves as its user, and unregisters" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    const user = try nobody();
+    var pm = try startPortmap(r, &.{});
+    defer pm.deinit();
+    errdefer pm.showLog();
+    var d = try Daemon.start(r, .{ .as_root = true, .no_portmap = false, .args = &.{ "--run-as", "nobody", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
+    defer d.deinit();
+    errdefer d.showLog();
+    // It answers only once root is dropped, in every thread.
+    for (try Ids.tasks(r, d.pid)) |ids| {
+        try testing.expectEqual(@as([4]u32, @splat(user.uid)), ids.uids);
+        try testing.expectEqual(@as([4]u32, @splat(user.gid)), ids.gids);
+        for (ids.groups) |g| try testing.expect(g != 0);
+        try testing.expectEqual(@as(u64, 0), ids.cap_prm);
+        try testing.expectEqual(@as(u64, 0), ids.cap_eff);
+    }
+    try testing.expectEqual(@as(u32, d.ports.nfs), try getport(r, 100003, 3));
+
+    // The default writer is nobody, whose files these are.
+    const root = (try mnt(&d, r.share, stranger)).?;
+    {
+        const n: Nfs = try .open(&d, .{ .uid = user.uid, .gid = user.gid });
+        defer n.close();
+        _ = try handle(try n.create(root, "made"));
+    }
+    {
+        const n: Nfs = try .open(&d, .{ .uid = 0, .gid = 0 });
+        defer n.close();
+        try testing.expectEqual(cl.Status.acces, statusOf(try n.create(root, "skynet")));
+    }
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const made = try std.fmt.allocPrintSentinel(r.arena.allocator(), "{s}/made", .{r.share}, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(linux.AT.FDCWD, made, 0, .{ .UID = true }, &st)));
+        try testing.expectEqual(user.uid, st.uid);
+    }
+
+    // Registered as root, from a reserved port, and unregistered after.
+    try d.stop();
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));
+    const line = try std.fmt.allocPrint(r.arena.allocator(), ": writers {d} (nobody); readers none\n", .{user.uid});
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
+    try pm.stop();
+}
+
 // AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
 // root once bound, giving USER nothing".
 test "root: portmap --run-as drops root once bound, and still serves" {
@@ -1075,17 +1247,40 @@ test "root: portmap --run-as drops root once bound, and still serves" {
     try pm.stop();
 }
 
-/// A process's real, effective, saved, and file-system IDs, and its
-/// supplementary groups, from /proc/PID/status.
+/// A process's or thread's real, effective, saved, and file-system IDs,
+/// its supplementary groups, and its permitted and effective
+/// capabilities, from /proc/PID/status.
 const Ids = struct {
     uids: [4]u32,
     gids: [4]u32,
     groups: []const u32,
+    cap_prm: u64 = 0,
+    cap_eff: u64 = 0,
 
     fn of(r: *Run, pid: std.c.pid_t) !Ids {
+        return read(r, try std.fmt.allocPrint(r.arena.allocator(), "/proc/{d}/status", .{pid}));
+    }
+
+    /// Each of the process's threads', as IDs are per thread in Linux's
+    /// kernel, and libc changes them in every one.
+    fn tasks(r: *Run, pid: std.c.pid_t) ![]const Ids {
+        const a = r.arena.allocator();
+        const dir_path = try std.fmt.allocPrint(a, "/proc/{d}/task", .{pid});
+        var dir = try Io.Dir.cwd().openDir(r.io, dir_path, .{ .iterate = true });
+        defer dir.close(r.io);
+        var list: std.ArrayList(Ids) = .empty;
+        var it = dir.iterate();
+        while (try it.next(r.io)) |entry| {
+            try list.append(a, try read(r, try std.fmt.allocPrint(a, "{s}/{s}/status", .{ dir_path, entry.name })));
+        }
+        if (list.items.len == 0) return error.NoTasks;
+        return list.items;
+    }
+
+    fn read(r: *Run, status_path: []const u8) !Ids {
         const a = r.arena.allocator();
         // Read to its end, as /proc reports a size of 0.
-        const fd = std.c.open(try std.fmt.allocPrintSentinel(a, "/proc/{d}/status", .{pid}, 0), .{ .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        const fd = std.c.open(try a.dupeSentinel(u8, status_path, 0), .{ .CLOEXEC = true }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.NoStatus;
         defer _ = std.c.close(fd);
         const buf = try a.alloc(u8, 1 << 16);
@@ -1108,6 +1303,9 @@ const Ids = struct {
                 const into = if (key[0] == 'U') &ids.uids else &ids.gids;
                 for (into) |*x| x.* = try std.fmt.parseInt(u32, words.next() orelse return error.BadStatus, 10);
                 seen += 1;
+            } else if (std.mem.eql(u8, key, "CapPrm") or std.mem.eql(u8, key, "CapEff")) {
+                const value = try std.fmt.parseInt(u64, words.next() orelse return error.BadStatus, 16);
+                if (key[3] == 'P') ids.cap_prm = value else ids.cap_eff = value;
             } else if (std.mem.eql(u8, key, "Groups")) {
                 var list: std.ArrayList(u32) = .empty;
                 while (words.next()) |w| try list.append(a, try std.fmt.parseInt(u32, w, 10));
