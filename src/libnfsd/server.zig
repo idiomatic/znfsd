@@ -96,6 +96,8 @@ pub const Observed = struct {
     nanoseconds: u64,
 };
 
+/// Told of every call answered (`Observed`), in the call's task, so
+/// `observe` should be quick.
 pub const Observer = struct {
     ptr: *anyopaque,
     observe: *const fn (ptr: *anyopaque, io: Io, call: Observed) void,

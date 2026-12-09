@@ -9,6 +9,7 @@ const portmap = @import("portmap.zig");
 const sys = @import("sys.zig");
 const uncancelable = @import("uncancelable.zig");
 
+/// The port each service listens on, at every bound address; 0 picks one.
 pub const Ports = struct {
     nfs: u16 = 2049,
     mount: u16 = 20048,
@@ -16,6 +17,7 @@ pub const Ports = struct {
     lock: u16 = 32803,
 };
 
+/// The services whose ports programs listen on: `Ports`' fields.
 pub const Service = enum { nfs, mount, stat, lock };
 
 /// A program and the service whose port it listens on.
@@ -24,6 +26,7 @@ pub const Registration = struct {
     service: Service,
 };
 
+/// How `run` listens, registers, and serves.
 pub const Config = struct {
     /// Addresses to listen on; their ports are ignored.
     binds: []const net.IpAddress,
@@ -44,11 +47,14 @@ pub const Config = struct {
     observer: ?*const server.Observer = null,
 };
 
+/// `Config.after_bind`: `call` returns false, having set `diag`, to stop
+/// `run` with `error.AfterBindFailed`.
 pub const AfterBind = struct {
     ptr: *anyopaque,
     call: *const fn (ptr: *anyopaque, diag: *Diagnostic) bool,
 };
 
+/// Why `run` or `Portmapper.bind` failed; the `Diagnostic` says more.
 pub const Error = error{
     /// A port is taken, e.g., by the host's own NFS services.
     PortInUse,
@@ -150,6 +156,7 @@ fn serveAll(io: Io, gpa: std.mem.Allocator, listeners: []Listener, options: serv
     try group.await(io);
 }
 
+/// How `Portmapper.bind` listens and serves.
 pub const PortmapConfig = struct {
     /// Addresses to listen on; their ports are ignored.
     binds: []const net.IpAddress,

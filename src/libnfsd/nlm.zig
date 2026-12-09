@@ -56,10 +56,10 @@ pub const callback_limits: quota.Limits = .{
 pub const silent_life: Io.Clock.Duration = .{ .raw = .fromSeconds(30), .clock = .awake };
 
 /// The most hosts remembered as silent; the soonest to expire makes way.
-pub const silent_capacity = 256;
+const silent_capacity = 256;
 
 /// The length of the cookies GRANTED_MSG sends.
-pub const grant_cookie_len = 8;
+const grant_cookie_len = 8;
 
 /// The most bytes of results a call has: TEST's refusal, with its cookie
 /// and the holder's owner handle, each up to `max_netobj`.
@@ -200,6 +200,9 @@ const Grant = struct {
     due: Io.Clock.Timestamp,
 };
 
+/// The NLM program (version 4): locks taken in `locks` on files `nfs`
+/// names, their hosts monitored through `nsm`, blocked requests granted
+/// by callback.
 pub const Nlm = struct {
     gpa: std.mem.Allocator,
     nfs: *Nfs,
@@ -311,7 +314,7 @@ pub const Nlm = struct {
     /// address `key` (`nsm.addressText`), everywhere, as for an
     /// administrator, then grants what waited on them. Returns how many
     /// locks went.
-    pub fn releaseHost(n: *Nlm, io: Io, key: []const u8) !usize {
+    pub fn releaseHost(n: *Nlm, io: Io, key: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!usize {
         const released = try n.locks.releaseHost(io, key);
         const Match = struct {
             key: []const u8,
@@ -328,7 +331,7 @@ pub const Nlm = struct {
     /// Releases the locks and waits on `file` held under the name `key`, or
     /// from the address `key`, then grants what waited on them. Returns how
     /// many locks went.
-    pub fn releaseHostFile(n: *Nlm, io: Io, key: []const u8, file: locks_.File) !usize {
+    pub fn releaseHostFile(n: *Nlm, io: Io, key: []const u8, file: locks_.File) (std.mem.Allocator.Error || Io.Cancelable)!usize {
         const released = try n.locks.releaseHostFile(io, key, file);
         const Match = struct {
             key: []const u8,

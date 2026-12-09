@@ -47,6 +47,7 @@ pub const Status = enum(u32) {
 
 const exportId = exports.exportId;
 
+/// A client's mount of a path, as MNT recorded it.
 pub const Record = struct {
     host: []const u8,
     path: []const u8,
@@ -55,6 +56,7 @@ pub const Record = struct {
 /// Where an embedder keeps mount records across restarts.
 pub const Store = struct {
     ptr: *anyopaque,
+    /// Records `host`'s mount of `path`.
     mounted: *const fn (ptr: *anyopaque, host: []const u8, path: []const u8) void,
     /// Forgets `host`'s mount of `path`.
     unmounted: *const fn (ptr: *anyopaque, host: []const u8, path: []const u8) void,
@@ -62,6 +64,17 @@ pub const Store = struct {
     unmountedAll: *const fn (ptr: *anyopaque, host: []const u8) void,
 };
 
+/// How many mount records may be kept, so no host can grow them unbounded:
+/// per address and in all, the last 2048 for addresses with under 16.
+pub const default_limits: quota.Limits = .{
+    .per_address = 256,
+    .total = 16384,
+    .reserve = 2048,
+    .reserve_each = 16,
+};
+
+/// The MOUNT program (versions 1 to 3) over an export table, sharing
+/// `Files` with `Nfs`; it keeps this run's mount records.
 pub const Mount = struct {
     gpa: std.mem.Allocator,
     store: ?Store = null,
@@ -76,7 +89,7 @@ pub const Mount = struct {
     records_size: usize = 0,
     /// Mount records per address and in all; MNT of a path not yet
     /// recorded is refused past them, so no host can grow them unbounded.
-    limits: quota.Limits = .{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 },
+    limits: quota.Limits = default_limits,
 
     pub fn init(gpa: std.mem.Allocator, table: *const exports.Table, files: *Files) Mount {
         return .{ .gpa = gpa, .table = table, .files = files };
@@ -93,7 +106,7 @@ pub const Mount = struct {
     }
 
     /// Forgets `host`'s mount of `path`, as UMNT does.
-    pub fn unmount(m: *Mount, io: Io, host: []const u8, path: []const u8) !void {
+    pub fn unmount(m: *Mount, io: Io, host: []const u8, path: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!void {
         if (m.store) |s| s.unmounted(s.ptr, host, path);
         const Match = struct {
             host: []const u8,
@@ -106,7 +119,7 @@ pub const Mount = struct {
     }
 
     /// Forgets all of `host`'s mounts, as UMNTALL does.
-    pub fn unmountAll(m: *Mount, io: Io, host: []const u8) !void {
+    pub fn unmountAll(m: *Mount, io: Io, host: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!void {
         if (m.store) |s| s.unmountedAll(s.ptr, host);
         const Match = struct {
             host: []const u8,
@@ -118,7 +131,7 @@ pub const Mount = struct {
     }
 
     /// A copy of the mount records, in `arena`.
-    pub fn snapshot(m: *Mount, io: Io, arena: std.mem.Allocator) ![]Record {
+    pub fn snapshot(m: *Mount, io: Io, arena: std.mem.Allocator) (std.mem.Allocator.Error || Io.Cancelable)![]Record {
         try m.mutex.lock(io);
         defer m.mutex.unlock(io);
         const out = try arena.alloc(Record, m.records.items.len);
@@ -133,7 +146,7 @@ pub const Mount = struct {
 
     /// Adds a record kept from before a restart, without storing it again
     /// and whatever the limits, as they held when it was made.
-    pub fn restore(m: *Mount, io: Io, host: []const u8, path: []const u8) !void {
+    pub fn restore(m: *Mount, io: Io, host: []const u8, path: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!void {
         try m.mutex.lock(io);
         defer m.mutex.unlock(io);
         if (!m.known(host, path)) try m.insert(host, path);

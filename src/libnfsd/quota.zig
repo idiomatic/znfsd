@@ -27,11 +27,6 @@ pub fn peerOf(address: net.IpAddress) ?Peer {
     return key;
 }
 
-/// The peer an address written as text (`nsm.addressText`) counts as.
-pub fn peerOfText(text: []const u8) ?Peer {
-    return peerOf(net.IpAddress.parse(text, 0) catch return null);
-}
-
 /// An IPv6 /48, which one subscriber may hold: the largest end-site
 /// assignment RIPE recommends, and what Hurricane Electric's free tunnels
 /// give. Its /64s together hold at most `site_share` peers' limits, so
@@ -162,7 +157,6 @@ test "peers count IPv4 whole, IPv6 by /64, and unspecified addresses not at all"
     try testing.expect(!std.meta.eql(peerOf(testAddress("2001:db8::1")), peerOf(testAddress("2001:db8:0:1::1"))));
     try testing.expectEqual(null, peerOf(testAddress("0.0.0.0")));
     try testing.expectEqual(null, peerOf(testAddress("::")));
-    try testing.expectEqual(peerOf(testAddress("2001:db8::1")), peerOfText("2001:db8::2"));
 }
 
 test "sites are IPv6 /48s; IPv4 has none" {

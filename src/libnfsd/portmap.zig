@@ -15,7 +15,7 @@ pub const vers: u32 = 2;
 pub const port: u16 = 111;
 
 /// Where launchd listens to start macOS's on-demand `rpcbind`.
-pub const macos_tickle_socket = "/var/run/portmap.socket";
+const macos_tickle_socket = "/var/run/portmap.socket";
 
 pub const Proc = enum(u32) {
     null = 0,
@@ -73,7 +73,7 @@ pub const Owner = enum {
 };
 
 /// Ports below this are reserved: only root binds them.
-pub const reserved_ports_end = 1024;
+const reserved_ports_end = 1024;
 
 /// The portmapper's table and RPC program; `service.runPortmap` serves it.
 pub const Server = struct {

@@ -23,8 +23,6 @@ pub const nsm = @import("nsm.zig");
 pub const nlm = @import("nlm.zig");
 pub const uncancelable = @import("uncancelable.zig");
 
-pub const version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
-
 test "defaults are AGENTS.md's values" {
     const t = std.testing;
     const Limits = quota.Limits;
@@ -32,7 +30,7 @@ test "defaults are AGENTS.md's values" {
     try t.expectEqual(Limits{ .per_address = 2048, .total = 32768, .reserve = 8192, .reserve_each = 32 }, locks.default_limits);
     try t.expectEqual(Limits{ .per_address = 64, .total = 1024, .reserve = 256, .reserve_each = 4 }, nlm.default_limits);
     try t.expectEqual(Limits{ .per_address = 16, .total = 16384, .reserve = 2048, .reserve_each = 1 }, nsm.default_limits);
-    try t.expectEqual(Limits{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 }, (mount.Mount{ .gpa = t.allocator, .table = undefined, .files = undefined }).limits);
+    try t.expectEqual(Limits{ .per_address = 256, .total = 16384, .reserve = 2048, .reserve_each = 16 }, mount.default_limits);
     try t.expectEqual(4, quota.site_share);
     // NLM callbacks, grants, and the grace period.
     try t.expectEqual(Limits{ .per_address = 8, .total = 64, .reserve = 16, .reserve_each = 2 }, nlm.callback_limits);
@@ -57,6 +55,78 @@ test "defaults are AGENTS.md's values" {
     try t.expectEqual(1024, portmap.Server.max_mappings);
     try t.expectEqual(64, portmap.Server.superuser_reserve);
     try t.expect(portmap.Server.max_dump + 28 <= (service.PortmapConfig{ .binds = &.{} }).max_record);
+}
+
+// The guide's (README.md) minimal server and its locking parts, as an
+// embedder writes them against this module, on loopback with ephemeral
+// ports and no portmapper; `after_bind` shows every port bound. Its
+// locals are renamed where this module's own declarations would clash.
+test "the guide's minimal server, with locking, binds and serves until canceled" {
+    const libnfsd = @This();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var real: [libnfsd.sys.max_path]u8 = undefined;
+    const tmp_path = real[0..try tmp.dir.realPath(io, &real)];
+
+    // Export paths must be canonical.
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    var path: []const u8 = undefined;
+    if (libnfsd.sys.canonical(tmp_path, &buf, &path) != .SUCCESS)
+        return error.NoSuchExport;
+
+    const rules = [_]libnfsd.exports.Rule{.{
+        .path = path,
+        .client = try .parse("192.168.1.0/24"),
+        .options = .{ .read_only = true },
+    }};
+    const table: libnfsd.exports.Table = .{ .rules = &rules };
+
+    var file_cache: libnfsd.files.Files = .init(gpa);
+    defer file_cache.deinit();
+    var mountd: libnfsd.mount.Mount = .init(gpa, &table, &file_cache);
+    defer mountd.deinit();
+    // Different at each start.
+    var verifier: [8]u8 = undefined;
+    const now = std.Io.Clock.real.now(io).nanoseconds;
+    std.mem.writeInt(i64, &verifier, @truncate(now), .big);
+    var nfsd: libnfsd.nfs.Nfs = .init(gpa, &table, &file_cache, verifier);
+
+    var lock_table: libnfsd.locks.Locks = .init(gpa);
+    defer lock_table.deinit();
+    var status: libnfsd.nsm.Nsm = .init(gpa, libnfsd.nsm.nextState(0));
+    defer status.deinit();
+    var lockd: libnfsd.nlm.Nlm = .init(gpa, &nfsd, &lock_table, &status);
+    defer lockd.deinit(io);
+    status.rebooted = lockd.rebooted(); // a client's restart drops its locks
+
+    const Bound = struct {
+        event: std.Io.Event = .unset,
+        io: std.Io,
+        fn call(ptr: *anyopaque, _: *libnfsd.service.Diagnostic) bool {
+            const b: *@This() = @ptrCast(@alignCast(ptr));
+            b.event.set(b.io);
+            return true;
+        }
+    };
+    var bound: Bound = .{ .io = io };
+    const binds = [_]std.Io.net.IpAddress{.{ .ip4 = .loopback(0) }};
+    var diag: libnfsd.service.Diagnostic = .{};
+    var task = try io.concurrent(libnfsd.service.run, .{ io, gpa, .{
+        .binds = &binds,
+        .ports = .{ .nfs = 0, .mount = 0, .stat = 0, .lock = 0 },
+        .portmap = .off,
+        .after_bind = .{ .ptr = &bound, .call = Bound.call },
+    }, &.{
+        .{ .program = mountd.program(), .service = .mount },
+        .{ .program = nfsd.program(), .service = .nfs },
+        .{ .program = lockd.program(), .service = .lock },
+        .{ .program = status.program(), .service = .stat },
+    }, &diag });
+    try bound.event.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, task.cancel(io));
 }
 
 test {

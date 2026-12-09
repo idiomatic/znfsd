@@ -138,6 +138,8 @@ const Generations = struct {
     }
 };
 
+/// The path cache and handle resolution, shared by `Mount` and `Nfs`:
+/// each handle's last-known path, and file systems' stable IDs.
 pub const Files = struct {
     gpa: std.mem.Allocator,
     volumes: Volumes,

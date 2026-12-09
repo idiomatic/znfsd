@@ -161,6 +161,8 @@ pub const Creds = struct {
     }
 };
 
+/// The NFS program (version 3) over an export table, sharing `Files` with
+/// `Mount`. It owns nothing, so has no `deinit`.
 pub const Nfs = struct {
     gpa: std.mem.Allocator,
     table: *const exports.Table,

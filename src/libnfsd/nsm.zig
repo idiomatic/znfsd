@@ -61,7 +61,9 @@ pub const Host = struct {
 /// `sync`.
 pub const Store = struct {
     ptr: *anyopaque,
+    /// Records `host` as monitored.
     monitor: *const fn (ptr: *anyopaque, host: Host) void,
+    /// Drops `host`, which holds no locks.
     unmonitor: *const fn (ptr: *anyopaque, host: Host) void,
     /// Drops every host named `key`, or at address `key`.
     forget: *const fn (ptr: *anyopaque, key: []const u8) void,
@@ -88,6 +90,8 @@ pub const default_limits: quota.Limits = .{
     .reserve_each = 1,
 };
 
+/// The NSM program (version 1): the monitored hosts, kept through
+/// `store`, and client restarts, passed to `rebooted`.
 pub const Nsm = struct {
     gpa: std.mem.Allocator,
     limits: quota.Limits = default_limits,
@@ -136,7 +140,7 @@ pub const Nsm = struct {
 
     /// Records that `name`, at `address`, holds locks. Fails with
     /// `TooManyHosts` past the limits.
-    pub fn monitor(n: *Nsm, io: Io, name: []const u8, address: net.IpAddress) !void {
+    pub fn monitor(n: *Nsm, io: Io, name: []const u8, address: net.IpAddress) (error{TooManyHosts} || std.mem.Allocator.Error || Io.Cancelable)!void {
         var buf: [64]u8 = undefined;
         const host: Host = .{ .name = name, .address = addressText(address, &buf) };
         try n.mutex.lock(io);
@@ -187,7 +191,7 @@ pub const Nsm = struct {
 
     /// The monitored hosts named `key`, or at the address `key`, in
     /// `arena`.
-    pub fn hostsMatching(n: *Nsm, io: Io, arena: std.mem.Allocator, key: []const u8) ![]const Host {
+    pub fn hostsMatching(n: *Nsm, io: Io, arena: std.mem.Allocator, key: []const u8) (std.mem.Allocator.Error || Io.Cancelable)![]const Host {
         var out: std.ArrayList(Host) = .empty;
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
@@ -200,7 +204,7 @@ pub const Nsm = struct {
     }
 
     /// Stops monitoring `host`, which holds no more locks.
-    pub fn unmonitor(n: *Nsm, io: Io, host: Host) !void {
+    pub fn unmonitor(n: *Nsm, io: Io, host: Host) (std.mem.Allocator.Error || Io.Cancelable)!void {
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
         if (n.hosts.getKeyPtr(host)) |key| n.removeLocked(key);
@@ -209,7 +213,7 @@ pub const Nsm = struct {
 
     /// Drops `host`, recorded in the store before this start and since told
     /// of it, unless it's been monitored again meanwhile.
-    pub fn dropRecorded(n: *Nsm, io: Io, host: Host) !void {
+    pub fn dropRecorded(n: *Nsm, io: Io, host: Host) (std.mem.Allocator.Error || Io.Cancelable)!void {
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
         if (n.hosts.contains(host)) return;
@@ -218,7 +222,7 @@ pub const Nsm = struct {
 
     /// Stops monitoring hosts named `key`, or at address `key`, as when an
     /// administrator forgets a client.
-    pub fn forget(n: *Nsm, io: Io, key: []const u8) !void {
+    pub fn forget(n: *Nsm, io: Io, key: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!void {
         try n.mutex.lock(io);
         defer n.mutex.unlock(io);
         var it = n.hosts.keyIterator();

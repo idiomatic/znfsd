@@ -4,9 +4,12 @@ const std = @import("std");
 const net = std.Io.net;
 const sys = @import("sys.zig");
 
+/// Which callers act as the anon: root (the default), all, or none.
 pub const Squash = enum { root, all, none };
 
+/// How a rule exports its path.
 pub const Options = struct {
+    /// Refuses every change, and the owner override.
     read_only: bool = false,
     squash: Squash = .root,
     /// Name of a map, or null for none.
@@ -196,12 +199,14 @@ pub fn exportId(path: []const u8) u32 {
     return std.hash.Fnv1a_32.hash(path);
 }
 
+/// An export: a canonical path, the clients it covers, and how.
 pub const Rule = struct {
     path: []const u8,
     client: Client,
     options: Options,
 };
 
+/// Groups by name (without `@`); members can't be groups.
 pub const Groups = std.StringHashMapUnmanaged([]const Client);
 
 /// A UID, a GID, or both, as written `[UID][:GID]`.
@@ -272,6 +277,7 @@ pub const Map = struct {
     }
 };
 
+/// Maps by name, as `Options.map` names them.
 pub const Maps = std.StringHashMapUnmanaged(Map);
 
 /// Export rules and the groups and maps they name.

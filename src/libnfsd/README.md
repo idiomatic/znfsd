@@ -68,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`service.run` binds UDP and TCP on each address, registers with the portmapper, and serves until its task is canceled, then unregisters. Run it with `io.concurrent` to do other work alongside, as znfsd does.
+`service.run` binds UDP and TCP on each address, registers with the portmapper, and serves until its task is canceled, then unregisters. Run it with `io.concurrent` to do other work alongside, as znfsd does. The test "the guide's minimal server, with locking, binds and serves until canceled" in [root.zig](root.zig) compiles and runs this, with [locking](#locking-and-restarts)'s parts.
 
 ## Serving
 
@@ -161,6 +161,8 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in [nfs.zig]
 * `Client.parse`: `host`, `*.domain`, an address or CIDR (IPv4-mapped peers, addresses, and CIDRs match as IPv4), `@GROUP`, or `*`. For a path, the most specific matching client's rule wins, whole: host, longest CIDR, longest domain, group, then `*`.
 * `Options`: `read_only`, `squash` (`.root`, the default, `.all`, or `.none`), and `map`, a name in `Table.maps`. `Options.apply` parses `rw`, `ro`, `squash=…`, and `map=…`.
 * `Map`: entries that translate client IDs to host IDs, UIDs and GIDs independently; requests map remote to local, replies local to its first remote. An entry with no remote IDs is the anon, which unmapped IDs and squashing use; without one, unmapped IDs pass through and squashing uses the host's `nobody`.
+
+libnfsd doesn't check a table you build, as znfsd's config file parser does, so keep to what it assumes: rule paths canonical (`sys.canonical`), as a path reached through a link or `..` matches no request; each `Options.map` naming an entry of `Table.maps`, as an unknown name maps nothing, passing IDs through; no group among a group's members, as such members are skipped; and one rule per path and client, as of two, the first wins.
 
 A path's export is the longest rule path holding it. Export roots are recognized by device and inode wherever a path is built (MNT, LOOKUP, READDIRPLUS, creation) and respelled as their rule spells them, so a case-insensitive file system can't reach a nested root under its parent's rules (`Table.rootAt`, `Table.respell`); RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). The checks stat a rule path only when an entry's name could name its root, so they cost nothing in a table without nested exports.
 

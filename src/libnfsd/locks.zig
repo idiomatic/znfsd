@@ -90,6 +90,7 @@ pub const Range = struct {
     }
 };
 
+/// A held lock, as `Locks.snapshot` lists it.
 pub const Lock = struct {
     file: File,
     owner: Owner,
@@ -108,6 +109,7 @@ pub const default_limits: quota.Limits = .{
     .reserve_each = 32,
 };
 
+/// The byte-range lock table NLM keeps, in memory only.
 pub const Locks = struct {
     gpa: std.mem.Allocator,
     limits: quota.Limits = default_limits,
@@ -394,7 +396,7 @@ pub const Locks = struct {
 
     /// Releases every lock held under the name `key`, or from the address
     /// `key` (`nsm.addressText`); returns how many.
-    pub fn releaseHost(l: *Locks, io: Io, key: []const u8) !usize {
+    pub fn releaseHost(l: *Locks, io: Io, key: []const u8) (std.mem.Allocator.Error || Io.Cancelable)!usize {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         return l.releaseWhere(KeyMatch{ .key = key });
@@ -402,7 +404,7 @@ pub const Locks = struct {
 
     /// Releases the locks on `file` held under the name `key`, or from the
     /// address `key`; returns how many.
-    pub fn releaseHostFile(l: *Locks, io: Io, key: []const u8, file: File) !usize {
+    pub fn releaseHostFile(l: *Locks, io: Io, key: []const u8, file: File) (std.mem.Allocator.Error || Io.Cancelable)!usize {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         return l.releaseWhereIn(file, KeyMatch{ .key = key });
@@ -495,7 +497,7 @@ pub const Locks = struct {
     }
 
     /// A copy of every lock, in `arena`.
-    pub fn snapshot(l: *Locks, io: Io, arena: std.mem.Allocator) ![]Lock {
+    pub fn snapshot(l: *Locks, io: Io, arena: std.mem.Allocator) (std.mem.Allocator.Error || Io.Cancelable)![]Lock {
         try l.mutex.lock(io);
         defer l.mutex.unlock(io);
         const out = try arena.alloc(Lock, l.count);

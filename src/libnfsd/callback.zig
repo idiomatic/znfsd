@@ -11,7 +11,7 @@ pub const Error = error{ NoPortmapper, NotRegistered, NoReply, BadReply, TooLong
 
 /// The largest arguments a callback carries; GRANTED_MSG's can reach about
 /// 4 KiB.
-pub const max_args = 8192;
+const max_args = 8192;
 
 /// Calls programs on client hosts, remembering for a while where each
 /// serves them, so a run of callbacks to one host asks its portmapper once.
