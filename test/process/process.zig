@@ -765,8 +765,8 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
 }
 
 // AGENTS.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
-// exiting 0".
-test "portmap ends with exit 0 on SIGINT and SIGTERM" {
+// exiting 0"; Daemon, Stopping: "SIGHUP is ignored".
+test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
     const r = try Run.init();
     defer r.deinit();
     for ([_]std.posix.SIG{ .INT, .TERM }) |sig| {
@@ -793,6 +793,10 @@ test "portmap ends with exit 0 on SIGINT and SIGTERM" {
                 d.showLog();
                 return error.PortmapDidNotStart;
             }
+            for (0..3) |_| try d.signal(.HUP);
+            try r.io.sleep(.fromMilliseconds(300), .awake);
+            try testing.expect(try d.running());
+            try testing.expect(listening(r.io, port));
             try d.signal(sig);
             const e = try d.wait(10_000);
             // Another run's portmap may have answered at the port first,

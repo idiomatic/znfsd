@@ -24,12 +24,17 @@ pub fn run(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation:
     var signals = posix.sigemptyset();
     posix.sigaddset(&signals, .INT);
     posix.sigaddset(&signals, .TERM);
+    posix.sigaddset(&signals, .HUP);
     posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
 
     var failure: ?anyerror = null;
     var task = try io.concurrent(serve, .{ &pmap, io, gpa, &failure });
+    // SIGHUP does nothing, as `serve`'s doesn't; the others stop it.
     var signal: c_int = 0;
-    _ = std.c.sigwait(&signals, &signal);
+    while (true) {
+        _ = std.c.sigwait(&signals, &signal);
+        if (signal != @backingInt(posix.SIG.HUP)) break;
+    }
     task.cancel(io);
     if (failure) |err| {
         try stderr.print("znfsd: portmap: {t}\n", .{err});

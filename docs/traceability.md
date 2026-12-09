@@ -112,7 +112,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Checks: PATH exists, canonical; repeats, unknown groups, nested groups, host and `*.domain` exit 2 naming the argument(s); at least one export | [arguments] `table`; [exports] `Table.check` | [arguments] "the table: canonical paths, merged groups, and every bad argument named"; [exports] "check finds what libnfsd assumes a table doesn't hold"; [process] "a bad export exits 2, naming it, without the synopsis or binding a port" | tested |
 | Always sync, crossmnt, no subtree check, AUTH_SYS | [nfs]; [rpc] `decodeCall` | [nfs] "handles to files on a file system mounted in an export…"; znfst `rpc.auth-none` | tested |
 | Strangers: ACCES from MNT and any handle, before resolving | [nfs] `find`; [mount] `mnt` | [nfs] "hosts no rule covers get ACCES for any handle, stale or not"; znfst `mount.hidden`, `handle.not-admitted` | tested |
-| MNT: ACCES unless inside an admitting export, reached without links; UID lists don't apply | [mount] `mnt` | [mount] "mount, list, and unmount"; znfst `mount.outside`, `mount.link-out`, `mount.dangling-link`, `mount.dotdot`, `exports.mnt-any-uid` | tested |
+| MNT: links resolved first, then ACCES unless inside an admitting export; UID lists don't apply | [mount] `mnt` | [mount] "mount, list, and unmount"; znfst `mount.outside`, `mount.link-out`, `mount.dangling-link`, `mount.dotdot`, `exports.mnt-any-uid` | tested |
 | MOUNT versions 1–3, MNT in 3 only | [mount] `handleCall` | [mount] "mount, list, and unmount"; znfst `mount.version-1` | tested |
 | `..` at an export root answers the root | [nfs] `lookup` | znfst `nfs.lookup-dotdot-at-root` | tested |
 | EXPORT and DUMP show only the caller's | [mount] `handleCall` | [mount] "mount, list, and unmount"; znfst `mount.export-list`, `mount.dump-own` | tested |
@@ -190,7 +190,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Claim | Code | Checked by | Status |
 | --- | --- | --- | --- |
 | SIGINT or SIGTERM ends `serve` and `portmap`, exit 0 once unregistered | [daemon] `serve` (`sigwait`); [portmapper] `run` | [process] "SIGINT and SIGTERM each end serve with exit 0, start after start", "portmap ends with exit 0 on SIGINT and SIGTERM", "root: serve registers NFS and MOUNT alone, and unregisters as it stops" | tested |
-| SIGHUP ignored; no control socket, `stop`, live view, or reload | [daemon] `serve`; [cli] | [process] "SIGHUP is ignored"; [cli] "removed options and commands are unknown" | tested |
+| SIGHUP ignored; no control socket, `stop`, live view, or reload | [daemon] `serve`; [portmapper] `run`; [cli] | [process] "SIGHUP is ignored", "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM"; [cli] "removed options and commands are unknown" | tested |
 | Limit: SIGINT kept ignored when started ignored | | | n/a: a Limit |
 | Storage: none | [daemon] (writes no file) | [cli] "removed options and commands are unknown" (`--config`, `--state`, `--socket`) | partial: the absence of writes not asserted |
 | Exit 0, 1, 2; a usage error prints the command's synopsis, the globals', or the whole usage | [main] `runReporting`; [cli] `writeUsageError`, `writeSynopsis` | [main] "failures exit 1, and usage errors 2 with the command's synopsis"; [cli] "usage errors show the command's synopsis, or the global options'"; [daemon] "serve's usage errors print its synopsis…"; [portmapper] "portmap's usage errors print its synopsis" | tested |
