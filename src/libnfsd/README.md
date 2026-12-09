@@ -20,7 +20,7 @@ Hosts are recent Linux and macOS.
 
 ## A minimal server
 
-One export to one subnet, read by every client UID and written by UID 1000:
+One export to one subnet, written, and so read, by client UID 1000 alone:
 
 ```zig
 const std = @import("std");
@@ -97,7 +97,7 @@ Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
 Files as the process sees them:
 
-* **One user:** run the process as the exports' owner. As root, every writer reaches everything in the exports with root's access, which znfsd allows only if started so; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
+* **One user:** run the process as the exports' owner. As root, every writer reaches everything in the exports with root's access; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
 * **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's goes to the OS (`fchownat`, following no link), answering PERM where it refuses, so a root process gives files away and another changes a group only to one of its own; the file's own changes nothing, so `cp -p` works where they match.
 * **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.

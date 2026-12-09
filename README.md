@@ -1,6 +1,6 @@
 # znfsd
 
-znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. It's a single process, run as an ordinary user. It serves NFS and mountd for the directories named on its command line and registers them with the host's portmapper. On hosts without a portmapper, `znfsd portmap` runs one.
+znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. It's a single process, run as one user. It serves NFS and mountd for the directories named on its command line and registers them with the host's portmapper, if it has one. On hosts without a portmapper, `znfsd portmap` runs one.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
@@ -10,12 +10,12 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[AGENTS.md](AGENTS.md) is the authoritative specification, and this page explains it. Everything in it works. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
+[AGENTS.md](AGENTS.md) is the authoritative specification, and this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works inside. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
 
 ## What it is
 
-* **One user:** znfsd reads and writes every file as the user who started it, whoever the client says it is. You don't need matching UIDs on every machine.
-* **UID lists:** each export says which client UIDs may write and which may read. Everyone may read by default, and no one may write.
+* **One user:** znfsd reads and writes every file as one user, the one who started it or the one `--run-as` names, whatever UID the client sends.
+* **UID lists:** each export says which client UIDs may write and which may read. By default, only znfsd's own user's UID may, and it may do both.
 * **Local locks:** there's no lock manager (NLM), so clients mount with local locking. A lock then coordinates programs on one client, but not across clients.
 * **Nothing stored:** there's no config file, state, or socket. Exports are given on the command line, and changing them means restarting znfsd.
 * **Not for:** home directories, or any tree owned by several users. Every file is served as one user's, so client users can't be kept out of each other's files. See [Access](#access).
@@ -30,7 +30,7 @@ There's no release yet. Each [release](https://github.com/idiomatic/znfsd/releas
 | `x86_64-linux-gnu`, `aarch64-linux-gnu` | glibc 2.34 or later, whose malloc is faster under load |
 | `x86_64-macos`, `aarch64-macos` | macOS 13 or later |
 
-Each archive holds `bin/znfsd`, this README, the license, and the changelog. Check it against the release's `SHA256SUMS`, or check its build provenance with the GitHub CLI, then install it:
+Each archive holds `bin/znfsd`, this README, the [license](LICENSE), and the [changelog](CHANGELOG.md). Check it against the release's `SHA256SUMS`, or check its build provenance with the GitHub CLI, then install it:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
@@ -87,7 +87,9 @@ ID       UID | user name
 
 ## Access
 
-znfsd never acts as its clients' users. The host's permissions apply as they do for the user it runs as. New files and directories belong to that user, with the mode the client asked for. Run znfsd as the owner of what it exports. Started as root with `--run-as USER`, it binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
+znfsd never acts as its clients' users. The host's permissions apply as they do for the user it runs as, and new files and directories belong to that user, with the mode the client asked for. Run znfsd as the owner of what it exports.
+
+**`--run-as USER`:** started as root, znfsd binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything; a USER whose UID is 0 keeps root. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
 
 **Serving as root:** znfsd also runs as root without `--run-as`, and then every writer acts with root's access to the exported files: it can read and change any of them whatever its mode, give files away, and create files as root. It still can't reach outside its exports. Run it as the exports' owner, or with `--run-as`, unless that's what you want.
 
@@ -112,7 +114,7 @@ UID lists trust what the client says. Any host a rule admits can claim any UID, 
 
 ## Exports
 
-An export is `PATH[:OPTIONS[:CLIENTS]]`. Options and clients are comma-separated, and clients default to `*`. Clients come last so that IPv6 addresses need no escaping; only a `:` in the path needs `\:`. Give several exports, or several rules for one path, at once:
+An export is `PATH[:OPTIONS[:CLIENTS]]`. Options and clients are comma-separated, and clients default to `*`. Clients come last so that IPv6 addresses need no escaping; only a `:` in the path needs `\:`. A path that doesn't exist exits 2. Give several exports, or several rules for one path, at once:
 
 ```sh
 znfsd serve ~/projects:writers=501:10.1.0.0/16,fd00:1::/64 \

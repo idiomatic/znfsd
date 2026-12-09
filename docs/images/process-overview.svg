@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 580" width="880" height="580" role="img" aria-labelledby="title desc">
   <title id="title">znfsd process overview</title>
-  <desc id="desc">The znfsd serve process, run as one user: TCP and UDP listeners for NFS and MOUNT feed libnfsd's dispatcher, which hands calls to the programs; they check the caller's UID against the export rule's writers and readers, and reach the host file system as the daemon's user through files.zig and sys.zig. serve registers with a portmapper (the system's rpcbind or znfsd portmap, a separate process). Its exports come from its command line; it stores nothing.</desc>
+  <desc id="desc">The znfsd serve process, run as one user: TCP and UDP listeners for NFS and MOUNT feed libnfsd's dispatcher, which hands calls to the programs; they check the caller's UID against the export rule's writers and readers, and reach the host file system as the daemon's user through files.zig and sys.zig. serve registers with a portmapper if one answers (the system's rpcbind or znfsd portmap, a separate process). Its exports come from its command line; it stores nothing.</desc>
   <style>
     text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2328; }
     .mono { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
