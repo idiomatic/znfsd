@@ -71,6 +71,7 @@ NFS v3 server daemon with few options and sensible defaults. This file holds the
 * **New files:** a new file or directory is synced before the reply, a retransmitted EXCLUSIVE CREATE syncing its directory again (§6)
 * **Attribute changes** (RFC 1813 §4.7): SETATTR is synced before the reply, as Linux's `commit_metadata` does; a failed sync answers IO, with wcc data (§6)
 * **Limit:** a new symbolic link, device, or FIFO, and LINK's file, reach storage only with their directory's sync, as none opens safely; journaling file systems carry them (inferred; unverified on APFS)
+* **Limit:** on Linux, an unprivileged or `--run-as` server, which can't open a directory it may not read (0300) as root would, syncs a change there by `syncfs` of the whole file system, flushing every process's dirty data on it (the host's root file system, if the export is on it), as `fsync` refuses a directory opened for lookups only; an admitted client with write access to such a directory can make each CREATE or REMOVE there cost that (inferred)
 * **Limit:** on macOS, which has no `syncfs`, a link's, device's, or FIFO's changed attributes reach storage with their directory's sync only if APFS commits the volume with it (inferred; unverified)
 
 ### File handles
