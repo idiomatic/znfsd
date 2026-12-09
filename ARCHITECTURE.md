@@ -358,10 +358,10 @@ Everything in sections 2 to 14 is built, except matching clients by host name ([
 | --- | --- |
 | Unit tests, fuzz targets' fixed inputs, `znfst` self-tests, process tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
 | `znfst` | Against znfsd in CI; open findings in [DEVELOPMENT.md](DEVELOPMENT.md#protocol-test-findings) |
-| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `64e49ea` in a Fedora 45 VM, all 16 tests passed |
+| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `9ce5d1f` in a Fedora 45 VM, all 16 tests passed |
 | Connectathon, by hand | Before the simplification, at `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, and special, as root and as a user; macOS 27.2 basic and special; not rerun since |
-| Handles across restarts, by hand | At `64e49ea`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. Before the simplification, at `e9c4ce7`: Linux kept handles across a restart and server-side renames, a remade file's old handle going stale |
+| Handles across restarts, by hand | At `9ce5d1f`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. Before the simplification, at `e9c4ce7`: Linux kept handles across a restart and server-side renames, a remade file's old handle going stale |
 | Windows 11, by hand | Before the simplification, at `0f1ba9f`: mounted, wrote, copied, renamed, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole; not rerun since |
 | Crash consistency | Audited at `84486ca`, findings fixed; its tool was removed with locking, to be rebuilt for data alone ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
-| Spec traceability | TRACE_PENDING ([docs/traceability.md](docs/traceability.md)) |
+| Spec traceability | At `9ce5d1f`: 134 claims, each with its code and checks ([docs/traceability.md](docs/traceability.md)); [findings](DEVELOPMENT.md#traceability-findings) open |
