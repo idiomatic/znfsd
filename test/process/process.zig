@@ -1220,6 +1220,24 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     try pm.stop();
 }
 
+// AGENTS.md, Identity and access, `--run-as USER`: "a USER whose UID is 0
+// takes its groups and GID and keeps root".
+test "root: serve --run-as root keeps root and serves" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{ "--run-as", "root", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
+    defer d.deinit();
+    errdefer d.showLog();
+    for (try Ids.tasks(r, d.pid)) |ids| try testing.expectEqual(@as([4]u32, @splat(0)), ids.uids);
+    // The default writer is root's UID.
+    const root = (try mnt(&d, r.share, stranger)).?;
+    const n: Nfs = try .open(&d, .{ .uid = 0, .gid = 0 });
+    defer n.close();
+    _ = try handle(try n.create(root, "made"));
+    try d.stop();
+}
+
 // AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
 // root once bound, giving USER nothing".
 test "root: portmap --run-as drops root once bound, and still serves" {

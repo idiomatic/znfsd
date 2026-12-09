@@ -147,10 +147,6 @@ fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *Io.Writer) !?stru
         try stderr.print("znfsd: --run-as {s}: no such user\n", .{n});
         return null;
     };
-    if (user.uid == 0) {
-        try stderr.print("znfsd: --run-as {s}: that user is root\n", .{n});
-        return null;
-    }
     return .{ .user = user };
 }
 
@@ -277,10 +273,6 @@ test "serve's usage errors print its synopsis, and bad values name themselves wi
             .{ &.{ "serve", "--run-as", "znfsd-no-such-user", "/" }, "znfsd: --run-as znfsd-no-such-user: no such user\n" }
         else
             .{ &.{ "serve", "--run-as", "nobody", "/" }, "znfsd: --run-as needs root\n" },
-        if (libnfsd.sys.isRoot())
-            .{ &.{ "serve", "--run-as", "root", "/" }, "znfsd: --run-as root: that user is root\n" }
-        else
-            .{ &.{ "serve", "--run-as", "root", "/" }, "znfsd: --run-as needs root\n" },
         .{ &.{ "--bind", "hal", "serve", "/" }, "znfsd: --bind hal: not an IP address\n" },
         .{ &.{ "serve", "/:rw" }, "znfsd: /:rw: an option isn't " },
         .{ &.{ "serve", "/nonexistent/skynet" }, "znfsd: /nonexistent/skynet: /nonexistent/skynet can't be reached: NOENT\n" },

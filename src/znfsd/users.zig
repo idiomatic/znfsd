@@ -64,13 +64,16 @@ pub const Diagnostic = libnfsd.service.Diagnostic;
 
 /// Drops root for `user`, for good: its supplementary groups, then its
 /// GID and UID, real, effective, and saved; then checks that root can't be
-/// taken back and, on Linux, that no capability is left. False, with
-/// `diag` set, if any step fails.
+/// taken back and, on Linux, that no capability is left. A `user` whose
+/// UID is 0 is root by another name: it takes the groups and GID and keeps
+/// root, so there's nothing to check. False, with `diag` set, if any step
+/// fails.
 pub fn become(user: User, diag: *Diagnostic) bool {
     if (initgroups(user.name, @bitCast(user.gid)) != 0 or std.c.setgid(user.gid) != 0 or std.c.setuid(user.uid) != 0) {
         diag.set("--run-as {s}: can't drop root", .{user.name});
         return false;
     }
+    if (user.uid == 0) return true;
     if (std.c.setuid(0) == 0 or std.c.setgid(0) == 0 or std.c.geteuid() != user.uid or std.c.getuid() != user.uid or
         std.c.getegid() != user.gid or std.c.getgid() != user.gid)
     {
