@@ -171,12 +171,9 @@ pub const Nfs = struct {
     /// Changes whenever the server restarts, so clients know to resend
     /// unstable writes not yet committed.
     verifier: [8]u8,
-    /// As root, each request acts as its caller, so the OS checks access
-    /// with the caller's own credentials.
-    root: bool,
 
     pub fn init(gpa: std.mem.Allocator, table: *const exports.Table, files: *Files, verifier: [8]u8) Nfs {
-        return .{ .gpa = gpa, .table = table, .files = files, .nobody = sys.nobody(), .verifier = verifier, .root = sys.isRoot() };
+        return .{ .gpa = gpa, .table = table, .files = files, .nobody = sys.nobody(), .verifier = verifier };
     }
 
     /// Replaces the export table while serving. The old table must outlive
@@ -290,8 +287,9 @@ pub const Nfs = struct {
             .d = .init(call.args),
             .e = .init(results),
             .results = results,
+            .as_caller = sys.isRoot(),
         };
-        defer if (n.root) sys.revert();
+        defer if (r.as_caller) sys.revert();
         r.dispatch(proc) catch |err| return switch (err) {
             error.Truncated, error.TooLong, error.Invalid => .garbage_args,
             error.WriteFailed, error.OutOfMemory, error.Canceled, error.ResumeFailed => .system_err,
@@ -367,6 +365,11 @@ const Request = struct {
     e: xdr.Encoder,
     results: *Io.Writer,
     path_buf: [sys.max_path + 1]u8 = undefined,
+    /// Whether it acts as its caller: as root, so the OS checks access with
+    /// the caller's own credentials. Read as it arrives, as the server, so
+    /// a process that drops root needn't say so; on macOS, acting changes
+    /// the thread's effective UID.
+    as_caller: bool,
 
     fn dispatch(r: *Request, proc: Proc) Error!void {
         switch (proc) {
@@ -481,7 +484,7 @@ const Request = struct {
         if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
         r.map = r.mapOf(match.rule);
         r.root_dev = rootDev(match.path);
-        if (r.n.root) {
+        if (r.as_caller) {
             const c = r.creds(match.rule);
             if (sys.become(.{ .uid = c.uid, .gid = c.gid, .gids = c.gids }) != .SUCCESS) return .{ .failed = .serverfault };
         }
@@ -1241,7 +1244,7 @@ const Request = struct {
             if (e != .SUCCESS) return e;
         };
         if (s.uid != null or s.gid != null) return sys.chownIn(w.fd, w.name, s.uid, s.gid);
-        if (r.n.root and builtin.os.tag.isDarwin()) {
+        if (r.as_caller and builtin.os.tag.isDarwin()) {
             _ = sys.chownIn(w.fd, w.name, null, r.creds(w.dir.match.rule).gid);
         }
         return .SUCCESS;
@@ -2346,6 +2349,25 @@ test "a request that can't act as its caller again fails" {
     try testing.expect(sys.actingAsServer());
     // The next succeeds, from the cache.
     _ = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.lookup), a.bytes()));
+}
+
+test "a server that drops root after init serves as itself, not as its callers" {
+    // Only this thread drops, by the raw call, keeping root as its saved
+    // UID to come back; the C library's would drop every thread for good.
+    if (builtin.os.tag != .linux or !sys.isRoot()) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const root = try f.rootHandle();
+    const keep = std.math.maxInt(u32);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.setresuid(keep, 65534, 0)));
+    defer _ = linux.setresuid(keep, 0, keep);
+    try testing.expect(!sys.isRoot());
+    // Before, `Nfs.root` kept from `init` made it act as its caller,
+    // which without root fails: SERVERFAULT.
+    try testing.expectEqual(.ok, try f.getattr(root));
+    try testing.expect(sys.actingAsServer());
 }
 
 test "names too long for the host are NAMETOOLONG, whatever their length" {

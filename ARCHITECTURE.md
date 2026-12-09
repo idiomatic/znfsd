@@ -298,7 +298,7 @@ NSM records which clients hold state, and that list persists with an NSM state n
 
 ### Acting as callers
 
-As root without `--run-as`, each NFS request acts as its caller once its file's rule is known, so the OS checks access with the caller's credentials (after squashing and mapping) and new entries are theirs:
+As root without `--run-as`, each NFS request acts as its caller once its file's rule is known, so the OS checks access with the caller's credentials (after squashing and mapping) and new entries are theirs. Whether it's root is read from the effective UID as each request arrives, as the server (on macOS, acting changes the thread's), so a process that drops root, as `--run-as` does, serves as its user with nothing told:
 
 - **Linux:** per-thread `setfsuid`, `setfsgid`, and `setgroups` system calls (libc's wrappers would change every thread), which also drops root's file-system overrides, then a per-thread `capset` clearing the rest of root's effective capabilities (quota and reserved-block bypass among them) unless the caller is root, restored first on return, as `setgroups` needs them; if it fails, the request does.
 - **macOS:** `pthread_setugid_np`, which takes supplementary groups from the host's membership rather than the client's, and gives new entries their directory's group under BSD rules, so znfsd then sets the caller's group where the host allows it.

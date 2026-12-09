@@ -262,8 +262,6 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Nfs", "nfs.Nfs" },
     .{ "Nfs.init", "nfs.Nfs.init" },
     .{ "nfs.program", "nfs.Nfs.program" },
-    .{ "Nfs.root", "nfs.Nfs.root" },
-    .{ "nfs.root", "nfs.Nfs.root" },
     .{ "Nfs.locate", "nfs.Nfs.locate" },
     .{ "Nfs.LockUse", "nfs.Nfs.LockUse" },
     .{ "Creds", "nfs.Creds" },

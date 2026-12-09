@@ -216,10 +216,7 @@ pub fn serve(
     posix.sigaddset(&signals, .HUP);
     posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
 
-    if (drop) |*dr| {
-        dr.nfs = &nfs;
-        started.drop = dr;
-    }
+    if (drop) |*dr| started.drop = dr;
     config.after_bind = started.hook();
     config.observer = d.activity.observer();
 
@@ -685,7 +682,6 @@ const Drop = struct {
     state_path: []const u8,
     config_path: []const u8,
     socket_path: ?[]const u8,
-    nfs: ?*libnfsd.nfs.Nfs = null,
 
     fn init(io: Io, arena: std.mem.Allocator, user: []const u8, state_path: []const u8, config_path: []const u8, socket_path: ?[]const u8) !Drop {
         const name = try arena.dupeSentinel(u8, user, 0);
@@ -702,10 +698,8 @@ const Drop = struct {
         if (d.socket_path) |socket| if (std.fmt.bufPrintSentinel(&buf, "{s}", .{socket}, 0)) |z| {
             _ = std.c.fchownat(std.c.AT.FDCWD, z, d.uid, d.gid, std.c.AT.SYMLINK_NOFOLLOW);
         } else |_| {};
-        if (!become(d.name, d.uid, d.gid, diag)) return false;
-        // Files are now reached as the user, who can't give them to others.
-        if (d.nfs) |n| n.root = false;
-        return true;
+        // Files are then reached as the user, as requests find no root.
+        return become(d.name, d.uid, d.gid, diag);
     }
 
     /// Gives the user the file at `path`, and its directory, made if
