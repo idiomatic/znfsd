@@ -311,7 +311,10 @@ fn probe(io: Io, address: net.IpAddress) Io.Cancelable!bool {
 /// only root binds one.
 fn openRegistrar(io: Io, address: net.IpAddress) net.IpAddress.BindError!portmap.Client {
     const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(1), .clock = .awake };
-    if (sys.isRoot()) return .initReserved(io, address, timeout);
+    if (sys.isRoot()) {
+        const skips = portmap.reservedSkips(io);
+        return .initReserved(io, address, timeout, &skips);
+    }
     return .init(io, address, timeout);
 }
 

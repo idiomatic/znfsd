@@ -89,6 +89,49 @@ pub const ReservedPorts = enum {
 
 /// Ports below this are reserved.
 const reserved_ports_end = 1024;
+/// The lowest reserved port `Client.initReserved` takes, as `bindresvport`.
+const reserved_ports_low = 512;
+
+/// Reserved ports `Client.initReserved` skips, as libtirpc's
+/// `bindresvport` does, lest it hold one a host service binds later; bit
+/// `p - 512` stands for port `p`.
+pub const ReservedSkips = std.bit_set.Static(reserved_ports_end - reserved_ports_low);
+
+/// Where libtirpc reads the reserved ports `bindresvport` skips.
+pub const reserved_skips_path = "/etc/bindresvport.blacklist";
+
+/// Skipped where `reserved_skips_path` doesn't exist: ports commonly
+/// assigned to host services (rsh's and syslog's 514, RIP's 520, DHCPv6's
+/// 546 and 547, IPMI's 623, IPP's 631, LDAPS's 636, ASF's 664, Kerberos's
+/// 749 and 750, rsync's 873, IMAPS's 993, POP3S's 995), after the list
+/// distributions ship in it.
+pub const default_reserved_skips = [_]u16{ 514, 520, 546, 547, 623, 631, 636, 664, 749, 750, 873, 993, 995 };
+
+/// The ports to skip: those `reserved_skips_path` lists, one per line,
+/// `#` starting a comment, as libtirpc reads it; else the defaults.
+pub fn reservedSkips(io: Io) ReservedSkips {
+    var buf: [16 * 1024]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, reserved_skips_path, &buf) catch return parseReservedSkips(null);
+    return parseReservedSkips(text);
+}
+
+/// `reservedSkips`' parsing of the file's `text`, or of no file.
+pub fn parseReservedSkips(text: ?[]const u8) ReservedSkips {
+    var skips: ReservedSkips = .empty;
+    const file = text orelse {
+        for (default_reserved_skips) |p| skips.set(p - reserved_ports_low);
+        return skips;
+    };
+    var lines = std.mem.tokenizeAny(u8, file, "\r\n");
+    while (lines.next()) |line| {
+        const content = line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len];
+        const trimmed = std.mem.trim(u8, content, " \t");
+        const p = std.fmt.parseInt(u16, trimmed, 10) catch continue;
+        if (p >= reserved_ports_low and p < reserved_ports_end) skips.set(p - reserved_ports_low);
+    }
+    return skips;
+}
+
 /// The portmapper's table and RPC program; `service.Portmapper` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -275,16 +318,16 @@ pub const Client = struct {
     }
 
     /// Opens a client from a reserved port, as `bindresvport` picks one
-    /// (512 to 1023), so a portmapper takes its registrations as the
-    /// superuser's; needs root. Fails with `AddressInUse` if every
-    /// reserved port is taken.
-    pub fn initReserved(io: Io, address: net.IpAddress, timeout: Io.Clock.Duration) net.IpAddress.BindError!Client {
-        const low = 512;
-        const count = reserved_ports_end - low;
+    /// (512 to 1023, skipping `skips`), so a portmapper takes its
+    /// registrations as the superuser's; needs root. Fails with
+    /// `AddressInUse` if every reserved port is taken or skipped.
+    pub fn initReserved(io: Io, address: net.IpAddress, timeout: Io.Clock.Duration, skips: *const ReservedSkips) net.IpAddress.BindError!Client {
+        const count = reserved_ports_end - reserved_ports_low;
         var start: u16 = undefined;
         io.random(std.mem.asBytes(&start));
         for (0..count) |i| {
-            const local_port: u16 = @intCast(low + (start + i) % count);
+            const local_port: u16 = @intCast(reserved_ports_low + (start + i) % count);
+            if (skips.isSet(local_port - reserved_ports_low)) continue;
             const socket = localFor(address, local_port).bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| switch (err) {
                 error.AddressInUse => continue,
                 else => |e| return e,
@@ -658,13 +701,31 @@ test "a client of a local portmapper binds loopback, of its family" {
     try testing.expectEqual(Client.localFor(try .parse("192.168.64.4", 111), 0).ip4, net.Ip4Address.unspecified(0));
 }
 
-test "a reserved client binds loopback" {
+test "reserved ports skip the blacklist's, or by default those of host services" {
+    var skips = parseReservedSkips(null);
+    for (default_reserved_skips) |p| try testing.expect(skips.isSet(p - reserved_ports_low));
+    try testing.expectEqual(default_reserved_skips.len, skips.count());
+    skips = parseReservedSkips("# comment\n600\n 601 # IPP\n\n70000\n100\nart\n1023\r\n");
+    try testing.expectEqual(3, skips.count());
+    for ([_]u16{ 600, 601, 1023 }) |p| try testing.expect(skips.isSet(p - reserved_ports_low));
+    // Every port skipped: none to take.
+    try testing.expectError(error.AddressInUse, Client.initReserved(testing.io, .{ .ip4 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake }, &.full));
+}
+
+test "a reserved client binds loopback on a port not skipped" {
     const io = testing.io;
     // Only root binds one on loopback, macOS's users only on a wildcard.
     if (std.c.geteuid() != 0) return error.SkipZigTest;
-    var client: Client = try .initReserved(io, .{ .ip4 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake });
+    var skips: ReservedSkips = .full;
+    // Two ports, lest another process hold one.
+    skips.unset(731 - reserved_ports_low);
+    skips.unset(732 - reserved_ports_low);
+    var client = Client.initReserved(io, .{ .ip4 = .loopback(111) }, .{ .raw = .fromMilliseconds(50), .clock = .awake }, &skips) catch |err| switch (err) {
+        error.AddressInUse => return error.SkipZigTest,
+        else => |e| return e,
+    };
     defer client.deinit();
     const local = client.socket.address;
-    try testing.expect(local.getPort() >= 512 and local.getPort() < reserved_ports_end);
+    try testing.expect(local.getPort() == 731 or local.getPort() == 732);
     try testing.expect(local.ip4.eql(.loopback(local.getPort())));
 }
