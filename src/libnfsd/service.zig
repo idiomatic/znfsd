@@ -293,7 +293,8 @@ fn probe(io: Io, address: net.IpAddress) Io.Cancelable!bool {
 
 /// A client to register with the portmapper at `address`: as root, from a
 /// reserved port, so the portmapper takes the registrations as the
-/// superuser's, which other local users can't undo or replace (§4).
+/// superuser's, which other local users can't undo or replace (§4), where
+/// only root binds one.
 fn openRegistrar(io: Io, address: net.IpAddress) net.IpAddress.BindError!portmap.Client {
     const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(1), .clock = .awake };
     if (sys.isRoot()) return .initReserved(io, address, timeout);
@@ -387,8 +388,9 @@ test "register with an existing portmapper, serve, and unregister" {
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.NotRegistered;
     try testing.expectEqual(port, try client.getport(100005, 1, .tcp));
-    // Root registers from a reserved port, as the superuser.
-    const owner: portmap.Owner = if (sys.isRoot()) .superuser else .unknown;
+    // Root registers from a reserved port, as the superuser where only
+    // root can bind one.
+    const owner: portmap.Owner = if (sys.isRoot() and portmap.ReservedPorts.host == .root_only) .superuser else .unknown;
     try testing.expectEqual(owner, try pmap.ownerOf(io, 100005, 3, .udp));
 
     var address = loopback;

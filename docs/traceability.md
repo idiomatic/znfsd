@@ -82,7 +82,7 @@ Code is cited by file and symbol, tests by file and name (`zig build test -Dtest
 | Maps itself | [service] `Portmapper.bind` | [service] "a portmapper of its own serves UDP and TCP" | tested |
 | CALLIT answers PROC_UNAVAIL | [portmap] `handleCall` | [portmap] "CALLIT is unavailable…" | tested |
 | `portmap`'s TCP limited as the daemon's | [service] `serveAll` (the process pool) | | untested |
-| Owners: reserved port is the superuser's, else `unknown` | [portmap] `Owner.of` | [portmap] "only local callers change the table…" | tested |
+| Owners: reserved port is the superuser's, else `unknown`; on macOS always `unknown` | [portmap] `Owner.of`, `ReservedPorts` | [portmap] "only local callers change the table…", "on macOS, where any user binds a reserved port…" | tested |
 | SET over any mapping false; UNSET of another's false unless superuser | [portmap] `Server.set`, `unset` | [portmap] "other local users can't unset or replace…" | tested |
 | Limit: unprivileged registrations are `unknown`'s | | | n/a: a Limit |
 | Limit: a restarted `portmap` forgets registrations | [portmap] `Server` (memory only) | | n/a: a Limit |

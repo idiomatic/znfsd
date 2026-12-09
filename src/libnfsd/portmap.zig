@@ -58,26 +58,43 @@ pub const Mapping = struct {
 };
 
 /// Who registered a mapping, as Linux's `rpcbind` tells (its
-/// `is_localroot`): a loopback caller from a reserved port, which only root
-/// can bind, is the superuser; any other loopback caller is unknown.
+/// `is_localroot`): a loopback caller from a reserved port, where only root
+/// can bind one, is the superuser; any other loopback caller is unknown.
 pub const Owner = enum {
     superuser,
     unknown,
 
     /// The owner of a call from `address`, or null if it may not change
     /// the table at all, not being local.
-    pub fn of(address: net.IpAddress) ?Owner {
+    pub fn of(address: net.IpAddress, reserved: ReservedPorts) ?Owner {
         if (!isLocal(address)) return null;
-        return if (address.getPort() < reserved_ports_end) .superuser else .unknown;
+        return switch (reserved) {
+            .root_only => if (address.getPort() < reserved_ports_end) .superuser else .unknown,
+            .any_user => .unknown,
+        };
     }
 };
 
-/// Ports below this are reserved: only root binds them.
+/// Who can bind a reserved port that loopback calls come from.
+pub const ReservedPorts = enum {
+    /// Only root, as on Linux by default.
+    root_only,
+    /// Any user: macOS (10.14+) lets any user bind one on a wildcard
+    /// address, and its datagrams to loopback leave from loopback.
+    any_user,
+
+    /// This host's.
+    pub const host: ReservedPorts = if (builtin.os.tag.isDarwin()) .any_user else .root_only;
+};
+
+/// Ports below this are reserved.
 const reserved_ports_end = 1024;
 
 /// The portmapper's table and RPC program; `service.runPortmap` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
+    /// Who can call from a reserved port, so whether one is the superuser.
+    reserved_ports: ReservedPorts = .host,
     mutex: Io.Mutex = .init,
     mappings: std.ArrayList(Entry) = .empty,
 
@@ -197,12 +214,12 @@ pub const Server = struct {
             .null => {},
             .set => {
                 const m: Mapping = try .decode(&d);
-                const owner = Owner.of(ctx.from);
+                const owner = Owner.of(ctx.from, s.reserved_ports);
                 try e.boolean(owner != null and try s.set(ctx.io, m, owner.?));
             },
             .unset => {
                 const m: Mapping = try .decode(&d);
-                const owner = Owner.of(ctx.from);
+                const owner = Owner.of(ctx.from, s.reserved_ports);
                 try e.boolean(owner != null and try s.unset(ctx.io, m.prog, m.vers, owner.?));
             },
             .getport => {
@@ -418,51 +435,67 @@ test "only local callers change the table, from a reserved port as the superuser
     try testing.expect(isLocal(.{ .ip6 = .fromIp4(.loopback(0)) }));
     try testing.expect(!isLocal(try .parse("192.168.64.4", 0)));
     try testing.expect(!isLocal(try .parse("fd00::1", 0)));
-    try testing.expectEqual(.superuser, Owner.of(.{ .ip4 = .loopback(1023) }));
-    try testing.expectEqual(.superuser, Owner.of(.{ .ip6 = .loopback(600) }));
-    try testing.expectEqual(.unknown, Owner.of(.{ .ip4 = .loopback(1024) }));
-    try testing.expectEqual(.unknown, Owner.of(.{ .ip6 = .fromIp4(.loopback(40000)) }));
-    try testing.expectEqual(null, Owner.of(try .parse("192.168.64.4", 600)));
+    try testing.expectEqual(.superuser, Owner.of(.{ .ip4 = .loopback(1023) }, .root_only));
+    try testing.expectEqual(.superuser, Owner.of(.{ .ip6 = .loopback(600) }, .root_only));
+    try testing.expectEqual(.unknown, Owner.of(.{ .ip4 = .loopback(1024) }, .root_only));
+    try testing.expectEqual(.unknown, Owner.of(.{ .ip6 = .fromIp4(.loopback(40000)) }, .root_only));
+    try testing.expectEqual(null, Owner.of(try .parse("192.168.64.4", 600), .root_only));
+    // Where any user binds them, a reserved port proves nothing.
+    try testing.expectEqual(.unknown, Owner.of(.{ .ip4 = .loopback(1023) }, .any_user));
+    try testing.expectEqual(null, Owner.of(try .parse("192.168.64.4", 600), .any_user));
 }
 
 test "other local users can't unset or replace the superuser's mappings" {
     const io = testing.io;
     var s: Server = .init(testing.allocator);
     defer s.deinit();
+    // As on Linux, whatever the host.
+    s.reserved_ports = .root_only;
     const programs = [_]server.Program{s.program()};
-    const Call = struct {
-        fn change(p: []const server.Program, from: net.IpAddress, proc: Proc, m: Mapping) !bool {
-            var args_buf: [16]u8 = undefined;
-            var args: Io.Writer = .fixed(&args_buf);
-            try m.encode(.init(&args));
-            var call_buf: [128]u8 = undefined;
-            var w: Io.Writer = .fixed(&call_buf);
-            const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args.buffered() };
-            try call.encode(.init(&w));
-            var out: [128]u8 = undefined;
-            const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = .udp };
-            const reply = server.dispatch(p, ctx, w.buffered(), &out).?;
-            return std.mem.readInt(u32, reply[24..28], .big) == 1;
-        }
-    };
     const root: net.IpAddress = .{ .ip4 = .loopback(700) };
     const skynet: net.IpAddress = .{ .ip4 = .loopback(40000) };
     const nfs: Mapping = .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 2049 };
-    try testing.expect(try Call.change(&programs, root, .set, nfs));
+    try testing.expect(try change(&programs, root, .set, nfs));
     try testing.expectEqual(.superuser, try s.ownerOf(io, 100003, 3, .tcp));
     // Neither unset nor set over by an unprivileged port.
-    try testing.expect(!try Call.change(&programs, skynet, .unset, nfs));
-    try testing.expect(!try Call.change(&programs, skynet, .set, .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 6666 }));
+    try testing.expect(!try change(&programs, skynet, .unset, nfs));
+    try testing.expect(!try change(&programs, skynet, .set, .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 6666 }));
     try testing.expectEqual(2049, try s.getport(io, 100003, 3, .tcp));
     // Unknown owners unset their own; the superuser anyone's.
     const art: Mapping = .{ .prog = 400000, .vers = 1, .prot = .udp, .port = 4000 };
-    try testing.expect(try Call.change(&programs, skynet, .set, art));
+    try testing.expect(try change(&programs, skynet, .set, art));
     try testing.expectEqual(.unknown, try s.ownerOf(io, 400000, 1, .udp));
-    try testing.expect(try Call.change(&programs, skynet, .unset, art));
-    try testing.expect(try Call.change(&programs, skynet, .set, art));
-    try testing.expect(try Call.change(&programs, root, .unset, art));
-    try testing.expect(try Call.change(&programs, root, .unset, nfs));
+    try testing.expect(try change(&programs, skynet, .unset, art));
+    try testing.expect(try change(&programs, skynet, .set, art));
+    try testing.expect(try change(&programs, root, .unset, art));
+    try testing.expect(try change(&programs, root, .unset, nfs));
     try testing.expectEqual(0, try s.getport(io, 100003, 3, .tcp));
+}
+
+/// Calls SET or UNSET on `programs` from `from`; returns its answer.
+fn change(programs: []const server.Program, from: net.IpAddress, proc: Proc, m: Mapping) !bool {
+    var args_buf: [16]u8 = undefined;
+    var args: Io.Writer = .fixed(&args_buf);
+    try m.encode(.init(&args));
+    var call_buf: [128]u8 = undefined;
+    var w: Io.Writer = .fixed(&call_buf);
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args.buffered() };
+    try call.encode(.init(&w));
+    var out: [128]u8 = undefined;
+    const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = .udp };
+    const reply = server.dispatch(programs, ctx, w.buffered(), &out).?;
+    return std.mem.readInt(u32, reply[24..28], .big) == 1;
+}
+
+test "on macOS, where any user binds a reserved port, no caller is the superuser" {
+    const io = testing.io;
+    var s: Server = .init(testing.allocator);
+    defer s.deinit();
+    const programs = [_]server.Program{s.program()};
+    const nfs: Mapping = .{ .prog = 100003, .vers = 3, .prot = .tcp, .port = 2049 };
+    try testing.expect(try change(&programs, .{ .ip4 = .loopback(700) }, .set, nfs));
+    const mac = builtin.os.tag.isDarwin();
+    try testing.expectEqual(if (mac) Owner.unknown else Owner.superuser, (try s.ownerOf(io, 100003, 3, .tcp)).?);
 }
 
 test "DUMP over UDP answers only loopback" {
