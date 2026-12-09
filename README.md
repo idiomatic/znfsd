@@ -43,7 +43,7 @@ To build it from source with [Zig](https://ziglang.org/download/) 0.17, run `zig
 
 ## Quick start
 
-Run these as yourself, not as root. To share a directory with your own UID on every client, for as long as the command runs:
+Run these as yourself. To share a directory with your own UID on every client, for as long as the command runs:
 
 ```sh
 znfsd serve ~/media
@@ -71,7 +71,7 @@ znfsd [--bind ADDR ...]
     serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
           [--run-as USER]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
-          PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
+          [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
@@ -88,20 +88,23 @@ ID       UID | user name
 
 ## Access
 
-znfsd never acts as its clients' users. The host's permissions apply as they do for the user it runs as. New files and directories belong to that user, with the mode the client asked for. Run znfsd as the owner of what it exports. Started as root, it refuses to run unless given `--run-as USER`: then it binds its ports and registers as root, and gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything.
+znfsd never acts as its clients' users. The host's permissions apply as they do for the user it runs as. New files and directories belong to that user, with the mode the client asked for. Run znfsd as the owner of what it exports. Started as root with `--run-as USER`, it binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
+
+**Serving as root:** znfsd also runs as root without `--run-as`, and then every writer acts with root's access to the exported files: it can read and change any of them whatever its mode, give files away, and create files as root. It still can't reach outside its exports. Run it as the exports' owner, or with `--run-as`, unless that's what you want.
 
 Each export rule says what a client may do, by the UID the client sends (AUTH_SYS):
 
 * **`writers=`:** who may create, write, rename, link, remove, and change attributes, and read. The default is the user znfsd runs as (USER, with `--run-as`).
 * **`readers=`:** who may look up names, list directories, and read files and links. The default is no one besides the writers.
-* **Values:** IDs joined by `+`, `*` for every UID, or nothing for no one, so `writers=,readers=*` makes an export read-only to all.
+* **Values:** IDs joined by `+`, `*` for every UID (alone or among IDs: `*+501` is every UID too), or nothing for no one, so `writers=,readers=*` makes an export read-only to all.
 * **IDs:** an ID of digits only is a UID; anything else is a user name, looked up once, at start, in the server's user database (macOS's Directory Services, Linux's NSS) and taken as that user's UID. A name no user has exits 2, naming it. A name means the same user on clients only where they share the server's UIDs.
 * **UID 0:** an ordinary UID. List it to let a client's root in.
 * **GIDs:** ignored.
+* **AUTH_NONE:** a client sending no credentials counts as UID 65534 (`nobody` on Linux), as with Linux's server, so list 65534, or `*`, to admit it. Other kinds of credentials, such as Kerberos, are refused.
 
 Any client the host rule admits may get attributes and file-system information, as clients mount as root. ACCESS tells a client what it may do: readers may read, look up, and execute, and writers may also modify, extend, and delete. Either is limited to what the host's permissions allow znfsd. Other requests answer "Permission denied" (ACCES).
 
-* **Owners:** files show the owners stored on the host. A client may set a file's owner or group only to what it already is. `cp -p` and `rsync -a` work where owners match, and otherwise fail with "Operation not permitted".
+* **Owners:** files show the owners stored on the host. A writer may change a file's owner or group as far as the host lets znfsd's user: as root, to anyone; otherwise, only the group, to one that user is in. Setting the owner or group a file already has changes nothing, so `cp -p` and `rsync -a` work where owners match, and otherwise fail with "Operation not permitted" unless znfsd runs as root.
 * **Read-only files:** a writer can keep writing a file it made read-only, as Linux's server allows an owner. znfsd opens a file it owns whatever its mode, by briefly granting itself read and write.
 
 This is the model of Samba's `force user` with `write list` and `read list`, and of macOS File Sharing's "Ignore ownership". It suits a directory shared among a few people or machines. Any writer can change or remove any file in the export, sticky directories included, and quotas and permissions between client users aren't enforced.
@@ -120,10 +123,11 @@ znfsd serve --group lab:10.1.0.0/16,fd00:1::/64 \
 ```
 
 * **Clients:** a CIDR or address, a `@GROUP`, or `*`. Host names and `*.domain` aren't matched yet, so `serve` refuses them.
-* **Groups:** `--group NAME:CLIENT,...` defines a group, and repeating it adds to the group. A group can't contain a group.
+* **Groups:** `--group NAME:CLIENT,...` defines a group, and repeating it adds to the group. A group may contain groups (`--group staff:@lab,@ops`), matching every client they hold; groups containing one another in a cycle exit 2, naming them.
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `@GROUP`, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
-* **Fixed options:** every export is synchronous, crosses mount points, and skips subtree checking; clients authenticate with AUTH_SYS.
+* **Fixed options:** every export is synchronous, crosses mount points, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
+* **No exports:** `serve` with none runs anyway, refusing every mount, and says so at start.
 
 Clients learn nothing about what they can't mount:
 
@@ -165,7 +169,7 @@ mount -o anon,nolock \\hal\home\art\projects P:
 
 ## Running as a service
 
-znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`.
+znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`. It runs as root without `--run-as` too, but then every writer acts as root on the exported files ([Access](#access)).
 
 systemd, as `/etc/systemd/system/znfsd.service`:
 
@@ -231,7 +235,7 @@ Windows clients can't name ports, so they reach only the registered instance.
 
 ## Hosts without a portmapper
 
-`serve` registers with the portmapper at `127.0.0.1:111` and exits if none answers. Most hosts have one:
+`serve` registers with the portmapper at `127.0.0.1:111`. If none answers, it warns, naming the ways to get one, and serves unregistered, so clients must name the ports, as in [Several instances](#several-instances). Most hosts have one:
 
 * **macOS:** starts its `rpcbind` on demand, and znfsd wakes it.
 * **Linux:** distributions ship `rpcbind` (`systemctl start rpcbind`, or `rc-service rpcbind start` on Alpine).
@@ -248,9 +252,9 @@ znfsd serve ~/media
 * **Stopping:** SIGINT or SIGTERM stops it. Started in the background by a script, it ignores SIGINT, so use SIGTERM.
 * **One at a time:** it refuses to start where a portmapper already answers, rather than split registrations between two.
 * **Memory only:** it forgets registrations when it restarts, so restart `serve` after it.
-* **Who may register:** like `rpcbind`, it takes registrations only from the host itself. As under `rpcbind`, the registrations of a `serve` started as its user are only as safe as the host's local users, any of whom could register NFS first or undo them. On Linux, a `serve` started as root with `--run-as` registers as root, from a reserved port, before dropping it, and no other local user can undo those.
+* **Who may register:** like `rpcbind`, it takes registrations only from the host itself. As under `rpcbind`, the registrations of a `serve` started as its user are only as safe as the host's local users, any of whom could register NFS first or undo them. On Linux, a `serve` started as root registers as root, from a reserved port (before dropping root, with `--run-as`), and no other local user can undo those.
 
-To run with no portmapper at all, give `serve` `--no-portmap`; clients then name the ports, as in [Several instances](#several-instances). If the host's own NFS server already holds a port or registration znfsd needs, znfsd exits rather than fight over it.
+To run with no portmapper at all, without the warning, give `serve` `--no-portmap`; clients then name the ports, as in [Several instances](#several-instances). If the host's own NFS server already holds a port or registration znfsd needs, znfsd exits rather than fight over it.
 
 ## File handles and restarts
 

@@ -79,15 +79,16 @@ The pieces:
 
 ## Exports and UID lists
 
-An `exports.Table` holds `rules`, and the `groups` they name. Each `Rule` is a canonical path, a `Client`, and `Options`.
+An `exports.Table` holds `rules`, and the `groups` they name. Each `Rule` is a canonical path, a `Client`, and `Options`. A group's members may be groups, which matching goes through, at most as many groups deep as the table has, so even groups in a cycle end; flatten deep groups yourself, as znfsd does, if matching should never go through one.
 
 * **`Client.parse`:** an address or CIDR (an IPv4-mapped address matches as IPv4), `@GROUP`, `*`, or a `host` or `*.domain`, which nothing matches yet.
 * **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: host, longest `Cidr`, longest domain, group, then `*`.
 * **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`). Both default to empty, so a rule shares nothing until you say who may read or write. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
-* **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each `*`, nothing (none), or `ID[+ID …]` (`Uids.parse`), into an arena you pass. An ID of digits only is a UID; any other is a user name, which libnfsd, having no user database, leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
+* **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd, having no user database, leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
 
 Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
+* **Credentials:** AUTH_SYS's UID, or for AUTH_NONE (an empty body; else AUTH_BADCRED), `nfs.anonymous_id`, 65534, as Linux's nfsd takes it as its anonymous user. Other flavors are AUTH_TOOWEAK.
 * **Any caller the host rule admits:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF, as clients mount as root.
 * **Readers:** LOOKUP, READ, READLINK, READDIR, and READDIRPLUS.
 * **Writers:** everything that changes files, and COMMIT.
@@ -96,11 +97,11 @@ Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
 Files as the process sees them:
 
-* **One user:** run the process as the exports' owner. As root, it reaches everything, which is why znfsd refuses root unless told whom to drop to; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
-* **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's answers PERM, and of its own changes nothing, so `cp -p` works where they match.
+* **One user:** run the process as the exports' owner. As root, every writer reaches everything in the exports with root's access, which znfsd allows only if started so; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
+* **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's goes to the OS (`fchownat`, following no link), answering PERM where it refuses, so a root process gives files away and another changes a group only to one of its own; the file's own changes nothing, so `cp -p` works where they match.
 * **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
-* **Fixed options:** exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS only.
+* **Fixed options:** exports are always synchronous, cross mount points, skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
 
 Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules. RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
 
@@ -113,7 +114,8 @@ Serving doesn't check the table. Call `Table.check` on one you build, and refuse
 * **A relative path:** a rule path that isn't absolute.
 * **A path that isn't canonical:** one that exists but isn't as `sys.canonical` spells it, reaching a link, `.`, or `..`, so no request matches it.
 * **A host name:** a `host` or `*.domain` client, which nothing matches yet.
-* **A nested group:** a group among a group's members, which matching skips.
+* **An unknown group:** a rule's client or a group's member naming a group the table lacks, which matches no one.
+* **A cycle of groups:** a group holding itself, directly or through others; its message names the groups in it (`group_cycle`).
 * **A repeated rule:** a second rule for one path and client, compared in `Client.format`'s form with host bits cleared; matching takes only the first.
 
 `Table.check` stats each rule path that exists.
@@ -158,7 +160,8 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in [nfs.zig]
 | --- | --- | --- |
 | `binds` | | addresses to listen on; their ports are ignored |
 | `ports` | nfs 2049, mount 20048 | a `Ports`, per service |
-| `portmap` | `.auto` | `.auto` registers with the portmapper, failing with `error.NoPortmapper` if none answers; `.off` doesn't register |
+| `portmap` | `.auto` | `.auto` registers with the portmapper, failing with `error.NoPortmapper` if none answers; `.optional` registers if one answers, else tells `unregistered` and serves unregistered, as znfsd does; `.off` doesn't register |
+| `unregistered` | | a `service.Notice`, told why `.optional` serves unregistered, before serving |
 | `portmap_address` | `127.0.0.1:111` | where to find the portmapper |
 | `max_record` | 1 MiB + 4 KiB | largest TCP record |
 | `max_calls` | 16 | calls answered at once on one TCP connection |
