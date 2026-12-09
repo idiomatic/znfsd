@@ -128,6 +128,16 @@ pub fn ftype(mode: u32) Ftype {
     };
 }
 
+/// What READ, WRITE, and truncation answer for a file that isn't regular;
+/// null for one that is.
+fn notRegular(mode: u32) ?Status {
+    return switch (ftype(mode)) {
+        .reg => null,
+        .dir => .isdir,
+        else => .inval,
+    };
+}
+
 /// ACCESS3 bits.
 pub const Access = struct {
     pub const read: u32 = 0x01;
@@ -154,33 +164,33 @@ extern "c" fn getgroups(size: c_int, list: [*]u32) c_int;
 
 /// This process's own identity, as the OS checks its file access, for
 /// ACCESS's answers.
-const Self = struct {
+const Daemon = struct {
     uid: u32,
     gid: u32,
-    gids_buf: [max_self_gids]u32,
+    gids_buf: [max_gids]u32,
     n: usize,
 
     /// Groups past these count as not held, so ACCESS may deny what the
     /// OS would allow; the operation itself is the OS's to check.
-    const max_self_gids = 64;
+    const max_gids = 64;
 
-    fn now() Self {
-        var self: Self = .{ .uid = std.c.geteuid(), .gid = std.c.getegid(), .gids_buf = undefined, .n = 0 };
-        const n = getgroups(max_self_gids, &self.gids_buf);
-        self.n = if (n > 0) @intCast(n) else 0;
-        return self;
+    fn now() Daemon {
+        var daemon: Daemon = .{ .uid = std.c.geteuid(), .gid = std.c.getegid(), .gids_buf = undefined, .n = 0 };
+        const n = getgroups(max_gids, &daemon.gids_buf);
+        daemon.n = if (n > 0) @intCast(n) else 0;
+        return daemon;
     }
 
     /// Whether this process has all of `want` (bits 4, 2, 1 for read,
     /// write, execute) on a file with `attr`.
-    fn allows(self: *const Self, attr: sys.Attr, want: u32) bool {
-        if (self.uid == 0) {
+    fn allows(daemon: *const Daemon, attr: sys.Attr, want: u32) bool {
+        if (daemon.uid == 0) {
             // Root may execute only what someone may.
             return want & 1 == 0 or attr.mode & 0o111 != 0 or ftype(attr.mode) == .dir;
         }
-        const bits = if (attr.uid == self.uid)
+        const bits = if (attr.uid == daemon.uid)
             attr.mode >> 6
-        else if (attr.gid == self.gid or std.mem.indexOfScalar(u32, self.gids_buf[0..self.n], attr.gid) != null)
+        else if (attr.gid == daemon.gid or std.mem.indexOfScalar(u32, daemon.gids_buf[0..daemon.n], attr.gid) != null)
             attr.mode >> 3
         else
             attr.mode;
@@ -190,17 +200,17 @@ const Self = struct {
 
 /// ACCESS's bits for the client UID `uid` under `options`, on a file with
 /// `attr`: READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and
-/// DELETE too for writers, each only as `self`'s own access allows, a
+/// DELETE too for writers, each only as the daemon's own access allows, a
 /// writer's owner override included; nothing for other callers.
-fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, self: *const Self) u32 {
+fn accessFor(options: exports.Options, uid: u32, attr: sys.Attr, daemon: *const Daemon) u32 {
     if (!options.mayRead(uid)) return 0;
     const writer = options.mayWrite(uid);
     // The daemon opens a regular file it owns whatever the mode, for
     // writers, as READ and WRITE allow.
-    const overrides = writer and ftype(attr.mode) == .reg and attr.uid == self.uid;
-    const can_read = overrides or self.allows(attr, 4);
-    const can_write = writer and (overrides or self.allows(attr, 2));
-    const can_exec = self.allows(attr, 1);
+    const overrides = writer and ftype(attr.mode) == .reg and attr.uid == daemon.uid;
+    const can_read = overrides or daemon.allows(attr, 4);
+    const can_write = writer and (overrides or daemon.allows(attr, 2));
+    const can_exec = daemon.allows(attr, 1);
     var granted: u32 = 0;
     if (can_read) granted |= Access.read;
     if (ftype(attr.mode) == .dir) {
@@ -373,10 +383,6 @@ const Request = struct {
         }
     }
 
-    fn fattrOut(r: *Request, a: sys.Attr) Error!void {
-        try fattr(r.e, a);
-    }
-
     fn postOp(r: *Request, a: ?sys.Attr) Error!void {
         try postOpAttr(r.e, a);
     }
@@ -392,11 +398,6 @@ const Request = struct {
     fn emptyWcc(r: *Request) Error!void {
         try r.e.boolean(false);
         try r.e.boolean(false);
-    }
-
-    /// Whether the caller may write under `rule`: a writer.
-    fn writer(r: *const Request, rule: *const exports.Rule) bool {
-        return rule.options.mayWrite(r.auth.uid);
     }
 
     /// Decodes a handle and finds its file, keeping its path in `buf`, or
@@ -431,7 +432,7 @@ const Request = struct {
             .failed => |s| return r.status(s),
         };
         try r.status(.ok);
-        try r.fattrOut(f.attr);
+        try fattr(r.e, f.attr);
     }
 
     fn lookup(r: *Request) Error!void {
@@ -462,7 +463,7 @@ const Request = struct {
             const parent = std.fs.path.dirname(dir.path) orelse "/";
             // `..` stops at the export's root.
             if (!exports.contains(dir.match.path, parent)) break :parent dir.path;
-            break :parent copyZ(&target_buf, parent);
+            break :parent sys.toZ(&target_buf, parent).?;
         } else join(&target_buf, dir.path, name) orelse return fail(r, .nametoolong, dir.attr);
 
         var attr: sys.Attr = undefined;
@@ -477,7 +478,7 @@ const Request = struct {
         // export covers its root's alone, as Linux's does without crossmnt.
         if (root == null and !files_.sameFileSystem(dir.attr, attr)) return fail(r, .acces, dir.attr);
         const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse dir.match.path), parent.fd, parent.name, attr);
-        if (root) |p| target = copyZ(&target_buf, p);
+        if (root) |p| target = sys.toZ(&target_buf, p).?;
         try r.n.files.remember(r.ctx.io, h, target);
         try r.status(.ok);
         try r.e.opaque_(&h.encode());
@@ -497,7 +498,7 @@ const Request = struct {
         const wanted = try r.d.u32_();
         try r.status(.ok);
         try r.postOp(f.attr);
-        try r.e.u32_(accessFor(f.match.rule.options, r.auth.uid, f.attr, &Self.now()) & wanted);
+        try r.e.u32_(accessFor(f.match.rule.options, r.auth.uid, f.attr, &Daemon.now()) & wanted);
     }
 
     fn readlink(r: *Request) Error!void {
@@ -533,12 +534,7 @@ const Request = struct {
                 return r.postOp(null);
             },
         };
-        const fail: ?Status = switch (ftype(f.attr.mode)) {
-            .reg => null,
-            .dir => .isdir,
-            else => .inval,
-        };
-        if (fail) |s| {
+        if (notRegular(f.attr.mode)) |s| {
             try r.status(s);
             return r.postOp(f.attr);
         }
@@ -555,7 +551,7 @@ const Request = struct {
         var fd: sys.Fd = undefined;
         var now: sys.Attr = undefined;
         // The owner override changes the mode, briefly: for writers only.
-        var e = if (r.writer(f.match.rule))
+        var e = if (f.match.rule.options.mayWrite(r.auth.uid))
             try sys.openOwned(r.ctx.io, f.path, .{}, f.handle.inode, &fd, &now)
         else
             sys.openVerified(f.path, .{}, f.handle.inode, &fd, &now);
@@ -608,7 +604,7 @@ const Request = struct {
         // Entries' paths, stored together after the loop.
         var arena_state: std.heap.ArenaAllocator = .init(r.n.gpa);
         defer arena_state.deinit();
-        var entries: std.ArrayList(@import("files.zig").Entry) = .empty;
+        var entries: std.ArrayList(files_.Entry) = .empty;
         while (l.next()) |entry| {
             switch (try l.fit(r, entry.name, 4 + 84 + 4 + 4 + fh.size)) {
                 .fits => {},
@@ -867,11 +863,7 @@ const Request = struct {
         const uid: ?u32 = if (s.uid) |u| (if (u != f.attr.uid) u else null) else null;
         const gid: ?u32 = if (s.gid) |g| (if (g != f.attr.gid) g else null) else null;
         const owners = uid != null or gid != null;
-        if (s.size != null) switch (ftype(f.attr.mode)) {
-            .reg => {},
-            .dir => return .isdir,
-            else => return .inval,
-        };
+        if (s.size != null) if (notRegular(f.attr.mode)) |st| return st;
 
         const kind = ftype(f.attr.mode);
         const more = owners or s.mode != null or s.atime != .omit or s.mtime != .omit;
@@ -889,8 +881,8 @@ const Request = struct {
             if (e != .SUCCESS) return .fromErrno(e);
         }
         if (!more) return .ok;
-        var parent: Parent = undefined;
-        const pe = Request.openParent(f, &parent);
+        var parent: sys.Parent = undefined;
+        const pe = openParent(f, &parent);
         if (pe != .ok) return pe;
         defer sys.closeFd(parent.fd);
         // Before the mode, which a change of owner may clear set-ID bits of.
@@ -935,27 +927,14 @@ const Request = struct {
         return sys.sync(fd);
     }
 
-    const Parent = struct {
-        /// Open for lookups only, so its search permission suffices.
-        fd: sys.Fd,
-        name: [:0]const u8,
-        name_buf: [max_name + 1]u8,
-    };
-
-    /// Opens the directory holding `f` and checks the entry is still `f`.
-    fn openParent(f: Found, p: *Parent) Status {
-        const dir = std.fs.path.dirname(f.path) orelse return .inval;
-        const base = std.fs.path.basename(f.path);
-        if (base.len > max_name) return .nametoolong;
-        @memcpy(p.name_buf[0..base.len], base);
-        p.name_buf[base.len] = 0;
-        p.name = p.name_buf[0..base.len :0];
-        var dir_buf: [sys.max_path + 1]u8 = undefined;
-        var e = sys.openDirSafe(copyZ(&dir_buf, dir), &p.fd);
+    /// Opens the directory holding `f`, for lookups only, so its search
+    /// permission suffices, and checks the entry is still `f`.
+    fn openParent(f: Found, p: *sys.Parent) Status {
+        if (std.fs.path.dirname(f.path) == null) return .inval;
+        const e = p.open(f.path);
         if (e != .SUCCESS) return if (e == .ACCES) .acces else .stale;
         var attr: sys.Attr = undefined;
-        e = sys.statAt(p.fd, p.name, &attr);
-        if (e != .SUCCESS or attr.ino != f.handle.inode) {
+        if (sys.statAt(p.fd, p.name, &attr) != .SUCCESS or attr.ino != f.handle.inode) {
             sys.closeFd(p.fd);
             return .stale;
         }
@@ -975,15 +954,10 @@ const Request = struct {
                 return r.emptyWcc();
             },
         };
-        const fail: ?Status = switch (ftype(f.attr.mode)) {
-            .reg => null,
-            .dir => .isdir,
-            else => .inval,
-        };
         // No pre-op attributes, as Linux's server sends none: the handle's
         // lookup isn't atomic with the write, so with WRITEs in flight
         // together it needn't be the file's state just before this one.
-        if (fail) |st| {
+        if (notRegular(f.attr.mode)) |st| {
             try r.status(st);
             return r.wccData(null, f.attr);
         }
@@ -1189,7 +1163,7 @@ const Request = struct {
         e = settleFile(w, fd, s);
         if (e == .SUCCESS) e = sys.sync(fd);
         sys.closeFd(fd);
-        return if (e == .SUCCESS) w.sync() else e;
+        return synced(w, e);
     }
 
     /// Applies `s` to the regular file just created at `fd`.
@@ -1266,7 +1240,7 @@ const Request = struct {
         defer w.close();
         if (t.len > sys.max_path) return r.made(&w, .NAMETOOLONG);
         var target_buf: [sys.max_path + 1]u8 = undefined;
-        const target = copyZ(&target_buf, t);
+        const target = sys.toZ(&target_buf, t).?;
         var e = sys.symlinkIn(target, w.fd, w.name);
         if (e == .SUCCESS) e = settle(&w, s, .lnk);
         // A link can't be opened to flush; the directory's sync carries it.
@@ -1464,8 +1438,8 @@ const Request = struct {
         else
             .ok;
         if (st == .ok) {
-            var parent: Parent = undefined;
-            st = Request.openParent(f, &parent);
+            var parent: sys.Parent = undefined;
+            st = openParent(f, &parent);
             if (st == .ok) {
                 // The new entry's directory only: the file may be a device,
                 // a FIFO, or unreadable, none safely opened to flush its
@@ -1565,12 +1539,6 @@ fn join(buf: *[sys.max_path + 1]u8, dir: []const u8, name: []const u8) ?[:0]cons
     return buf[0..len :0];
 }
 
-fn copyZ(buf: *[sys.max_path + 1]u8, s: []const u8) [:0]const u8 {
-    @memcpy(buf[0..s.len], s);
-    buf[s.len] = 0;
-    return buf[0..s.len :0];
-}
-
 fn time(e: xdr.Encoder, t: sys.Timespec) Error!void {
     try e.u32_(@truncate(@as(u64, @bitCast(t.sec))));
     try e.u32_(t.nsec);
@@ -1585,7 +1553,7 @@ fn fattr(e: xdr.Encoder, a: sys.Attr) Error!void {
     try e.u32_(a.gid);
     try e.u64_(a.size);
     try e.u64_(a.blocks * 512);
-    const major, const minor = devParts(a.rdev);
+    const major, const minor = sys.devParts(a.rdev);
     try e.u32_(major);
     try e.u32_(minor);
     try e.u64_(a.dev);
@@ -1593,11 +1561,6 @@ fn fattr(e: xdr.Encoder, a: sys.Attr) Error!void {
     try time(e, a.atime);
     try time(e, a.mtime);
     try time(e, a.ctime);
-}
-
-fn devParts(rdev: u64) struct { u32, u32 } {
-    if (@import("builtin").os.tag.isDarwin()) return .{ @intCast(rdev >> 24 & 0xff), @intCast(rdev & 0xffffff) };
-    return .{ @truncate(rdev >> 32), @truncate(rdev) };
 }
 
 fn postOpAttr(e: xdr.Encoder, attr: ?sys.Attr) Error!void {
@@ -1693,12 +1656,7 @@ const Fixture = struct {
     }
 
     fn rootHandle(f: *Fixture) ![fh.size]u8 {
-        var args: [sys.max_path + 8]u8 = undefined;
-        var w: Io.Writer = .fixed(&args);
-        try xdr.Encoder.init(&w).string(f.root);
-        var d: xdr.Decoder = .init(try f.call(f.mount.program(), 1, w.buffered()));
-        try testing.expectEqual(0, try d.u32_());
-        return (try d.opaque_(64))[0..fh.size].*;
+        return mntHandle(f, f.root);
     }
 
     fn lookup(f: *Fixture, dir: [fh.size]u8, name: []const u8) !union(enum) { ok: [fh.size]u8, err: Status } {
@@ -1714,8 +1672,13 @@ const Fixture = struct {
     }
 
     fn getattr(f: *Fixture, h: [fh.size]u8) !Status {
+        return f.getattrBy(f.nfs.program(), h);
+    }
+
+    /// GETATTR's status from the NFS program `p`.
+    fn getattrBy(f: *Fixture, p: server.Program, h: [fh.size]u8) !Status {
         var args: [128]u8 = undefined;
-        var d: xdr.Decoder = .init(try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
+        var d: xdr.Decoder = .init(try f.call(p, @backingInt(Proc.getattr), handleArgs(&args, h, "")));
         return d.enumeration(Status);
     }
 };
@@ -1862,13 +1825,7 @@ test "a file reached through two exports keeps each one's rules" {
     f.table.rules = &rules;
 
     const hal = (try f.lookup(try f.rootHandle(), "hal")).ok;
-    var args: [sys.max_path + 8]u8 = undefined;
-    var w: Io.Writer = .fixed(&args);
-    try xdr.Encoder.init(&w).string(other);
-    var d: xdr.Decoder = .init(try f.call(f.mount.program(), 1, w.buffered()));
-    try testing.expectEqual(0, try d.u32_());
-    const other_root = (try d.opaque_(64))[0..fh.size].*;
-    _ = (try f.lookup(other_root, "hal")).ok;
+    _ = (try f.lookup(try mntHandle(&f, other), "hal")).ok;
 
     // Writing through the read-write export's handle still works.
     var a: Args = .{};
@@ -2065,7 +2022,7 @@ test "handles don't reach through links put mid-path" {
     try testing.expectEqual(Status.stale, (try f.lookup(dir, "art")).err);
 }
 
-test "observers learn NFS and MOUNT errors from replies' results" {
+test "observers learn NFS errors from replies' results" {
     var ok: [4]u8 = @splat(0);
     var noent: [4]u8 = undefined;
     std.mem.writeInt(u32, &noent, @backingInt(Status.noent), .big);
@@ -3238,7 +3195,7 @@ test "procedures answer by class: any admitted caller, readers, or writers" {
 
 test "ACCESS grants by UID list, as far as the daemon's own access goes" {
     // A daemon neither root nor in the files' group, so mode bits decide.
-    var self: Self = .{ .uid = 600, .gid = 77, .gids_buf = undefined, .n = 0 };
+    var daemon: Daemon = .{ .uid = 600, .gid = 77, .gids_buf = undefined, .n = 0 };
     const attr = struct {
         fn of(mode: u32, uid: u32) sys.Attr {
             return .{
@@ -3264,31 +3221,31 @@ test "ACCESS grants by UID list, as far as the daemon's own access goes" {
 
     // Others get nothing; readers read, look up, and execute; writers
     // modify, extend, and delete too.
-    try testing.expectEqual(0, accessFor(options, 4242, file, &self));
-    try testing.expectEqual(0, accessFor(options, 4242, dir, &self));
-    try testing.expectEqual(Access.read | Access.execute, accessFor(options, 2001, file, &self));
-    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 2001, dir, &self));
-    try testing.expectEqual(Access.read | Access.modify | Access.extend | Access.execute, accessFor(options, 501, file, &self));
-    try testing.expectEqual(Access.read | Access.lookup | Access.modify | Access.extend | Access.delete, accessFor(options, 501, dir, &self));
+    try testing.expectEqual(0, accessFor(options, 4242, file, &daemon));
+    try testing.expectEqual(0, accessFor(options, 4242, dir, &daemon));
+    try testing.expectEqual(Access.read | Access.execute, accessFor(options, 2001, file, &daemon));
+    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 2001, dir, &daemon));
+    try testing.expectEqual(Access.read | Access.modify | Access.extend | Access.execute, accessFor(options, 501, file, &daemon));
+    try testing.expectEqual(Access.read | Access.lookup | Access.modify | Access.extend | Access.delete, accessFor(options, 501, dir, &daemon));
 
     // The daemon's own access limits them: a file it can't execute, a
     // directory it can't write, and another's file it can only read.
-    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 600), &self));
-    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 501, attr(posix.S.IFDIR | 0o555, 600), &self));
-    try testing.expectEqual(Access.read, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 601), &self));
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 600), &daemon));
+    try testing.expectEqual(Access.read | Access.lookup, accessFor(options, 501, attr(posix.S.IFDIR | 0o555, 600), &daemon));
+    try testing.expectEqual(Access.read, accessFor(options, 501, attr(posix.S.IFREG | 0o644, 601), &daemon));
     // The owner override: a writer may read and write the daemon's own
     // file whatever its mode; a reader may not.
-    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG, 600), &self));
-    try testing.expectEqual(0, accessFor(options, 2001, attr(posix.S.IFREG, 600), &self));
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG, 600), &daemon));
+    try testing.expectEqual(0, accessFor(options, 2001, attr(posix.S.IFREG, 600), &daemon));
     // The daemon's groups count.
     const grouped = attr(posix.S.IFREG | 0o040, 601);
-    try testing.expectEqual(0, accessFor(options, 2001, grouped, &self));
-    self.gids_buf[0] = 20;
-    self.n = 1;
-    try testing.expectEqual(Access.read, accessFor(options, 2001, grouped, &self));
+    try testing.expectEqual(0, accessFor(options, 2001, grouped, &daemon));
+    daemon.gids_buf[0] = 20;
+    daemon.n = 1;
+    try testing.expectEqual(Access.read, accessFor(options, 2001, grouped, &daemon));
     // Root executes only what someone may.
-    self.uid = 0;
-    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o600, 501), &self));
+    daemon.uid = 0;
+    try testing.expectEqual(Access.read | Access.modify | Access.extend, accessFor(options, 501, attr(posix.S.IFREG | 0o600, 501), &daemon));
 }
 
 /// Calls RENAME, or LINK when `from` is a file's handle and `from_name`
@@ -3503,9 +3460,7 @@ const Restarted = struct {
     }
 
     fn getattr(r: *Restarted, f: *Fixture, h: [fh.size]u8) !Status {
-        var args: [128]u8 = undefined;
-        var d: xdr.Decoder = .init(try f.call(r.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
-        return d.enumeration(Status);
+        return f.getattrBy(r.nfs.program(), h);
     }
 };
 
