@@ -163,6 +163,9 @@ const StartOptions = struct {
     nofile: ?u64 = null,
     /// Runs it as root; else as root, it runs as `nobody`.
     as_root: bool = false,
+    /// Starts it with SIGINT ignored, as a non-interactive shell starts a
+    /// `&` job.
+    ignore_sigint: bool = false,
 };
 
 /// A `znfsd serve` started by `start` (or a `znfsd portmap`) and ended by
@@ -217,7 +220,7 @@ const Daemon = struct {
         });
         try argv.appendSlice(a, o.args);
         const user: ?User = if (isRoot() and !o.as_root) try serveUser() else null;
-        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user });
+        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user, .ignore_sigint = o.ignore_sigint });
         return d;
     }
 
@@ -337,8 +340,8 @@ const Daemon = struct {
 };
 
 /// Starts `znfsd portmap` on 127.0.0.1:`port`, with `args` after its
-/// port, not waiting for it.
-fn spawnPortmap(r: *Run, port: u16, args: []const []const u8) !Daemon {
+/// port, started as `child` says, not waiting for it.
+fn spawnPortmap(r: *Run, port: u16, args: []const []const u8, child: Child) !Daemon {
     const a = r.arena.allocator();
     r.starts += 1;
     const log = try r.path(try std.fmt.allocPrint(a, "portmap-{d}.log", .{r.starts}));
@@ -346,7 +349,7 @@ fn spawnPortmap(r: *Run, port: u16, args: []const []const u8) !Daemon {
     try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1", "portmap", "--port", try std.fmt.allocPrint(a, "{d}", .{port}) });
     try argv.appendSlice(a, args);
     var d: Daemon = .{ .run = r, .pid = undefined, .log = log };
-    d.pid = try forkExec(a, r.io, argv.items, log, .{});
+    d.pid = try forkExec(a, r.io, argv.items, log, child);
     return d;
 }
 
@@ -371,6 +374,9 @@ const Child = struct {
     nofile: ?u64 = null,
     /// Runs it as this user, with only their group (Linux, as root).
     user: ?User = null,
+    /// Starts it with SIGINT ignored, as a non-interactive shell starts a
+    /// `&` job; else SIGINT is reset to its default.
+    ignore_sigint: bool = false,
 };
 
 /// Starts `argv` with its output to `log`, as `Child` says, which
@@ -386,6 +392,7 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
     defer null_file.close(io);
     const limit: std.c.rlimit = .{ .cur = nofile orelse 0, .max = nofile orelse 0 };
     const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     const none = std.posix.sigemptyset();
     const pid = std.c.fork();
     if (pid < 0) return error.ForkFailed;
@@ -393,8 +400,10 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
         // Only async-signal-safe calls between fork and exec. The signals
         // tests send are reset to their defaults, unblocked, as a shell
         // running the tests in the background ignores SIGINT, which
-        // znfsd would inherit, and `nohup` SIGHUP.
+        // znfsd would inherit, and `nohup` SIGHUP; SIGINT is ignored
+        // instead where `Child` asks.
         for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaction(sig, &default, null);
+        if (o.ignore_sigint) std.posix.sigaction(.INT, &ignore, null);
         std.posix.sigprocmask(std.posix.SIG.SETMASK, &none, null);
         if (nofile != null and std.c.setrlimit(.NOFILE, &limit) != 0) std.c._exit(126);
         if (o.user) |u| {
@@ -486,6 +495,25 @@ test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
         const e = try d.wait(10_000);
         try testing.expectEqual(@as(?u8, 0), e.code);
     };
+}
+
+// AGENTS.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
+// does".
+test "serve started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
+    const r = try Run.init();
+    defer r.deinit();
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")}, .ignore_sigint = true });
+    defer d.deinit();
+    errdefer d.showLog();
+    var t = d.case();
+    defer end(&t);
+    for (0..3) |_| try d.signal(.INT);
+    try r.io.sleep(.fromMilliseconds(300), .awake);
+    try testing.expect(try d.running());
+    try testing.expect(d.answers(.nfs));
+    try testing.expectEqual(cl.MountStatus.ok, try mntStatus(&t, r.share));
+    try d.stop();
 }
 
 // AGENTS.md, Identity and access, UID lists: "each rule's `writers` and
@@ -798,7 +826,7 @@ test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             const port = try sparePort(r.io, &.{});
-            var d = try spawnPortmap(r, port, &.{});
+            var d = try spawnPortmap(r, port, &.{}, .{});
             defer d.deinit();
             if (!try d.listensWithin(port)) {
                 if (attempt < 4) continue;
@@ -819,6 +847,38 @@ test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
             try testing.expectEqual(@as(?u8, 0), e.code);
             break;
         }
+    }
+}
+
+// AGENTS.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
+// does".
+test "portmap started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
+    const r = try Run.init();
+    defer r.deinit();
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        const port = try sparePort(r.io, &.{});
+        var d = try spawnPortmap(r, port, &.{}, .{ .ignore_sigint = true });
+        defer d.deinit();
+        if (!try d.listensWithin(port)) {
+            if (attempt < 4) continue;
+            d.showLog();
+            return error.PortmapDidNotStart;
+        }
+        for (0..3) |_| try d.signal(.INT);
+        try r.io.sleep(.fromMilliseconds(300), .awake);
+        if (!try d.running()) {
+            // Another run's portmap may have answered at the port first.
+            const text = try d.logText();
+            const lost = std.mem.indexOf(u8, text, "is in use") != null or std.mem.indexOf(u8, text, "already answers") != null;
+            if (lost and attempt < 4) continue;
+            d.showLog();
+        }
+        try testing.expect(try d.running());
+        try testing.expect(listening(r.io, port));
+        try d.stop();
+        break;
     }
 }
 
@@ -1013,7 +1073,7 @@ fn requireIsolatedRoot(io: Io) error{SkipZigTest}!void {
 /// `znfsd portmap` on 127.0.0.1:111, with `args` after the command,
 /// running once it accepts connections.
 fn startPortmap(r: *Run, args: []const []const u8) !Daemon {
-    var d = try spawnPortmap(r, 111, args);
+    var d = try spawnPortmap(r, 111, args, .{});
     errdefer d.deinit();
     if (try d.listensWithin(111)) return d;
     d.showLog();

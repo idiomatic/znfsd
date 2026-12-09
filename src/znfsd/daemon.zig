@@ -59,14 +59,24 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocatio
 }
 
 /// Blocks the signals `waitToStop` takes, SIGINT, SIGTERM, and SIGHUP;
-/// called before any thread starts, as threads inherit the mask.
+/// called before any thread starts, as threads inherit the mask. SIGINT
+/// is left out if it was ignored at start, as a non-interactive shell
+/// starts a `&` job, so it stays ignored: Linux hands `sigwait` a blocked
+/// signal though it's ignored, where macOS discards it.
 pub fn blockSignals() posix.sigset_t {
     var signals = posix.sigemptyset();
-    posix.sigaddset(&signals, .INT);
+    if (!ignored(.INT)) posix.sigaddset(&signals, .INT);
     posix.sigaddset(&signals, .TERM);
     posix.sigaddset(&signals, .HUP);
     posix.sigprocmask(posix.SIG.BLOCK, &signals, null);
     return signals;
+}
+
+/// Whether `sig`'s disposition is SIG_IGN.
+fn ignored(sig: posix.SIG) bool {
+    var old: posix.Sigaction = undefined;
+    posix.sigaction(sig, null, &old);
+    return old.handler.handler == posix.SIG.IGN;
 }
 
 /// Waits for SIGINT or SIGTERM. SIGHUP does nothing, as there's nothing
