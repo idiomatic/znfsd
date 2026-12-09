@@ -3,7 +3,7 @@ znfsd [--bind ADDR ...]
     serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
           [--run-as USER]
           [--group GROUP:CLIENT[,CLIENT ...] ...]
-          PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...
+          [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
     help
 
