@@ -92,13 +92,15 @@ fn locker(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
 
 /// The guest tools (tools/perf, tools/crash, test/interop): each a role's
 /// commands, run as root in Linux VMs and containers, sharing
-/// tools/guest.zig.
-const guest_tools = [_]struct { name: []const u8, path: []const u8, set: []const u8 }{
-    .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = "perf" },
-    .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = "perf" },
-    .{ .name = "crash-server", .path = "tools/crash/server.zig", .set = "crash" },
-    .{ .name = "crash-client", .path = "tools/crash/client.zig", .set = "crash" },
-    .{ .name = "interop", .path = "test/interop/interop.zig", .set = "interop" },
+/// tools/guest.zig. `set` is the build step that installs it.
+const GuestSet = enum { perf, crash, interop };
+
+const guest_tools = [_]struct { name: []const u8, path: []const u8, set: GuestSet }{
+    .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = .perf },
+    .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = .perf },
+    .{ .name = "crash-server", .path = "tools/crash/server.zig", .set = .crash },
+    .{ .name = "crash-client", .path = "tools/crash/client.zig", .set = .crash },
+    .{ .name = "interop", .path = "test/interop/interop.zig", .set = .interop },
 };
 
 fn guestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -178,7 +180,11 @@ pub fn build(b: *std.Build) void {
     const crash_step = b.step("crash", "Build crash-server and crash-client, the crash-consistency audit's guest tools (tools/crash)");
     const interop_step = b.step("interop", "Build interop, the interoperability tests (test/interop)");
     for (guest_tools) |tool| {
-        const step = if (std.mem.eql(u8, tool.set, "perf")) perf_step else if (std.mem.eql(u8, tool.set, "crash")) crash_step else interop_step;
+        const step = switch (tool.set) {
+            .perf => perf_step,
+            .crash => crash_step,
+            .interop => interop_step,
+        };
         step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
     }
 
