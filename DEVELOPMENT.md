@@ -36,13 +36,13 @@ Each covers only what changed since the commit it last looked at.
 | [test/torture/](test/torture/README.md) | `znfst`, the protocol test client, and its suites; see its [README.md](test/torture/README.md) |
 | [test/interop/](test/interop/README.md) | `interop` ([interop.zig](test/interop/interop.zig), `zig build interop`), the interoperability tests: Linux's NFS client, the CLI, and `znfst` against a running znfsd; see its [README.md](test/interop/README.md) |
 | [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), and release archives ([dist.sh](.github/dist.sh)); see [Releases](#releases) |
-| [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, run by `zig build test` |
+| [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, and `help`'s text to [AGENTS.md](AGENTS.md)'s Usage block, run by `zig build test` |
 | [examples/znfsd.conf](examples/znfsd.conf) | An annotated config file, which a test in [config.zig](src/znfsd/config.zig) parses so it can't rot |
 | [tools/perf/](tools/perf/README.md) | `perf-server` and `perf-client`, the performance baseline's guest tools (`zig build perf`); see its [README.md](tools/perf/README.md) |
 | [tools/crash/](tools/crash/README.md) | `crash-server` and `crash-client`, the crash-consistency audit's guest tools (`zig build crash`); see its [README.md](tools/crash/README.md) |
 | [tools/locktest/](tools/locktest/README.md) | `locker`, an `fcntl` lock holder that times a blocked lock's grant, built for client VMs (`zig build locktest`); see its [README.md](tools/locktest/README.md) |
 | [tools/stop/](tools/stop/README.md) | `loop.sh`, which starts and stops znfsd repeatedly, unprivileged, counting `stop`s that fail or hang; see its [README.md](tools/stop/README.md) |
-| [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical |
+| [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical, as a test in [layering.zig](src/layering.zig) checks |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 
 ## Building and testing
