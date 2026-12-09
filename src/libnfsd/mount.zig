@@ -1,8 +1,6 @@
-//! MOUNT versions 1 through 3 (RFC 1813, appendix I): root file handles for
-//! exports, the export list, and records of who has mounted what.
-//!
-//! Version 1 and 2 clients can list exports and mounts, but not mount: their
-//! 32-byte handles are too small for ours.
+//! MOUNT version 3 (RFC 1813, appendix I): root file handles for exports,
+//! the export list, and records of who has mounted what. Other versions
+//! answer PROG_MISMATCH.
 
 const std = @import("std");
 const Io = std.Io;
@@ -17,6 +15,7 @@ const quota = @import("quota.zig");
 const Files = @import("files.zig").Files;
 
 pub const prog: u32 = 100005;
+pub const vers: u32 = 3;
 /// MNTPATHLEN: the protocol's own bound on dirpath, so a longer one is
 /// garbage, unlike NFS names, which are unbounded.
 pub const max_path = 1024;
@@ -73,7 +72,7 @@ pub const default_limits: quota.Limits = .{
     .reserve_each = 16,
 };
 
-/// The MOUNT program (versions 1 to 3) over an export table, sharing
+/// The MOUNT program (version 3) over an export table, sharing
 /// `Files` with `Nfs`; it keeps this run's mount records.
 pub const Mount = struct {
     gpa: std.mem.Allocator,
@@ -159,7 +158,7 @@ pub const Mount = struct {
     }
 
     pub fn program(m: *Mount) server.Program {
-        return .{ .prog = prog, .low = 1, .high = 3, .ptr = m, .handle = handle, .reply_bound = replyBound, .failure = failure };
+        return .{ .prog = prog, .low = vers, .high = vers, .ptr = m, .handle = handle, .reply_bound = replyBound, .failure = failure };
     }
 
     /// The most bytes of results a call can produce: a few, but for DUMP
@@ -194,10 +193,6 @@ pub const Mount = struct {
             .null => {},
             .mnt => {
                 const path = try d.string(max_path);
-                if (call.vers < 3) {
-                    try e.u32_(@backingInt(Status.notsupp));
-                    return .success;
-                }
                 var handle_buf: [fh.size]u8 = undefined;
                 const status = try m.mnt(ctx, host, path, &handle_buf);
                 try e.enumeration(status);
@@ -234,7 +229,7 @@ pub const Mount = struct {
                 var canonical_buf: [sys.max_path]u8 = undefined;
                 var canonical: []const u8 = undefined;
                 var spelled_buf: [sys.max_path]u8 = undefined;
-                const key = if (table.admits(ctx.from, null) and sys.canonical(path, &canonical_buf, &canonical) == .SUCCESS)
+                const key = if (table.admits(ctx.from) and sys.canonical(path, &canonical_buf, &canonical) == .SUCCESS)
                     table.respell(canonical, &spelled_buf)
                 else
                     trimmedPath(path);
@@ -249,7 +244,7 @@ pub const Mount = struct {
                 defer arena_state.deinit();
                 const table = m.currentTable();
                 for (try table.paths(arena_state.allocator())) |path| {
-                    const match = table.match(path, ctx.from, null) orelse continue;
+                    const match = table.match(path, ctx.from) orelse continue;
                     var buf: [max_name]u8 = undefined;
                     var w: Io.Writer = .fixed(&buf);
                     try match.rule.client.format(&w);
@@ -274,7 +269,7 @@ pub const Mount = struct {
         // Callers learn what exists only inside exports that admit them,
         // reached without following links, as NFS reaches files. Strangers
         // are refused first: resolving can block.
-        if (!m.currentTable().admits(ctx.from, null)) return .acces;
+        if (!m.currentTable().admits(ctx.from)) return .acces;
         var canonical_buf: [sys.max_path]u8 = undefined;
         var canonical: []const u8 = undefined;
         var z: [sys.max_path + 1]u8 = undefined;
@@ -284,7 +279,7 @@ pub const Mount = struct {
             const dotdot = while (parts.next()) |p| {
                 if (std.mem.eql(u8, p, "..")) break true;
             } else false;
-            if (dotdot or path.len > sys.max_path or m.currentTable().match(path, ctx.from, null) == null) return .acces;
+            if (dotdot or path.len > sys.max_path or m.currentTable().match(path, ctx.from) == null) return .acces;
             @memcpy(z[0..path.len], path);
             z[path.len] = 0;
             return switch (sys.lstatSafe(z[0..path.len :0], &attr)) {
@@ -302,7 +297,7 @@ pub const Mount = struct {
         const table = m.currentTable();
         var spelled_buf: [sys.max_path]u8 = undefined;
         const spelled = table.respell(canonical, &spelled_buf);
-        const match = table.match(spelled, ctx.from, null) orelse return .acces;
+        const match = table.match(spelled, ctx.from) orelse return .acces;
 
         @memcpy(z[0..spelled.len], spelled);
         z[spelled.len] = 0;
@@ -434,7 +429,7 @@ fn hostName(address: net.IpAddress, buf: []u8) []const u8 {
 
 const testing = std.testing;
 
-fn callMount(m: *Mount, vers: u32, proc: Proc, args: []const u8, from: net.IpAddress, out: []u8) ![]const u8 {
+fn callMount(m: *Mount, proc: Proc, args: []const u8, from: net.IpAddress, out: []u8) ![]const u8 {
     const programs = [_]server.Program{m.program()};
     var buf: [max_path + 256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -479,7 +474,7 @@ test "mount, list, and unmount" {
 
     // The export and a directory inside it mount; files, outsiders, and
     // escapes through `..` don't.
-    var r = try callMount(&m, 3, .mnt, pathArg(&args_buf, share), lab, &out);
+    var r = try callMount(&m, .mnt, pathArg(&args_buf, share), lab, &out);
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
     try testing.expectEqual(fh.size, std.mem.readInt(u32, r[4..8], .big));
     const h: fh.Handle = try .decode(r[8 .. 8 + fh.size]);
@@ -487,24 +482,35 @@ test "mount, list, and unmount" {
 
     const sub = try std.fmt.allocPrint(testing.allocator, "{s}/sub/../sub", .{share});
     defer testing.allocator.free(sub);
-    r = try callMount(&m, 3, .mnt, pathArg(&args_buf, sub), lab, &out);
+    r = try callMount(&m, .mnt, pathArg(&args_buf, sub), lab, &out);
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
 
     const file = try std.fmt.allocPrint(testing.allocator, "{s}/file", .{share});
     defer testing.allocator.free(file);
-    r = try callMount(&m, 3, .mnt, pathArg(&args_buf, file), lab, &out);
+    r = try callMount(&m, .mnt, pathArg(&args_buf, file), lab, &out);
     try testing.expectEqual(@backingInt(Status.notdir), std.mem.readInt(u32, r[0..4], .big));
 
-    r = try callMount(&m, 3, .mnt, pathArg(&args_buf, share), skynet, &out);
+    r = try callMount(&m, .mnt, pathArg(&args_buf, share), skynet, &out);
     try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
 
     const escape = try std.fmt.allocPrint(testing.allocator, "{s}/..", .{share});
     defer testing.allocator.free(escape);
-    r = try callMount(&m, 3, .mnt, pathArg(&args_buf, escape), lab, &out);
+    r = try callMount(&m, .mnt, pathArg(&args_buf, escape), lab, &out);
     try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
 
-    r = try callMount(&m, 1, .mnt, pathArg(&args_buf, share), lab, &out);
-    try testing.expectEqual(@backingInt(Status.notsupp), std.mem.readInt(u32, r[0..4], .big));
+    // Versions 1 and 2, and any other, are refused whole: PROG_MISMATCH,
+    // naming version 3 alone.
+    for ([_]u32{ 1, 2, 4 }) |v| {
+        const programs = [_]server.Program{m.program()};
+        var buf: [max_path + 256]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = v, .proc = @backingInt(Proc.mnt), .cred = .none, .verf = .none, .args = pathArg(&args_buf, share) };
+        try call.encode(.init(&w));
+        const reply = server.dispatch(&programs, .{ .io = testing.io, .from = lab, .protocol = .udp }, w.buffered(), &out).?;
+        try testing.expectEqual(@backingInt(rpc.AcceptStat.prog_mismatch), std.mem.readInt(u32, reply[20..24], .big));
+        try testing.expectEqual(3, std.mem.readInt(u32, reply[24..28], .big));
+        try testing.expectEqual(3, std.mem.readInt(u32, reply[28..32], .big));
+    }
 
     // What's missing inside is missing; through a link out, nothing is
     // told, whether or not it exists.
@@ -523,12 +529,12 @@ test "mount, list, and unmount" {
     }) |c| {
         const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ share, c[0] });
         defer testing.allocator.free(p);
-        r = try callMount(&m, 3, .mnt, pathArg(&args_buf, p), lab, &out);
+        r = try callMount(&m, .mnt, pathArg(&args_buf, p), lab, &out);
         try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, r[0..4], .big));
     }
 
     // Two records, for the export and its subdirectory.
-    r = try callMount(&m, 3, .dump, "", lab, &out);
+    r = try callMount(&m, .dump, "", lab, &out);
     var d: xdr.Decoder = .init(r);
     var count: usize = 0;
     while (try d.boolean()) : (count += 1) {
@@ -537,29 +543,29 @@ test "mount, list, and unmount" {
     }
     try testing.expectEqual(2, count);
     // Another host sees none of them.
-    r = try callMount(&m, 3, .dump, "", try net.IpAddress.parse("10.9.9.9", 700), &out);
+    r = try callMount(&m, .dump, "", try net.IpAddress.parse("10.9.9.9", 700), &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 
     // UMNT finds MNT's canonical records by any spelling of their paths,
     // even once they're gone.
     const spelled = try std.fmt.allocPrint(testing.allocator, "{s}/sub/../", .{share});
     defer testing.allocator.free(spelled);
-    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, spelled), lab, &out);
+    _ = try callMount(&m, .umnt, pathArg(&args_buf, spelled), lab, &out);
     try testing.expectEqual(1, m.records.items.len);
     try tmp.dir.deleteDir(testing.io, "share/sub");
     const gone = try std.fmt.allocPrint(testing.allocator, "{s}/sub//", .{share});
     defer testing.allocator.free(gone);
-    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, gone), lab, &out);
+    _ = try callMount(&m, .umnt, pathArg(&args_buf, gone), lab, &out);
     try testing.expectEqual(0, m.records.items.len);
-    r = try callMount(&m, 3, .mnt, pathArg(&args_buf, share), lab, &out);
+    r = try callMount(&m, .mnt, pathArg(&args_buf, share), lab, &out);
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
     try testing.expectEqual(1, m.records.items.len);
-    _ = try callMount(&m, 3, .umntall, "", lab, &out);
+    _ = try callMount(&m, .umntall, "", lab, &out);
     try testing.expectEqual(0, m.records.items.len);
 
     // The export list names only what the caller may mount, with the
     // client of the rule it gets; outsiders get an empty one.
-    r = try callMount(&m, 1, .@"export", "", lab, &out);
+    r = try callMount(&m, .@"export", "", lab, &out);
     d = .init(r);
     try testing.expect(try d.boolean());
     try testing.expectEqualStrings(share, try d.string(max_path));
@@ -567,7 +573,7 @@ test "mount, list, and unmount" {
     try testing.expectEqualStrings("10.1.0.0/16", try d.string(max_name));
     try testing.expect(!try d.boolean());
     try testing.expect(!try d.boolean());
-    r = try callMount(&m, 1, .@"export", "", skynet, &out);
+    r = try callMount(&m, .@"export", "", skynet, &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 }
 
@@ -620,7 +626,7 @@ test "MNT keeps the path of the handle it makes" {
 
     // Without the kernel (no export it could search), the handle resolves
     // by the path MNT kept, as on Linux without `CAP_DAC_READ_SEARCH`.
-    const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, sub), from, &out);
+    const r = try callMount(&m, .mnt, pathArg(&args_buf, sub), from, &out);
     try testing.expectEqual(0, std.mem.readInt(u32, r[0..4], .big));
     try testing.expectEqual(1, m.records.items.len);
     const h: fh.Handle = try .decode(r[8 .. 8 + fh.size]);
@@ -654,12 +660,12 @@ test "a stranger's UMNT removes its record without resolving the path" {
     var args_buf: [sys.max_path + 8]u8 = undefined;
     var out: [64]u8 = undefined;
     sys.parents_opened = 0;
-    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, sent), try .parse("192.0.2.66", 700), &out);
+    _ = try callMount(&m, .umnt, pathArg(&args_buf, sent), try .parse("192.0.2.66", 700), &out);
     try testing.expectEqual(0, m.records.items.len);
     // Nothing of its path was looked up, however many components it has.
     var many: [max_path]u8 = undefined;
     for (0..many.len / 2) |i| many[2 * i ..][0..2].* = "/.".*;
-    _ = try callMount(&m, 3, .umnt, pathArg(&args_buf, &many), try .parse("192.0.2.66", 700), &out);
+    _ = try callMount(&m, .umnt, pathArg(&args_buf, &many), try .parse("192.0.2.66", 700), &out);
     try testing.expectEqual(0, sys.parents_opened);
 }
 
@@ -760,7 +766,7 @@ test "mount records are limited per address and in all" {
     }) |c| {
         const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ share, c[1] });
         defer testing.allocator.free(p);
-        const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, p), try net.IpAddress.parse(c[0], 700), &out);
+        const r = try callMount(&m, .mnt, pathArg(&args_buf, p), try net.IpAddress.parse(c[0], 700), &out);
         try testing.expectEqual(@backingInt(c[2]), std.mem.readInt(u32, r[0..4], .big));
     }
     try testing.expectEqual(3, m.records.items.len);
@@ -799,7 +805,7 @@ test "mount records are limited per IPv6 /48 too" {
         .{ "2001:db8:2:1::1", .ok },
         .{ "10.0.0.1", .ok },
     }) |c| {
-        const r = try callMount(&m, 3, .mnt, pathArg(&args_buf, share), try net.IpAddress.parse(c[0], 700), &out);
+        const r = try callMount(&m, .mnt, pathArg(&args_buf, share), try net.IpAddress.parse(c[0], 700), &out);
         try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, r[0..4], .big));
     }
     try testing.expectEqual(6, m.records.items.len);

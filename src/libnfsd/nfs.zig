@@ -427,14 +427,14 @@ const Request = struct {
     fn find(r: *Request, buf: *[sys.max_path + 1]u8) Error!FindResult {
         const bytes = try r.d.opaque_(max_handle);
         // Hosts no rule covers learn nothing of handles, and cost no lookups.
-        if (!r.table.admits(r.ctx.from, null)) return .{ .failed = .acces };
+        if (!r.table.admits(r.ctx.from)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         var attr: sys.Attr = undefined;
         const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
             error.Stale => return .{ .failed = .stale },
             error.Canceled => |e| return e,
         };
-        const match = r.table.match(path, r.ctx.from, null) orelse return .{ .failed = .acces };
+        const match = r.table.match(path, r.ctx.from) orelse return .{ .failed = .acces };
         // A path now in another export (moved on the server) isn't where
         // the handle was given; its rules aren't the handle's.
         if (exportId(match.path) != h.export_id) return .{ .failed = .stale };

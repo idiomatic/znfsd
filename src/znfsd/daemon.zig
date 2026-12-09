@@ -133,7 +133,7 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, db: users.Datab
         .own_uid = if (run_as) |u| u.uid else std.c.geteuid(),
         .db = db,
     };
-    const table = try arguments.table(arena, options.groups, options.exports, &context, stderr) orelse return null;
+    const table = try arguments.table(arena, options.exports, &context, stderr) orelse return null;
     var ports: libnfsd.service.Ports = .{};
     if (options.nfs_port) |p| ports.nfs = p;
     if (options.mount_port) |p| ports.mount = p;
@@ -286,9 +286,13 @@ test "serve's usage errors print its synopsis, and bad values name themselves wi
         .{ &.{ "serve", "/:writers=znfsd-no-such-user" }, "znfsd: /:writers=znfsd-no-such-user: no user is named znfsd-no-such-user\n" },
         // Only to a user who exists, and only root to another.
         .{ &.{ "serve", "--run-as", "znfsd-no-such-user", "/" }, "znfsd: --run-as znfsd-no-such-user: no such user\n" },
-        .{ &.{ "serve", "--group", "a:@b", "--group", "b:@a", "/" }, "znfsd: group " },
+        .{ &.{ "serve", "--group", "lab:10.0.0.0/8", "/" }, "znfsd: serve: unknown option\nusage: znfsd serve " },
+        // Host names, domains, and groups are bad values, as any client
+        // but a CIDR, an address, or `*`.
+        .{ &.{ "serve", "/::hal.example.com" }, "znfsd: /::hal.example.com: a client isn't a CIDR, an address, or *\n" },
+        .{ &.{ "serve", "/::@lab" }, "znfsd: /::@lab: a client isn't a CIDR, an address, or *\n" },
         if (libnfsd.sys.isRoot())
-            .{ &.{ "serve", "--group", "a:@skynet", "/" }, "znfsd: --group a:@skynet: @skynet names no group" }
+            .{ &.{ "serve", "/::*.example.com" }, "znfsd: /::*.example.com: a client isn't a CIDR, an address, or *\n" }
         else
             .{ &.{ "serve", "--run-as", "root", "/" }, "znfsd: --run-as root: switching users needs root\n" },
         .{ &.{ "--bind", "hal", "serve", "/" }, "znfsd: --bind hal: not an IP address\n" },

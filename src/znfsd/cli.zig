@@ -73,20 +73,17 @@ pub const Serve = struct {
     no_portmap: bool = false,
     /// The user to run as, once bound, when started as root.
     run_as: ?[]const u8 = null,
-    /// `GROUP:CLIENT[,CLIENT ...]`, unparsed.
-    groups: []const []const u8 = &.{},
     /// `PATH[:OPTIONS[:CLIENTS]]`, unparsed.
     exports: []const []const u8 = &.{},
 };
 
 /// `serve` options that take a value.
-const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as", group };
+const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as" };
 
 pub const ServeError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
 
 pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError!Serve {
     var s: Serve = .{};
-    var groups: std.ArrayList([]const u8) = .empty;
     var exports: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -107,10 +104,8 @@ pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) ServeError
             .@"nfs-port" => s.nfs_port = try parsePort(value),
             .@"mount-port" => s.mount_port = try parsePort(value),
             .@"run-as" => s.run_as = value,
-            .group => try groups.append(arena, value),
         }
     }
-    s.groups = groups.items;
     s.exports = exports.items;
     return s;
 }
@@ -222,13 +217,11 @@ test "repeated bind, and serve arguments" {
     try testing.expectEqualStrings("/srv:writers=501", inv.command.args[0]);
 }
 
-test "serve options, repeated groups, and exports" {
+test "serve options and exports" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const s = try parseServe(arena.allocator(), &.{
-        "--nfs-port", "12049",           "--no-portmap", "/srv/media",
-        "--group",    "lab:10.1.0.0/16", "--group",      "ops:fd00::/8",
-        "/srv/home",  "--run-as",        "art",
+        "--nfs-port", "12049", "--no-portmap", "/srv/media", "/srv/home", "--run-as", "art",
     });
     try testing.expectEqualStrings("art", s.run_as.?);
     try testing.expectEqual(null, (try parseServe(arena.allocator(), &.{"/srv"})).run_as);
@@ -236,11 +229,10 @@ test "serve options, repeated groups, and exports" {
     try testing.expectEqual(12049, s.nfs_port.?);
     try testing.expectEqual(null, s.mount_port);
     try testing.expect(s.no_portmap);
-    try testing.expectEqual(2, s.groups.len);
     try testing.expectEqualStrings("/srv/home", s.exports[1]);
     try testing.expectError(error.BadPort, parseServe(arena.allocator(), &.{ "--mount-port", "70000", "/srv" }));
     // The removed options are unknown.
-    for ([_][]const u8{ "--stat-port", "--lock-port", "--map", "--skynet" }) |option| {
+    for ([_][]const u8{ "--stat-port", "--lock-port", "--map", "--group", "--skynet" }) |option| {
         try testing.expectError(error.UnknownOption, parseServe(arena.allocator(), &.{ option, "1", "/srv" }));
     }
     // No exports at all.
@@ -302,7 +294,6 @@ test "usage errors show the command's synopsis, or the global options'" {
         \\znfsd: serve: an option needs a value
         \\usage: znfsd serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
         \\                   [--run-as USER]
-        \\                   [--group GROUP:CLIENT[,CLIENT ...] ...]
         \\                   [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
         \\
     , w.buffered());

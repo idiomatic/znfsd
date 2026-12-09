@@ -1,5 +1,6 @@
 //! MOUNT v3 (RFC 1813, appendix I): MNT inside and outside exports and
-//! through links, EXPORT and DUMP visibility, and UMNT.
+//! through links, EXPORT and DUMP visibility, UMNT, and versions 1 and 2
+//! refused.
 
 const std = @import("std");
 const cl = @import("../client.zig");
@@ -22,7 +23,7 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.export-list", .spec = "AGENTS.md MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "AGENTS.md MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
     .{ .name = "mount.umnt", .spec = "AGENTS.md Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
-    .{ .name = "mount.version-1", .spec = "AGENTS.md MOUNT versions (MNT in version 3 only); RFC 1813 appendix I", .run = version1 },
+    .{ .name = "mount.versions-1-2", .spec = "AGENTS.md MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
 };
 
 fn exportRoot(t: *T) !void {
@@ -162,18 +163,23 @@ fn umnt(t: *T) !void {
     for (try m.dump()) |e| try t.expect(!std.mem.eql(u8, e.dir, t.env.exports.rw), "DUMP still shows {s} after UMNT of it with a trailing slash", .{e.dir});
 }
 
-fn version1(t: *T) !void {
+fn versions12(t: *T) !void {
     try t.only(.znfsd);
     const c = try t.conn(.mount);
     var a: cl.Args = .init(t.a());
     try a.string(t.env.exports.rw);
-    const r = try c.callAs(.mount, 1, @backingInt(cl.MountProc.mnt), t.env.cred, a.bytes());
-    defer r.deinit();
-    try t.expect(r.outcome == .success, "MNT v1: {any}", .{r.outcome});
-    var d = r.decoder();
-    try t.expectEq(@as(u32, @backingInt(cl.MountStatus.notsupp)), try d.u32_(), "MNT v1's status");
-    // Listing still works in version 1.
-    const e = try c.callAs(.mount, 1, @backingInt(cl.MountProc.@"export"), t.env.cred, "");
-    defer e.deinit();
-    try t.expect(e.outcome == .success and e.results.len >= 4, "EXPORT v1: {any}", .{e.outcome});
+    // MNT and EXPORT alike: the whole version is refused, naming 3 alone.
+    for ([_]struct { u32, cl.MountProc, []const u8 }{
+        .{ 1, .mnt, a.bytes() },
+        .{ 2, .mnt, a.bytes() },
+        .{ 1, .@"export", "" },
+        .{ 2, .@"export", "" },
+    }) |v| {
+        const r = try c.callAs(.mount, v[0], @backingInt(v[1]), t.env.cred, v[2]);
+        defer r.deinit();
+        switch (r.outcome) {
+            .prog_mismatch => |range| try t.expect(range.low == 3 and range.high == 3, "MOUNT v{d} {t}: range {d}..{d}, not 3..3", .{ v[0], v[1], range.low, range.high }),
+            else => return t.fail("MOUNT v{d} {t}: {any}, not PROG_MISMATCH", .{ v[0], v[1], r.outcome }),
+        }
+    }
 }

@@ -109,86 +109,43 @@ pub const Options = struct {
     }
 };
 
-/// Which clients a rule covers.
+/// Which clients a rule covers: a CIDR (an address being a /32 or
+/// /128), or `*`.
 pub const Client = union(enum) {
-    host: []const u8,
-    /// `*.example.com`, stored as `.example.com`.
-    domain: []const u8,
     cidr: Cidr,
-    group: []const u8,
     any,
 
     pub const ParseError = error{BadClient};
 
     pub fn parse(text: []const u8) ParseError!Client {
-        if (text.len == 0) return error.BadClient;
         if (std.mem.eql(u8, text, "*")) return .any;
-        if (text[0] == '@') {
-            if (text.len == 1) return error.BadClient;
-            return .{ .group = text[1..] };
-        }
-        if (std.mem.startsWith(u8, text, "*.")) {
-            if (text.len == 2) return error.BadClient;
-            return .{ .domain = text[1..] };
-        }
         if (std.mem.indexOfScalar(u8, text, '/') != null) return .{ .cidr = try .parse(text) };
-        if (net.IpAddress.parse(text, 0)) |address| {
-            return .{ .cidr = try .of(address, if (address == .ip4) 32 else 128) };
-        } else |_| {}
-        return .{ .host = text };
-    }
-
-    /// Whether matching needs the peer's name, which isn't resolved yet,
-    /// so such a rule never matches.
-    pub fn needsName(c: Client) bool {
-        return c == .host or c == .domain;
+        const address = net.IpAddress.parse(text, 0) catch return error.BadClient;
+        return .{ .cidr = try .of(address, if (address == .ip4) 32 else 128) };
     }
 
     /// Writes the client as written in a rule.
     pub fn format(c: Client, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (c) {
             .any => try w.writeByte('*'),
-            .host => |h| try w.writeAll(h),
-            .domain => |d| try w.print("*{s}", .{d}),
-            .group => |g| try w.print("@{s}", .{g}),
             .cidr => |r| try r.format(w),
         }
     }
 
-    /// How specific a match is: higher wins. Exact hosts beat CIDRs,
-    /// longer prefixes and suffixes beat shorter ones, then groups, then `*`.
+    /// How specific a match is: higher wins. Longer prefixes beat
+    /// shorter ones, and any CIDR beats `*`.
     fn rank(c: Client) u32 {
         return switch (c) {
-            .host => 4 << 16,
-            .cidr => |r| if (r.prefix == r.bits()) 4 << 16 else (3 << 16) + @as(u32, r.prefix),
-            .domain => |d| (2 << 16) + @as(u32, @intCast(d.len)),
-            .group => 1 << 16,
+            .cidr => |r| 1 + @as(u32, r.prefix),
             .any => 0,
         };
     }
 
-    /// Whether `peer`, whose name is `name` when known, matches. Groups match
-    /// through `groups`, and through the groups they hold.
-    fn matches(c: Client, peer: net.IpAddress, name: ?[]const u8, groups: *const Groups) bool {
+    fn matches(c: Client, peer: net.IpAddress) bool {
         return switch (c) {
             .any => true,
             .cidr => |r| r.contains(peer),
-            .host => |h| if (name) |n| std.ascii.eqlIgnoreCase(trimDot(n), trimDot(h)) else false,
-            .domain => |d| if (name) |n| std.ascii.endsWithIgnoreCase(trimDot(n), d) else false,
-            .group => |g| groupMatches(g, peer, name, groups, groups.count()),
         };
-    }
-
-    /// Whether `peer` matches a member of group `g`, or of a group it
-    /// holds, at most `depth` groups further down: a chain longer than
-    /// there are groups repeats one, so this ends even where groups hold
-    /// one another in a cycle, which `Table.check` reports.
-    fn groupMatches(g: []const u8, peer: net.IpAddress, name: ?[]const u8, groups: *const Groups, depth: usize) bool {
-        for (groups.get(g) orelse &.{}) |member| switch (member) {
-            .group => |inner| if (depth > 0 and groupMatches(inner, peer, name, groups, depth - 1)) return true,
-            else => if (member.matches(peer, name, groups)) return true,
-        };
-        return false;
     }
 };
 
@@ -276,10 +233,6 @@ pub fn normalize(address: net.IpAddress) net.IpAddress {
     };
 }
 
-fn trimDot(name: []const u8) []const u8 {
-    return std.mem.trimEnd(u8, name, ".");
-}
-
 /// A stable ID for an export, carried in its file handles.
 pub fn exportId(path: []const u8) u32 {
     return std.hash.Fnv1a_32.hash(path);
@@ -292,14 +245,9 @@ pub const Rule = struct {
     options: Options,
 };
 
-/// Groups by name (without `@`); members may be groups, which matching
-/// goes through.
-pub const Groups = std.StringHashMapUnmanaged([]const Client);
-
-/// Export rules and the groups they name.
+/// Export rules.
 pub const Table = struct {
     rules: []const Rule = &.{},
-    groups: Groups = .empty,
 
     /// Distinct exported paths, in rule order.
     pub fn paths(t: *const Table, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
@@ -313,8 +261,8 @@ pub const Table = struct {
     }
 
     /// Whether any rule covers `peer`, for services that name no path.
-    pub fn admits(t: *const Table, peer: net.IpAddress, name: ?[]const u8) bool {
-        for (t.rules) |r| if (r.client.matches(peer, name, &t.groups)) return true;
+    pub fn admits(t: *const Table, peer: net.IpAddress) bool {
+        for (t.rules) |r| if (r.client.matches(peer)) return true;
         return false;
     }
 
@@ -344,11 +292,11 @@ pub const Table = struct {
     /// The rule for `peer` mounting or reaching `path`: the export is the
     /// longest exported path containing `path`, and within it the most
     /// specific matching client wins whole.
-    pub fn match(t: *const Table, path: []const u8, peer: net.IpAddress, name: ?[]const u8) ?Match {
+    pub fn match(t: *const Table, path: []const u8, peer: net.IpAddress) ?Match {
         const p = t.exportOf(path) orelse return null;
         var best: ?*const Rule = null;
         for (t.rules) |*r| {
-            if (!std.mem.eql(u8, r.path, p) or !r.client.matches(peer, name, &t.groups)) continue;
+            if (!std.mem.eql(u8, r.path, p) or !r.client.matches(peer)) continue;
             if (best == null or r.client.rank() > best.?.client.rank()) best = r;
         }
         return .{ .path = p, .rule = best orelse return null };
@@ -437,10 +385,9 @@ pub const Table = struct {
     }
 
     /// What's wrong with the table, as libnfsd assumes a table holds (see
-    /// `Problem.What`); empty if nothing is. Rules come first, in order,
-    /// then groups. Messages, and scratch, in `arena`. A rule's
-    /// path is canonicalized to check it, so this stats each one that
-    /// exists.
+    /// `Problem.What`); empty if nothing is, else in rule order. Messages,
+    /// and scratch, in `arena`. A rule's path is canonicalized to check
+    /// it, so this stats each one that exists.
     pub fn check(t: *const Table, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Problem {
         var problems: std.ArrayList(Problem) = .empty;
         const RuleKey = struct { path: []const u8, client: []const u8 };
@@ -458,95 +405,29 @@ pub const Table = struct {
         }, std.hash_map.default_max_load_percentage) = .empty;
         try firsts.ensureTotalCapacity(arena, @intCast(t.rules.len));
         for (t.rules, 0..) |r, i| {
-            const at: Problem.Place = .{ .rule = i };
             const key = try clientKey(arena, r.client);
             if (r.path.len == 0 or r.path[0] != '/') {
-                try problems.append(arena, try .init(arena, .relative_path, at, null, "export {s} {s}: not an absolute path", .{ r.path, key }));
+                try problems.append(arena, try .init(arena, .relative_path, i, null, "export {s} {s}: not an absolute path", .{ r.path, key }));
             } else if (!isCanonical(r.path)) {
-                try problems.append(arena, try .init(arena, .noncanonical_path, at, null, "export {s} {s}: not canonical, as it reaches a link, `.`, or `..`", .{ r.path, key }));
-            }
-            if (r.client.needsName()) {
-                try problems.append(arena, try .init(arena, .needs_name, at, null, "export {s} {s}: host names aren't matched yet", .{ r.path, key }));
-            } else if (r.client == .group and !t.groups.contains(r.client.group)) {
-                try problems.append(arena, try .init(arena, .unknown_group, at, null, "export {s} {s}: names no group", .{ r.path, key }));
+                try problems.append(arena, try .init(arena, .noncanonical_path, i, null, "export {s} {s}: not canonical, as it reaches a link, `.`, or `..`", .{ r.path, key }));
             }
             const first = firsts.getOrPutAssumeCapacity(.{ .path = r.path, .client = key });
             if (first.found_existing) {
-                try problems.append(arena, try .init(arena, .repeated_rule, at, .{ .rule = first.value_ptr.* }, "export {s} {s}: a second rule for it", .{ r.path, key }));
+                try problems.append(arena, try .init(arena, .repeated_rule, i, first.value_ptr.*, "export {s} {s}: a second rule for it", .{ r.path, key }));
             } else first.value_ptr.* = i;
         }
-        var groups = t.groups.iterator();
-        while (groups.next()) |g| for (g.value_ptr.*, 0..) |c, i| {
-            const at: Problem.Place = .{ .member = .{ .group = g.key_ptr.*, .index = i } };
-            const key = try clientKey(arena, c);
-            if (c == .group and !t.groups.contains(c.group)) {
-                try problems.append(arena, try .init(arena, .unknown_group, at, null, "group {s} {s}: names no group", .{ g.key_ptr.*, key }));
-            } else if (c.needsName()) {
-                try problems.append(arena, try .init(arena, .needs_name, at, null, "group {s} {s}: host names aren't matched yet", .{ g.key_ptr.*, key }));
-            }
-        };
-        var cycles: Cycles = .{ .table = t, .arena = arena, .problems = &problems };
-        groups = t.groups.iterator();
-        while (groups.next()) |g| try cycles.visit(g.key_ptr.*);
         return problems.items;
     }
-
-    /// Finds groups holding one another in a cycle, depth first, each
-    /// group visited once.
-    const Cycles = struct {
-        table: *const Table,
-        arena: std.mem.Allocator,
-        problems: *std.ArrayList(Problem),
-        /// Groups visited, and whether their visit is done.
-        seen: std.StringHashMapUnmanaged(bool) = .empty,
-        /// The groups being visited, each holding the next.
-        path: std.ArrayList([]const u8) = .empty,
-
-        fn visit(c: *Cycles, name: []const u8) std.mem.Allocator.Error!void {
-            if (c.seen.contains(name)) return;
-            try c.seen.put(c.arena, name, false);
-            try c.path.append(c.arena, name);
-            for (c.table.groups.get(name).?, 0..) |member, i| {
-                if (member != .group or !c.table.groups.contains(member.group)) continue;
-                const inner = member.group;
-                if (c.seen.get(inner)) |done| {
-                    if (!done) try c.report(name, i, inner);
-                    continue;
-                }
-                try c.visit(inner);
-            }
-            _ = c.path.pop();
-            try c.seen.put(c.arena, name, true);
-        }
-
-        /// Reports `group`'s member `index`, `@inner`, closing a cycle
-        /// from `inner`, on the path, to `group`.
-        fn report(c: *Cycles, group: []const u8, index: usize, inner: []const u8) std.mem.Allocator.Error!void {
-            var start: usize = 0;
-            while (!std.mem.eql(u8, c.path.items[start], inner)) start += 1;
-            var w: std.Io.Writer.Allocating = .init(c.arena);
-            w.writer.print("group {s} @{s}: groups hold one another in a cycle: ", .{ group, inner }) catch return error.OutOfMemory;
-            for (c.path.items[start..]) |g| w.writer.print("@{s} holds ", .{g}) catch return error.OutOfMemory;
-            w.writer.print("@{s}", .{inner}) catch return error.OutOfMemory;
-            try c.problems.append(c.arena, .{
-                .what = .group_cycle,
-                .at = .{ .member = .{ .group = group, .index = index } },
-                .first = null,
-                .message = w.written(),
-            });
-        }
-    };
 };
 
 /// Something `Table.check` found wrong with a table.
 pub const Problem = struct {
     what: What,
-    /// The rule or group member at fault.
-    at: Place,
+    /// The rule at fault, an index into `Table.rules`.
+    at: usize,
     /// For a repeat, the first of its kind.
-    first: ?Place,
-    /// What's wrong, naming `at` as `export PATH CLIENT` or
-    /// `group GROUP CLIENT`.
+    first: ?usize,
+    /// What's wrong, naming `at` as `export PATH CLIENT`.
     message: []const u8,
 
     pub const What = enum {
@@ -555,28 +436,12 @@ pub const Problem = struct {
         /// A rule's path exists, but isn't as `sys.canonical` spells it,
         /// so requests, which are canonical, never reach it.
         noncanonical_path,
-        /// A rule's client, or a group's member, is a host name or
-        /// `*.domain`, which nothing matches until names are resolved.
-        needs_name,
-        /// A rule's client, or a group's member, names a group the table
-        /// lacks, which matches no one.
-        unknown_group,
-        /// A group's member is a group holding it, directly or through
-        /// others, which matching goes around only as deep as there are
-        /// groups.
-        group_cycle,
         /// A second rule for one path and client (by `Client.format`'s
         /// form), of which matching takes only the first.
         repeated_rule,
     };
 
-    pub const Place = union(enum) {
-        /// An index into `Table.rules`.
-        rule: usize,
-        member: struct { group: []const u8, index: usize },
-    };
-
-    fn init(arena: std.mem.Allocator, what: What, at: Place, first: ?Place, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!Problem {
+    fn init(arena: std.mem.Allocator, what: What, at: usize, first: ?usize, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!Problem {
         return .{ .what = what, .at = at, .first = first, .message = try std.fmt.allocPrint(arena, fmt, args) };
     }
 };
@@ -655,121 +520,41 @@ test "check finds what libnfsd assumes a table doesn't hold" {
     const real = try std.fmt.allocPrint(arena, "{s}/real", .{root});
     const alias = try std.fmt.allocPrint(arena, "{s}/alias", .{root});
 
-    var table: Table = .{
+    const table: Table = .{
         .rules = &.{
             .{ .path = real, .client = try .parse("10.0.0.0/8"), .options = .{} },
             .{ .path = "srv", .client = .any, .options = .{} },
             .{ .path = alias, .client = .any, .options = .{} },
-            .{ .path = real, .client = .{ .host = "hal" }, .options = .{} },
             // 10.1.2.3/8 is 10.0.0.0/8, written otherwise.
             .{ .path = real, .client = .{ .cidr = .{ .address = ip("10.1.2.3"), .prefix = 8 } }, .options = .{} },
             // Missing paths can't be canonicalized, so aren't held to it.
             .{ .path = "/nonexistent/hal9000", .client = .any, .options = .{} },
         },
     };
-    try table.groups.put(arena, "lab", &.{ try .parse("10.0.0.1"), try .parse("@ops"), try .parse("*.example.com") });
     const problems = try table.check(arena);
-    const want = [_]struct { Problem.What, Problem.Place, ?Problem.Place }{
-        .{ .relative_path, .{ .rule = 1 }, null },
-        .{ .noncanonical_path, .{ .rule = 2 }, null },
-        .{ .needs_name, .{ .rule = 3 }, null },
-        .{ .repeated_rule, .{ .rule = 4 }, .{ .rule = 0 } },
-        .{ .unknown_group, .{ .member = .{ .group = "lab", .index = 1 } }, null },
-        .{ .needs_name, .{ .member = .{ .group = "lab", .index = 2 } }, null },
+    const want = [_]struct { Problem.What, usize, ?usize }{
+        .{ .relative_path, 1, null },
+        .{ .noncanonical_path, 2, null },
+        .{ .repeated_rule, 3, 0 },
     };
     try testing.expectEqual(want.len, problems.len);
     for (want, problems) |w, p| {
         try testing.expectEqual(w[0], p.what);
-        try testing.expect(placeEql(w[1], p.at));
-        try testing.expectEqual(w[2] == null, p.first == null);
-        if (w[2]) |f| try testing.expect(placeEql(f, p.first.?));
+        try testing.expectEqual(w[1], p.at);
+        try testing.expectEqual(w[2], p.first);
     }
     try testing.expectEqualStrings(
         try std.fmt.allocPrint(arena, "export {s} 10.0.0.0/8: a second rule for it", .{real}),
-        problems[3].message,
+        problems[2].message,
     );
 
     // A table keeping to them has none.
     const good: Table = .{ .rules = &.{.{ .path = real, .client = .any, .options = .{} }} };
     try testing.expectEqual(0, (try good.check(arena)).len);
-
-    // A rule naming a group the table lacks.
-    const no_group: Table = .{ .rules = &.{.{ .path = real, .client = try .parse("@ops"), .options = .{} }} };
-    const missing = try no_group.check(arena);
-    try testing.expectEqual(1, missing.len);
-    try testing.expectEqual(.unknown_group, missing[0].what);
-}
-
-test "check allows groups in groups, and names the groups of each cycle" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // lab holds ops, which holds dev: nested, no cycle.
-    var nested: Table = .{};
-    try nested.groups.put(arena, "lab", &.{ try .parse("10.0.0.1"), try .parse("@ops") });
-    try nested.groups.put(arena, "ops", &.{try .parse("@dev")});
-    try nested.groups.put(arena, "dev", &.{try .parse("10.2.0.0/16")});
-    try testing.expectEqual(0, (try nested.check(arena)).len);
-
-    // a holds b holds c holds a; and d holds itself.
-    var cyclic: Table = .{};
-    try cyclic.groups.put(arena, "a", &.{try .parse("@b")});
-    try cyclic.groups.put(arena, "b", &.{ try .parse("10.0.0.1"), try .parse("@c") });
-    try cyclic.groups.put(arena, "c", &.{try .parse("@a")});
-    try cyclic.groups.put(arena, "d", &.{try .parse("@d")});
-    const problems = try cyclic.check(arena);
-    try testing.expectEqual(2, problems.len);
-    var seen_abc = false;
-    var seen_d = false;
-    for (problems) |p| {
-        try testing.expectEqual(.group_cycle, p.what);
-        if (std.mem.eql(u8, p.at.member.group, "d")) {
-            try testing.expectEqualStrings("group d @d: groups hold one another in a cycle: @d holds @d", p.message);
-            seen_d = true;
-        } else {
-            // Whichever group the search began at, the cycle names all three.
-            for ([_][]const u8{ "@a", "@b", "@c" }) |g| try testing.expect(std.mem.indexOf(u8, p.message, g) != null);
-            seen_abc = true;
-        }
-    }
-    try testing.expect(seen_abc and seen_d);
-}
-
-test "groups match through the groups they hold, and cycles end" {
-    var groups: Groups = .empty;
-    defer groups.deinit(testing.allocator);
-    try groups.put(testing.allocator, "lab", &.{ try Client.parse("10.1.0.0/16"), try Client.parse("@ops") });
-    try groups.put(testing.allocator, "ops", &.{try Client.parse("@dev")});
-    try groups.put(testing.allocator, "dev", &.{try Client.parse("10.3.0.0/16")});
-    // A cycle, which check refuses, still ends.
-    try groups.put(testing.allocator, "loop", &.{ try Client.parse("@loop2"), try Client.parse("10.9.0.1") });
-    try groups.put(testing.allocator, "loop2", &.{try Client.parse("@loop")});
-    const rules = [_]Rule{
-        .{ .path = "/srv", .client = try .parse("@lab"), .options = .{ .readers = .{ .list = &.{2} } } },
-        .{ .path = "/srv", .client = try .parse("@loop2"), .options = .{ .readers = .{ .list = &.{3} } } },
-        .{ .path = "/srv", .client = .any, .options = .{ .readers = .{ .list = &.{1} } } },
-    };
-    const t: Table = .{ .rules = &rules, .groups = groups };
-    // Through ops to dev, two groups down, `@GROUP` outranking `*`.
-    try testing.expectEqual(2, t.match("/srv", ip("10.3.4.5"), null).?.rule.options.readers.list[0]);
-    try testing.expectEqual(2, t.match("/srv", ip("10.1.4.5"), null).?.rule.options.readers.list[0]);
-    try testing.expectEqual(3, t.match("/srv", ip("10.9.0.1"), null).?.rule.options.readers.list[0]);
-    try testing.expectEqual(1, t.match("/srv", ip("10.4.0.1"), null).?.rule.options.readers.list[0]);
-}
-
-fn placeEql(a: Problem.Place, b: Problem.Place) bool {
-    return switch (a) {
-        .rule => |i| b == .rule and b.rule == i,
-        .member => |m| b == .member and std.mem.eql(u8, m.group, b.member.group) and m.index == b.member.index,
-    };
 }
 
 test "parse clients" {
     try testing.expectEqual(Client.any, try Client.parse("*"));
-    try testing.expectEqualStrings("lab", (try Client.parse("@lab")).group);
-    try testing.expectEqualStrings(".example.com", (try Client.parse("*.example.com")).domain);
-    try testing.expectEqualStrings("hal.example.com", (try Client.parse("hal.example.com")).host);
     try testing.expectEqual(16, (try Client.parse("10.1.0.0/16")).cidr.prefix);
     try testing.expectEqual(8, (try Client.parse("fd00::/8")).cidr.prefix);
     try testing.expectEqual(32, (try Client.parse("192.168.64.4")).cidr.prefix);
@@ -784,13 +569,16 @@ test "parse clients" {
     try testing.expectEqualDeep(try Client.parse("0.0.0.0/0"), try Client.parse("10.9.9.9/0"));
     try testing.expectError(error.BadClient, Client.parse("::ffff:10.0.0.0/80"));
     try testing.expectError(error.BadClient, Client.parse("::ffff:10.0.0.0/129"));
-    try testing.expectError(error.BadClient, Client.parse("@"));
-    try testing.expectError(error.BadClient, Client.parse(""));
+    // Nothing but a CIDR, an address, or `*`: no host names, domains, or
+    // groups.
+    for ([_][]const u8{ "", "@", "@lab", "hal", "hal.example.com", "*.example.com", "*.", "**", "10.0.0" }) |bad| {
+        try testing.expectError(error.BadClient, Client.parse(bad));
+    }
 }
 
 test "format clients as written" {
     var buf: [64]u8 = undefined;
-    for ([_][]const u8{ "*", "@lab", "*.example.com", "hal", "10.1.0.0/16", "192.168.64.4", "fd00::/8" }) |text| {
+    for ([_][]const u8{ "*", "10.1.0.0/16", "192.168.64.4", "fd00::/8" }) |text| {
         var w: std.Io.Writer = .fixed(&buf);
         try (try Client.parse(text)).format(&w);
         try testing.expectEqualStrings(text, w.buffered());
@@ -883,45 +671,44 @@ test "CIDRs contain addresses, including IPv4-mapped ones" {
 }
 
 test "the most specific client wins, whole" {
-    var groups: Groups = .empty;
-    defer groups.deinit(testing.allocator);
-    try groups.put(testing.allocator, "lab", &.{try Client.parse("10.1.0.0/16")});
     // Each rule's readers name it, as its only reader.
     const rules = [_]Rule{
         .{ .path = "/srv", .client = .any, .options = .{ .readers = .{ .list = &.{1} } } },
-        .{ .path = "/srv", .client = try .parse("@lab"), .options = .{ .readers = .{ .list = &.{2} } } },
+        .{ .path = "/srv", .client = try .parse("10.1.0.0/16"), .options = .{ .readers = .{ .list = &.{2} } } },
         .{ .path = "/srv", .client = try .parse("10.1.2.0/24"), .options = .{ .readers = .{ .list = &.{3} } } },
-        .{ .path = "/srv", .client = try .parse("hal.example.com"), .options = .{ .readers = .{ .list = &.{4} } } },
-        .{ .path = "/srv", .client = try .parse("*.example.com"), .options = .{ .readers = .{ .list = &.{5} } } },
+        .{ .path = "/srv", .client = try .parse("10.1.2.3"), .options = .{ .readers = .{ .list = &.{4} } } },
+        .{ .path = "/srv", .client = try .parse("0.0.0.0/0"), .options = .{ .readers = .{ .list = &.{5} } } },
         .{ .path = "/srv/home", .client = try .parse("10.0.0.0/8"), .options = .{ .writers = .all } },
     };
-    const t: Table = .{ .rules = &rules, .groups = groups };
+    const t: Table = .{ .rules = &rules };
     const which = struct {
         fn f(m: ?Table.Match) u32 {
             return m.?.rule.options.readers.list[0];
         }
     }.f;
 
-    try testing.expectEqual(1, which(t.match("/srv", ip("192.168.1.1"), null)));
-    try testing.expectEqual(2, which(t.match("/srv", ip("10.1.9.9"), null)));
-    try testing.expectEqual(3, which(t.match("/srv/media", ip("10.1.2.3"), null)));
-    try testing.expectEqual(4, which(t.match("/srv", ip("10.1.2.3"), "HAL.example.com.")));
-    try testing.expectEqual(5, which(t.match("/srv", ip("192.168.1.1"), "perihelion.example.com")));
+    // The longest prefix wins, an address longest of all, and `*` last,
+    // even after a /0.
+    try testing.expectEqual(1, which(t.match("/srv", ip("fd00::1"))));
+    try testing.expectEqual(5, which(t.match("/srv", ip("192.168.1.1"))));
+    try testing.expectEqual(2, which(t.match("/srv", ip("10.1.9.9"))));
+    try testing.expectEqual(3, which(t.match("/srv/media", ip("10.1.2.4"))));
+    try testing.expectEqual(4, which(t.match("/srv/media", ip("::ffff:10.1.2.3"))));
 
     // /srv/home is its own export: its rules alone apply there.
-    const home = t.match("/srv/home/art", ip("10.1.2.3"), null).?;
+    const home = t.match("/srv/home/art", ip("10.1.2.3")).?;
     try testing.expectEqualStrings("/srv/home", home.path);
     try testing.expect(home.rule.options.mayWrite(4242));
-    try testing.expectEqual(null, t.match("/srv/home", ip("192.168.1.1"), null));
-    try testing.expectEqual(null, t.match("/srvx", ip("10.1.2.3"), null));
-    try testing.expectEqual(null, t.match("/etc", ip("10.1.2.3"), null));
+    try testing.expectEqual(null, t.match("/srv/home", ip("192.168.1.1")));
+    try testing.expectEqual(null, t.match("/srvx", ip("10.1.2.3")));
+    try testing.expectEqual(null, t.match("/etc", ip("10.1.2.3")));
 }
 
 test "a table admits only peers some rule covers" {
     const rules = [_]Rule{.{ .path = "/srv", .client = try .parse("10.1.0.0/16"), .options = .{} }};
     const t: Table = .{ .rules = &rules };
-    try testing.expect(t.admits(ip("10.1.2.3"), null));
-    try testing.expect(!t.admits(ip("192.168.1.1"), null));
+    try testing.expect(t.admits(ip("10.1.2.3")));
+    try testing.expect(!t.admits(ip("192.168.1.1")));
 }
 
 test "paths contain subpaths by whole components" {

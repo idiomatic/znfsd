@@ -73,16 +73,16 @@ pub fn main(init: std.process.Init) !void {
 The pieces:
 
 * **`Files`:** the cache of files' last-known paths, shared by `Mount` and `Nfs`.
-* **`Mount`:** MOUNT versions 1 to 3, with MNT in version 3 only; `mount.program` is its RPC program.
+* **`Mount`:** MOUNT version 3, other versions answering PROG_MISMATCH; `mount.program` is its RPC program.
 * **`Nfs`:** NFS v3; `nfs.program` is its RPC program. Give `Nfs.init` a verifier that changes at each start, as `nfs.startVerifier` makes, so clients resend UNSTABLE writes a restart may have lost.
 * **`Registration`:** pairs a program with the port it's served on: `mount.program` with `.mount`, and `nfs.program` with `.nfs`.
 
 ## Exports and UID lists
 
-An `exports.Table` holds `rules`, and the `groups` they name. Each `Rule` is a canonical path, a `Client`, and `Options`. A group's members may be groups, which matching goes through, at most as many groups deep as the table has, so even groups in a cycle end; flatten deep groups yourself, as znfsd does, if matching should never go through one.
+An `exports.Table` holds `rules`. Each `Rule` is a canonical path, a `Client`, and `Options`.
 
-* **`Client.parse`:** an address or CIDR (an IPv4-mapped address matches as IPv4), `@GROUP`, `*`, or a `host` or `*.domain`, which nothing matches yet.
-* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: host, longest `Cidr`, longest domain, group, then `*`.
+* **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`; an IPv4-mapped address matches as IPv4.
+* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`.
 * **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`). Both default to empty, so a rule shares nothing until you say who may read or write. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID.
 * **Parsing:** `Options.apply` parses one `writers=…` or `readers=…` word, each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd, having no user database, leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
 
@@ -109,13 +109,10 @@ To change exports while serving, build a new table and call `setTable` on `Mount
 
 ## Checking a table
 
-Serving doesn't check the table. Call `Table.check` on one you build, and refuse to serve it if it returns any `exports.Problem`, as znfsd does with its command line. Each problem has a `message` naming the rule or group member at fault (`Problem.at`), and for a repeat, the first of its kind (`Problem.first`). It finds:
+Serving doesn't check the table. Call `Table.check` on one you build, and refuse to serve it if it returns any `exports.Problem`, as znfsd does with its command line. Each problem has a `message` naming the rule at fault (`Problem.at`, its index in `rules`), and for a repeat, the first of its kind (`Problem.first`). It finds:
 
 * **A relative path:** a rule path that isn't absolute.
 * **A path that isn't canonical:** one that exists but isn't as `sys.canonical` spells it, reaching a link, `.`, or `..`, so no request matches it.
-* **A host name:** a `host` or `*.domain` client, which nothing matches yet.
-* **An unknown group:** a rule's client or a group's member naming a group the table lacks, which matches no one.
-* **A cycle of groups:** a group holding itself, directly or through others; its message names the groups in it (`group_cycle`).
 * **A repeated rule:** a second rule for one path and client, compared in `Client.format`'s form with host bits cleared; matching takes only the first.
 
 `Table.check` stats each rule path that exists.
@@ -253,7 +250,6 @@ Everything public is reachable, but only what this guide names is meant for embe
 
 ## Not yet
 
-* **Host-name matching:** `host` and `*.domain` clients match only a caller's name, which nothing resolves yet (planned: forward-confirmed reverse DNS, cached), so such rules match no one. Use addresses or CIDRs.
 * **Later:** NFS v4, and file-system backends other than the local one; see [DEVELOPMENT.md](../../DEVELOPMENT.md).
 
 ## Testing
