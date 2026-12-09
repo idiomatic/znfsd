@@ -454,3 +454,4 @@ Everything in sections 2 to 14 is built, except matching clients by host name ([
 | `--run-as`, by hand | At `0f1ba9f`, as root on Fedora 45: dropped to USER with no capabilities, served a Linux client, locked, took CLI edits and `stop` through the socket; [findings](DEVELOPMENT.md#interoperability-findings) open |
 | Crash consistency | Audited at `84486ca`; findings fixed ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
+| Spec traceability | At `6781d59`: 190 claims, each with its code and checks ([docs/traceability.md](docs/traceability.md)); [findings](DEVELOPMENT.md#traceability-findings) open |

@@ -2,7 +2,7 @@
 
 How to work on znfsd. [AGENTS.md](AGENTS.md) is the specification; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
-Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching. At `0f1ba9f`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, recovered its locks after a server restart and a client crash, wrote into a write-and-search-only (0300) directory as a user, and passed `interop` with its kernel groups required; macOS 27.2 passed basic, special, and lock (its own `rpc.statd` drops a restart's notice, so it doesn't reclaim, retested at `0f1ba9f`); blocked locks were granted within milliseconds between Linux and macOS both ways and between two Linux clients; Windows 11 mounted through a map, wrote, copied, renamed, locked, shared, and deleted; and `--run-as` served, locked, and took CLI edits as real root, with two [findings](#interoperability-findings). At `e9c4ce7`, Linux also kept its handles across a restart and renames on the server, a removed and remade file's old handle going stale, and Windows listed a 20,000-entry directory whole. The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings), fixed since; a documentation audit at `6ade490` left [findings](#documentation-findings); the fuzzing campaign, spec traceability, and libnfsd API review haven't been done.
+Everything [AGENTS.md](AGENTS.md) specifies is built, save what [To do](#to-do) lists: host-name matching. At `0f1ba9f`, Linux 7.2 (Fedora 45) passed Connectathon's basic, general, special, and lock suites, as root and as a user, recovered its locks after a server restart and a client crash, wrote into a write-and-search-only (0300) directory as a user, and passed `interop` with its kernel groups required; macOS 27.2 passed basic, special, and lock (its own `rpc.statd` drops a restart's notice, so it doesn't reclaim, retested at `0f1ba9f`); blocked locks were granted within milliseconds between Linux and macOS both ways and between two Linux clients; Windows 11 mounted through a map, wrote, copied, renamed, locked, shared, and deleted; and `--run-as` served, locked, and took CLI edits as real root, with two [findings](#interoperability-findings). At `e9c4ce7`, Linux also kept its handles across a restart and renames on the server, a removed and remade file's old handle going stale, and Windows listed a 20,000-entry directory whole. The code and security reviews' findings are all fixed or accepted as limits (noted in [AGENTS.md](AGENTS.md)). A [performance baseline](#performance) at `a9f47b2` left [findings](#performance-findings) open, among them unsynced directory changes (since fixed), and a [crash-consistency audit](#crash-consistency) at `84486ca` left [findings](#crash-consistency-findings), fixed since; a documentation audit at `6ade490` left [findings](#documentation-findings); the [fuzzing campaign](#campaign-of-2026-12-08) at `2569968` found nothing; [spec traceability](#traceability) at `6781d59` traced every [AGENTS.md](AGENTS.md) line to code and checks, leaving [findings](#traceability-findings); the libnfsd API review hasn't been done.
 
 ## Requirements
 
@@ -24,7 +24,7 @@ Each covers only what changed since the commit it last looked at.
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Kill the daemon at many points (mid-write of the state and config files, during restart notices); check the state file, the config file, the NSM state number, handles, and lock recovery afterward; crash the server's VM after replies and check what's on disk | 2026-12-04 | `84486ca` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-08 | `2569968` |
-| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it; behavior with no line | Never | |
+| Spec traceability | Each [AGENTS.md](AGENTS.md) line to the code that implements it and a test that checks it, in [docs/traceability.md](docs/traceability.md); behavior with no line | 2026-12-08 | `6781d59` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | Never | |
 
 ## Layout
@@ -44,6 +44,7 @@ Each covers only what changed since the commit it last looked at.
 | [tools/stop/](tools/stop/README.md) | `loop.sh`, which starts and stops znfsd repeatedly, unprivileged, counting `stop`s that fail or hang; see its [README.md](tools/stop/README.md) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help` output; a copy of the Usage block in [AGENTS.md](AGENTS.md), kept identical, as a test in [layering.zig](src/layering.zig) checks |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
+| [docs/traceability.md](docs/traceability.md) | Each [AGENTS.md](AGENTS.md) claim with its code and what checks it ([Traceability](#traceability)) |
 
 ## Building and testing
 
@@ -293,6 +294,26 @@ Tools check on 2026-12-08 at `4c9e0fc`, by the Zig tools that replaced the scrip
 | VM crash after CREATE (EXCLUSIVE), MKDIR, RENAME, REMOVE, a FILE_SYNC WRITE, and UNSTABLE WRITEs then COMMIT | Once, the unsynced control file lost | Held: each change on disk, the data whole; state 3 then 5, monitor kept, the lock reclaimed, all 700 handles ok |
 
 Unverified: a host power loss (the host's cache under the VM's disk); macOS and Windows clients; ext4 or XFS under a VM crash.
+
+## Traceability
+
+[docs/traceability.md](docs/traceability.md) splits each [AGENTS.md](AGENTS.md) bullet into its claims, each with the code that implements it (file and symbol), what checks it (a unit test's name, a znfst case, an interop group, or a routine), and a status. Traced on 2026-12-08 at `6781d59`: 190 claims, 133 tested, 6 only by routines, 25 partly, 11 untested, 2 missing (host-name matching, deferred), and 13 not code (agents' rules and `Limit:` lines); no code contradicted the spec. The routine added 14 tests for claims nothing checked (each shown to fail under a mutation of what it checks), and AGENTS.md lines for 15 behaviors it didn't state.
+
+To keep it current:
+
+* **With each change:** a change adding, changing, or removing an [AGENTS.md](AGENTS.md) claim changes its row in the same commit, as tests and code move; rows cite symbols and test names, not line numbers, so only renames move them.
+* **The routine:** from the commit in the [Routine](#routine) table, `git diff COMMIT -- AGENTS.md` gives the claims to retrace and `git diff --stat COMMIT -- src test` the code to read for behavior no line states; check each changed row's code and test still exist (`grep -n`), then recount the summary: `awk -F'|' '/^\| / && NF>=6 {s=$5; gsub(/^ +| +$/,"",s); split(s,a,":"); st=a[1]; sub(/ .*/,"",st); c[st]++} END{for(k in c) print k, c[k]}' docs/traceability.md` (less its header rows).
+* **A row's status:** `tested` needs an automated test that fails if the claim breaks; prove a new one with a temporary mutation of what it checks.
+
+## Traceability findings
+
+Found by the [Traceability](#traceability) routine at `6781d59`; each leaves this list when the spec, a test, or the code settles it.
+
+* **`serve --no-portmap` forgets monitored hosts:** [daemon.zig](src/znfsd/daemon.zig)'s `serve` calls `state.clear` when locking is off (since `724a4f1`), so hosts that held locks before such a start are never told of a restart, not even by a later start with locking, though their locks are gone; no AGENTS.md line states it. Options: state it as intended; or keep the hosts, so the next start with locking tells them (recommended: keeping them costs nothing, and their clients learn their locks are gone); a decision for the user
+* **Untested, worth a test:** the grace period opening only when hosts were monitored before the start ([daemon.zig](src/znfsd/daemon.zig) `recovering`); SIGHUP ignored, and the write verifier changing at each start (both need a `serve` process, as an [interop](test/interop/README.md) group could run one); a failed sync answering IO for directory changes and SETATTR (needs a failing sync in [sys.zig](src/libnfsd/sys.zig)); accepting's back-off and the descriptor cap (needs a lowered `RLIMIT_NOFILE`); `export add` and `set` needing PATH to exist; SM_UNMON changing nothing; NLM and NSM names past 1024 bytes (fuzzed, not asserted); blocked requests and monitored hosts per IPv6 /48; `--run-as` refusals' exit 2; the daemon's no-portmapper message naming `rpcbind`, `znfsd portmap`, and `--no-portmap`; znfst's `--target` without `--profile` and an XPASS failing the run
+* **Untested as root:** `portmap --run-as` dropping root, the config lock file made by root for the directory's owner, and a file's owner kept when root replaces it; tests that skip unless root would run in CI's containers
+* **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest; release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
+* **Stated since:** behavior the code had and AGENTS.md didn't state now has lines: MOUNT's versions, `..` at an export root, the write verifier, SM_MON and SM_UNMON, CALLIT, the dual-stack bind, wire bounds, the path cache's, activity's, and the control socket's bounds, the callback port cache, the next odd NSM state number, bad values' exit 2 without the synopsis, and `export add` and `set` needing PATH; the default paths now say macOS has no XDG directories. These leave this list once confirmed as intended
 
 ## Crash consistency findings
 
