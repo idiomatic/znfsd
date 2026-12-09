@@ -16,7 +16,7 @@ Each routine covers only what changed since the commit it last looked at; update
 
 | Task | Scope | Last done | Commit |
 | --- | --- | --- | --- |
-| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `f9ff801` |
+| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [AGENTS.md](AGENTS.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `8072f78` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-08 | `f9ff801` |
 | Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [AGENTS.md](AGENTS.md), and [AGENTS.md](AGENTS.md)'s own style | 2026-12-08 | `69c66ed` |
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers) | 2026-12-08 | `0f1ba9f` |
@@ -319,6 +319,42 @@ A server crash must lose nothing a reply promised: directory changes, new files,
 The same VM crash, rerun on 2026-12-08 at `4c9e0fc` with the client holding 700 files (500 on `/srv/crash`, 200 on `/srv/ext`), held: each change on disk, the data whole, all 700 handles read back.
 
 Unverified: a host power loss (the host's cache under the VM's disk); macOS and Windows clients; ext4 or XFS under a VM crash; an unprivileged `serve`.
+
+## Review findings
+
+From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line.
+
+* **Medium: on Linux, SIGINT stops a `serve` or `portmap` started with it ignored:** [`blockSignals`](src/znfsd/daemon.zig:63) blocks SIGINT whatever its disposition, and Linux delivers a blocked signal to `sigwait` though ignored (macOS discards it), so [AGENTS.md](AGENTS.md)'s SIGINT `Limit:` holds on macOS alone; the process tests reset SIGINT in every child ([process.zig:397](test/process/process.zig:397)), so none catches it. Fix: leave SIGINT out of the waited set when it's ignored, with a process test keeping it ignored. Proven in Alpine (`trap "" INT; exec znfsd …` exited 0 on SIGINT)
+* **Medium: renames grow the path cache past its bound:** `Generations.renamePrefix` and a `put` replacing a path with a longer one never call `room` ([files.zig:108](src/libnfsd/files.zig:108), [files.zig:88](src/libnfsd/files.zig:88)), and the old generation's bytes aren't counted, so a writer renaming directories to long names grows each generation toward 256 MiB on Linux, against [AGENTS.md](AGENTS.md)'s 16 MiB each. Fix: count both generations, and age (or drop what overflows) after a growing rename or `put`. Proven: 30,000 paths renamed under a 1000-byte prefix left 30,198,890 bytes in the young generation
+* **Low: `--run-as` refuses a user whose primary GID is 0:** `become`'s check that root is gone tries `setgid(0)` ([users.zig:100](src/znfsd/users.zig:100)), a no-op success for such a user (Alpine's `sync`, `operator`), so `serve` and `portmap` exit 1 with "root wasn't dropped". Fix: try `setgid(0)` only when USER's GID isn't 0. Proven in Alpine as root
+* **Low: a failed sync after a directory change answers its errno, not IO:** CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK pass the sync's error through `Status.fromErrno` ([nfs.zig:1039](src/libnfsd/nfs.zig:1039), [nfs.zig:1305](src/libnfsd/nfs.zig:1305)), so ACCES (Linux's `syncfs` fallback finding nothing readable), NOSPC, or DQUOT reach the client after the change was made; [AGENTS.md](AGENTS.md) says IO, as SETATTR answers. Fix: map a failed sync to IO. Inferred
+* **Low: a portmapper call's timeout restarts with each stray datagram:** `Client.call` gives each receive a fresh timeout and skips datagrams not from the portmapper ([portmap.zig:356](src/libnfsd/portmap.zig:356)), and the client is bound to the wildcard address, so a trickle from any host keeps a call to a silent portmapper waiting, `serve`'s unregistering at SIGTERM included. Fix: one deadline per attempt, and bind the client to loopback. Proven: a 200 ms call still waiting at 2 s under a datagram every 30 ms
+* **Low: as root, the registrar holds a random reserved port on the wildcard address until exit** ([portmap.zig:284](src/libnfsd/portmap.zig:284)), which can take one a host service binds later (514, 546, 547, 623, 631), where `bindresvport` skips a blacklist. Fix: bind loopback, skipping assigned ports. Inferred
+* **Low: a repeated `writers=` or `readers=` replaces the earlier one silently** ([exports.zig:81](src/libnfsd/exports.zig:81)): `/srv:writers=501,writers=502` has writer 502 alone, where other mistakes exit 2. Fix: refuse a repeat (exit 2), or merge and say so in [AGENTS.md](AGENTS.md). Proven
+* **Low: MNT reads the export table up to three times** ([mount.zig:264](src/libnfsd/mount.zig:264)), so an embedder's `setTable` mid-call can mix two tables in one reply (each step re-checks the peer, so nothing is admitted wrongly). Fix: one snapshot, as UMNT and EXPORT take. Inferred
+* **Low: tests missing:**
+  * that a root `serve --run-as`'s registrations are the superuser's (UNSET from an unreserved port answering false) ([process.zig:1143](test/process/process.zig:1143));
+  * `portmap --run-as` keeping no capability, in every thread ([process.zig:1173](test/process/process.zig:1173));
+  * `serve` and `portmap` exiting 1 on a taken port;
+  * an `after_bind` failure stopping `service.run` and unregistering ([service.zig:155](src/libnfsd/service.zig:155));
+  * [AGENTS.md](AGENTS.md)'s wire bounds in the defaults test ([root.zig:21](src/libnfsd/root.zig:21))
+* **Low: dead or misplaced code:**
+  * `createExclusive`'s `settle(w, .{}, .reg)` does nothing ([nfs.zig:1198](src/libnfsd/nfs.zig:1198));
+  * `chmodFd`, `effectiveCapabilities`, and `Handle.eql` are public for tests alone ([sys.zig:403](src/libnfsd/sys.zig:403), [sys.zig:964](src/libnfsd/sys.zig:964), [fh.zig:71](src/libnfsd/fh.zig:71));
+  * `describe(error.UnknownUser)` is never shown ([arguments.zig:27](src/znfsd/arguments.zig:27));
+  * `cli.parse` serves tests alone without saying so ([cli.zig:38](src/znfsd/cli.zig:38))
+* **Known, from the tidy:**
+  * with `/` exported, SETATTR of the root's mode, owner, or times, and LINK of the root, answer INVAL, as `openParent` refuses `/` (inferred);
+  * `znfst --server` refuses root, a reason gone since `serve` runs as root
+
+### For the next security audit
+
+Raised by the review, inferred, and not yet assessed:
+
+* **`CAP_DAC_READ_SEARCH` bypasses read and search permission:** granted as the README's systemd unit does for handles, it lets READ, READDIR, LOOKUP, and READLINK reach files whose modes deny the daemon's user, while ACCESS still answers by mode, against [ARCHITECTURE.md](ARCHITECTURE.md) §8's "readers get only what modes allow"
+* **A root daemon lets writers make set-user-ID root programs and devices:** SETATTR passes set-ID bits ([nfs.zig:894](src/libnfsd/nfs.zig:894)) and MKNOD makes device nodes ([nfs.zig:1287](src/libnfsd/nfs.zig:1287)), so a local user on the server can become root, beyond what the root `Limit:` says (Linux's nfsd allows it only with `no_root_squash`)
+* **LOOKUP and READDIRPLUS reveal a nested export root's attributes** to hosts its rule doesn't admit ([nfs.zig:476](src/libnfsd/nfs.zig:476), [nfs.zig:620](src/libnfsd/nfs.zig:620)); the handle answers ACCES, but fileid, owner, mode, and times leak
+* **Stray datagrams can stall shutdown:** the portmapper-client finding above, if the local portmapper stops answering
 
 ## Traceability findings
 
