@@ -63,15 +63,10 @@ pub const Limits = struct {
     reserve: usize,
     reserve_each: usize,
 
-    /// Whether a peer holding `held` may take one more while `count` are
-    /// held in all. An unspecified peer (null) counts in no peer's limit,
-    /// and gets none of the reserve.
-    pub fn admits(l: Limits, count: usize, held: ?usize) bool {
-        return l.admitsHeld(count, if (held) |h| .{ .peer = h } else null);
-    }
-
-    /// As `admits`, also limiting the peer's site to `site_share` peers'
-    /// worth, the reserve's share included.
+    /// Whether a peer holding `held`, it and its site, may take one more
+    /// while `count` are held in all, its site limited to `site_share`
+    /// peers' worth, the reserve's share included. An unspecified peer
+    /// (null) counts in no peer's limit, and gets none of the reserve.
     pub fn admitsHeld(l: Limits, count: usize, held: ?Held) bool {
         if (count >= l.total) return false;
         const shared = count + l.reserve < l.total;
@@ -115,16 +110,16 @@ test "a site's peers share a few peers' limits, and of the reserve" {
 
 test "the reserve goes to peers holding little" {
     const l: Limits = .{ .per_address = 4, .total = 10, .reserve = 3, .reserve_each = 2 };
-    try testing.expect(l.admits(0, 0));
-    try testing.expect(!l.admits(3, 4));
+    try testing.expect(l.admitsHeld(0, .{ .peer = 0 }));
+    try testing.expect(!l.admitsHeld(3, .{ .peer = 4 }));
     // Seven held: only the reserve is left.
-    try testing.expect(l.admits(6, 3));
-    try testing.expect(!l.admits(7, 3));
-    try testing.expect(!l.admits(7, 2));
-    try testing.expect(l.admits(7, 1));
-    try testing.expect(l.admits(9, 0));
-    try testing.expect(!l.admits(10, 0));
+    try testing.expect(l.admitsHeld(6, .{ .peer = 3 }));
+    try testing.expect(!l.admitsHeld(7, .{ .peer = 3 }));
+    try testing.expect(!l.admitsHeld(7, .{ .peer = 2 }));
+    try testing.expect(l.admitsHeld(7, .{ .peer = 1 }));
+    try testing.expect(l.admitsHeld(9, .{ .peer = 0 }));
+    try testing.expect(!l.admitsHeld(10, .{ .peer = 0 }));
     // Unspecified peers have no limit of their own, and no reserve.
-    try testing.expect(l.admits(6, null));
-    try testing.expect(!l.admits(7, null));
+    try testing.expect(l.admitsHeld(6, null));
+    try testing.expect(!l.admitsHeld(7, null));
 }

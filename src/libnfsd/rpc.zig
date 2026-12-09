@@ -141,7 +141,8 @@ pub const Range = struct { low: u32, high: u32 };
 /// A reply's status. After `success`, the caller encodes the results.
 pub const Reply = union(enum) {
     success,
-    /// Send nothing, as for a protocol's asynchronous message procedures.
+    /// Send nothing, as the portmapper answers no DUMP over UDP from
+    /// beyond loopback.
     none,
     prog_unavail,
     prog_mismatch: Range,

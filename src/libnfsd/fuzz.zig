@@ -350,7 +350,7 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
     var args: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&args);
     try xdr.Encoder.init(&w).string(f.root);
-    send(&f, .tcp, out, mount.prog, 3, 1, cred, w.buffered());
+    send(&f, .tcp, out, mount.prog, mount.vers, @backingInt(mount.Proc.mnt), cred, w.buffered());
     if (f.handle_count > 0) try f.forge();
     if (f.handle_count > 0) for ([_][]const u8{ "hal", "dir", "link" }) |name| {
         w = .fixed(&args);

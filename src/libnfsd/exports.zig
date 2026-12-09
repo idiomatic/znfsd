@@ -65,17 +65,6 @@ pub const Uids = union(enum) {
             .list => |l| std.mem.indexOfScalar(u32, l, uid) != null,
         };
     }
-
-    /// Writes `*`, nothing, or `UID[+UID ...]`, as `parse` reads it.
-    pub fn format(u: Uids, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        switch (u) {
-            .all => try w.writeByte('*'),
-            .list => |l| for (l, 0..) |uid, i| {
-                if (i > 0) try w.writeByte('+');
-                try w.print("{d}", .{uid});
-            },
-        }
-    }
 };
 
 /// How a rule exports its path: which client UIDs may change it, and
@@ -623,13 +612,8 @@ test "options: UID lists" {
     for ([_][]const u8{ "rw", "ro", "squash=all", "map=art", "async" }) |gone| {
         try testing.expectError(error.UnknownOption, o.apply(arena, gone, null));
     }
-
-    var buf: [64]u8 = undefined;
-    for ([_][]const u8{ "*", "", "0", "501+1000+4294967295" }) |text| {
-        var w: std.Io.Writer = .fixed(&buf);
-        try (try Uids.parse(arena, text, null)).format(&w);
-        try testing.expectEqualStrings(text, w.buffered());
-    }
+    try testing.expectEqualSlices(u32, &.{ 501, 1000, 4294967295 }, (try Uids.parse(arena, "501+1000+4294967295", null)).list);
+    try testing.expectEqual(0, (try Uids.parse(arena, "", null)).list.len);
 }
 
 test "options: names, looked up in the embedder's database; digits a UID" {

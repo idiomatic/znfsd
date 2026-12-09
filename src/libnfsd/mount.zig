@@ -130,15 +130,6 @@ pub const Mount = struct {
         try m.forgetWhere(io, Match{ .host = host });
     }
 
-    /// A copy of the mount records, in `arena`.
-    pub fn snapshot(m: *Mount, io: Io, arena: std.mem.Allocator) (std.mem.Allocator.Error || Io.Cancelable)![]Record {
-        try m.mutex.lock(io);
-        defer m.mutex.unlock(io);
-        const out = try arena.alloc(Record, m.records.items.len);
-        for (m.records.items, out) |r, *o| o.* = .{ .host = try arena.dupe(u8, r.host), .path = try arena.dupe(u8, r.path) };
-        return out;
-    }
-
     pub fn deinit(m: *Mount) void {
         for (m.records.items) |r| m.freeRecord(r);
         m.records.deinit(m.gpa);

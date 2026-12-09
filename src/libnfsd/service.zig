@@ -360,6 +360,7 @@ fn unregister(client: *portmap.Client, registrations: []const Registration) void
 
 const testing = std.testing;
 const rpc = @import("rpc.zig");
+const xdr = @import("xdr.zig");
 
 fn nullHandler(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
     _ = .{ ptr, ctx, results };
@@ -382,7 +383,7 @@ test "register with an existing portmapper, serve, and unregister" {
 
     var dummy: u8 = 0;
     const registrations = [_]Registration{.{
-        .program = .{ .prog = 100005, .low = 1, .high = 3, .ptr = &dummy, .handle = nullHandler },
+        .program = .{ .prog = 400000, .low = 1, .high = 3, .ptr = &dummy, .handle = nullHandler },
         .service = .mount,
     }};
     const config: Config = .{
@@ -397,15 +398,15 @@ test "register with an existing portmapper, serve, and unregister" {
     var client: portmap.Client = try .init(io, pmap_udp.address, .{ .raw = .fromSeconds(1), .clock = .awake });
     defer client.deinit();
     const port = for (0..100) |_| {
-        const p = try client.getport(100005, 3, .udp);
+        const p = try client.getport(400000, 3, .udp);
         if (p != 0) break p;
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.NotRegistered;
-    try testing.expectEqual(port, try client.getport(100005, 1, .tcp));
+    try testing.expectEqual(port, try client.getport(400000, 1, .tcp));
     // Root registers from a reserved port, as the superuser where only
     // root can bind one.
     const owner: portmap.Owner = if (sys.isRoot() and portmap.ReservedPorts.host == .root_only) .superuser else .unknown;
-    try testing.expectEqual(owner, try pmap.ownerOf(io, 100005, 3, .udp));
+    try testing.expectEqual(owner, try pmap.ownerOf(io, 400000, 3, .udp));
 
     var address = loopback;
     address.setPort(@intCast(port));
@@ -413,7 +414,7 @@ test "register with an existing portmapper, serve, and unregister" {
     defer sock.close(io);
     var call_buf: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&call_buf);
-    const call: rpc.Call = .{ .xid = 5, .prog = 100005, .vers = 3, .proc = 0, .cred = .none, .verf = .none, .args = &.{} };
+    const call: rpc.Call = .{ .xid = 5, .prog = 400000, .vers = 3, .proc = 0, .cred = .none, .verf = .none, .args = &.{} };
     try call.encode(.init(&w));
     try sock.send(io, &address, w.buffered());
     var in: [64]u8 = undefined;
@@ -423,10 +424,10 @@ test "register with an existing portmapper, serve, and unregister" {
     // A second service collides with the first's registration.
     var diag2: Diagnostic = .{};
     try testing.expectError(error.AlreadyRegistered, run(io, testing.allocator, config, &registrations, &diag2));
-    try testing.expectStringStartsWith(diag2.message(), "program 100005 version 1 is already registered");
+    try testing.expectStringStartsWith(diag2.message(), "program 400000 version 1 is already registered");
 
     _ = service.cancel(io) catch {};
-    try testing.expectEqual(0, try client.getport(100005, 3, .udp));
+    try testing.expectEqual(0, try client.getport(400000, 3, .udp));
 }
 
 test "a refused registration undoes the others" {
@@ -440,10 +441,10 @@ test "a refused registration undoes the others" {
         fn handle(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *Io.Writer) rpc.Reply {
             const r: *@This() = @ptrCast(@alignCast(ptr));
             if (call.proc == @backingInt(portmap.Proc.set)) {
-                var d: @import("xdr.zig").Decoder = .init(call.args);
+                var d: xdr.Decoder = .init(call.args);
                 const m = portmap.Mapping.decode(&d) catch return .garbage_args;
                 if (m.prog == r.refused) {
-                    @import("xdr.zig").Encoder.init(results).boolean(false) catch return .system_err;
+                    xdr.Encoder.init(results).boolean(false) catch return .system_err;
                     return .success;
                 }
             }

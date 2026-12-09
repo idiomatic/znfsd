@@ -1,5 +1,5 @@
 //! Portmapper version 2 (RFC 1833, section 3): a server for hosts without
-//! one, run by `service.runPortmap`, and a client for probing and
+//! one, run by `service.Portmapper`, and a client for probing and
 //! registering with an existing one.
 
 const std = @import("std");
@@ -90,7 +90,7 @@ pub const ReservedPorts = enum {
 /// Ports below this are reserved.
 const reserved_ports_end = 1024;
 
-/// The portmapper's table and RPC program; `service.runPortmap` serves it.
+/// The portmapper's table and RPC program; `service.Portmapper` serves it.
 pub const Server = struct {
     gpa: std.mem.Allocator,
     /// Who can call from a reserved port, so whether one is the superuser.
@@ -333,7 +333,7 @@ pub const Client = struct {
 
     /// Sends a call and returns its results, retrying once on timeout.
     /// Only a reply from the portmapper's address, to a random XID,
-    /// counts, so another host can't forge one, as to aim callbacks.
+    /// counts, so another host can't forge one.
     fn call(c: *Client, proc: Proc, args: ?Mapping, reply_buf: []u8) Error![]const u8 {
         var xid: u32 = undefined;
         c.io.random(std.mem.asBytes(&xid));
