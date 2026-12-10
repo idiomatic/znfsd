@@ -15,6 +15,7 @@ zig build process-build                         # zig-out/bin/process-test
 | SIGINT ignored | `serve` started with SIGINT ignored keeps serving after it, and SIGTERM ends it with exit 0 |
 | UID lists | with `writers=W,readers=R`: W gets every ACCESS bit asked, creates, writes, commits, and reads; R gets READ and LOOKUP, reads, and is refused WRITE, COMMIT, and CREATE with ACCES; another UID mounts and gets GETATTR, no ACCESS bits, and ACCES for LOOKUP and CREATE; with `writers=,readers=*`, every UID reads and none writes; refused calls change nothing on disk |
 | the owner override | a writer sets a file it made to mode 0444 and still writes, commits, and reads it; SETATTR of another owner, or of a group the daemon isn't in (3999999999), answers the OS's PERM; a reader's WRITE and SETATTR answer ACCES |
+| reserved ports and loopback | an export to `127.0.0.1` without `insecure` refuses MNT from the tests' unreserved ports with ACCES, one with it mounts, and one to `*` with it refuses loopback |
 | `writers=*` and UID 0 | `writers=*` lets any UID, 0 included, create; `readers=0` lets UID 0 look up but not create, and no other UID look up |
 | the write verifier | UNSTABLE WRITE and COMMIT carry one verifier through a run, and another after a restart, where the earlier run's root handle still works |
 | a bad export | a missing path, `rw`, and `writers=1+znfsd-no-such-user` each exit 2, naming the argument, without the synopsis, the last naming the user no one is |
@@ -37,7 +38,7 @@ zig build process-build                         # zig-out/bin/process-test
 
 ## How it runs
 
-* **Isolation:** each daemon gets loopback ports the OS reports free for TCP and UDP (never the fixed ones), `--no-portmap`, and a directory of its own to export, under `/tmp/znfsd-` and 12 hex digits; a start that loses a port to another process retries with others, so test binaries can run at once
+* **Isolation:** each daemon gets loopback ports the OS reports free for TCP and UDP (never the fixed ones), `--no-portmap`, and a directory of its own to export, to `127.0.0.1` with `insecure`, as the tests call from unreserved ports, under `/tmp/znfsd-` and 12 hex digits; a start that loses a port to another process retries with others, so test binaries can run at once
 * **Callers:** AUTH_SYS UIDs 1001 (writer), 1002 (reader), and 1003 (neither), which need not exist, as `serve` checks them only against its lists; and the daemon's own UID (the tests', or `nobody`'s as root), the default writer
 * **As root:** where the tests run as root (Linux containers), each `serve` but the root cases' runs as `nobody`, so it's unprivileged as elsewhere (`setgroups`, `setgid`, and `setuid` between `fork` and `exec`), exporting a directory of mode 0777, the default writer `nobody`'s UID; as root elsewhere, the tests skip
 * **Never:** the Mac's fixed NFS ports, its `rpcbind`, or any portmapper: the no-portmapper test skips on macOS, whose `rpcbind` starts on demand, and wherever one answers

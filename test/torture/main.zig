@@ -270,12 +270,12 @@ const Fixture = struct {
         try argv.append(arena, "--no-portmap");
         const both = if (v6) "127.0.0.1,::1" else "127.0.0.1";
         try argv.appendSlice(arena, &.{
-            try std.fmt.allocPrint(arena, "{s}:writers=*:{s}", .{ p.rw, both }),
-            try std.fmt.allocPrint(arena, "{s}:writers=*:{s}", .{ p.nested, both }),
-            try std.fmt.allocPrint(arena, "{s}:writers=,readers=*:{s}", .{ p.ro, both }),
-            try std.fmt.allocPrint(arena, "{s}:writers={d},readers={d}:{s}", .{ p.lists, h.lists.writer.uid, h.lists.reader.uid, both }),
-            try std.fmt.allocPrint(arena, "{s}:writers=*:127.0.0.1", .{p.v4only}),
-            try std.fmt.allocPrint(arena, "{s}:writers=*:192.0.2.1", .{p.hidden}),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers=*:{s}", .{ p.rw, both }),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers=*:{s}", .{ p.nested, both }),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers=,readers=*:{s}", .{ p.ro, both }),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers={d},readers={d}:{s}", .{ p.lists, h.lists.writer.uid, h.lists.reader.uid, both }),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers=*:127.0.0.1", .{p.v4only}),
+            try std.fmt.allocPrint(arena, "{s}:insecure,writers=*:192.0.2.1", .{p.hidden}),
         });
         const log_file = try Io.Dir.cwd().createFile(io, log, .{});
         defer log_file.close(io);

@@ -235,6 +235,7 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "writers", "exports.Options.writers" },
     .{ "readers", "exports.Options.readers" },
     .{ "setid", "exports.Options.setid" },
+    .{ "insecure", "exports.Options.insecure" },
     .{ "exports.Uids", "exports.Uids" },
     .{ "Uids", "exports.Uids" },
     .{ "Uids.parse", "exports.Uids.parse" },

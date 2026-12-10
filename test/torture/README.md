@@ -18,7 +18,7 @@ zig-out/bin/znfst --target 192.168.213.10 --profile linux \
 
 Output is `PASS`, `FAIL`, or `SKIP` (with why) per case, then a summary; a failure shows the reason, what it checks, and each connection's last calls and replies. Judging znfsd (profile `znfsd`), a case failing for an open finding, listed in [known.zig](known.zig) with why while [DEVELOPMENT.md](../../DEVELOPMENT.md#findings) records it, is `XFAIL` and doesn't fail the run, so CI runs every case; one that passes is `XPASS` and does, until its entry leaves the list with the fix; `zig build test` fails if an entry names no case. The exit status is 1 on any failure, 2 on a usage error; `--version` prints the version.
 
-Exports `--server` makes, and `--target` takes:
+Exports `--server` makes, and `--target` takes; `--server`'s are `insecure`, as `znfst` calls from unreserved ports, so a `--target` server's must take its ports too:
 
 | Option | Export | Admits |
 | --- | --- | --- |

@@ -114,7 +114,7 @@ const Run = struct {
 
     /// The share, exported to 127.0.0.1 with `options`.
     fn exportWith(r: *Run, options: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(r.arena.allocator(), "{s}:{s}:127.0.0.1", .{ r.share, options });
+        return std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure,{s}:127.0.0.1", .{ r.share, options });
     }
 };
 
@@ -561,7 +561,7 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
     try r.write("open/seed", "seed\n");
     const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
     // `open`: read-only, to every UID.
-    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:writers=,readers=*:127.0.0.1", .{open_dir});
+    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure,writers=,readers=*:127.0.0.1", .{open_dir});
     var d = try Daemon.start(r, .{ .args = &.{ try r.exportWith(uids), open_export } });
     defer d.deinit();
     errdefer d.showLog();
@@ -613,6 +613,34 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
     try testing.expectEqualStrings("made\n", try r.read("share/made"));
     try testing.expectError(error.FileNotFound, r.read("share/skynet"));
     try testing.expectError(error.FileNotFound, r.read("open/made"));
+    try d.stop();
+}
+
+// docs/reference.md, Exports, Reserved ports: "NFS and MOUNT take calls
+// only from a reserved source port ... unless its rule is `insecure`";
+// and Exports, CLIENT: "`*` every address but loopback".
+test "an export takes calls from unreserved ports only if insecure, and * leaves out loopback" {
+    const r = try Run.init();
+    defer r.deinit();
+    const open_dir = try r.path("open");
+    try Io.Dir.cwd().createDir(r.io, open_dir, .default_dir);
+    const any_dir = try r.path("any");
+    try Io.Dir.cwd().createDir(r.io, any_dir, .default_dir);
+    const a = r.arena.allocator();
+    var d = try Daemon.start(r, .{ .args = &.{
+        try std.fmt.allocPrint(a, "{s}:readers=*:127.0.0.1", .{r.share}),
+        try std.fmt.allocPrint(a, "{s}:insecure,readers=*:127.0.0.1", .{open_dir}),
+        try std.fmt.allocPrint(a, "{s}:insecure,readers=*:*", .{any_dir}),
+    } });
+    defer d.deinit();
+    errdefer d.showLog();
+    var t = d.case();
+    defer end(&t);
+    // The tests' own ports are unreserved, unless run as root, which
+    // binds none.
+    try testing.expectEqual(cl.MountStatus.acces, try mntStatus(&t, r.share));
+    try testing.expectEqual(cl.MountStatus.ok, try mntStatus(&t, open_dir));
+    try testing.expectEqual(cl.MountStatus.acces, try mntStatus(&t, any_dir));
     try d.stop();
 }
 
@@ -760,7 +788,7 @@ test "by default, an export is the daemon's own UID's alone, as its log says" {
     defer r.deinit();
     try r.write("share/seed", "seed\n");
     const own = try daemonCred();
-    var d = try Daemon.start(r, .{ .args = &.{try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share})} });
+    var d = try Daemon.start(r, .{ .args = &.{try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure:127.0.0.1", .{r.share})} });
     defer d.deinit();
     errdefer d.showLog();
     var t = d.case();
@@ -789,7 +817,7 @@ test "by default, an export is the daemon's own UID's alone, as its log says" {
     const log = try d.logText();
     const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d}", .{ r.share, own.uid });
     try testing.expect(std.mem.indexOf(u8, log, line) != null);
-    try testing.expect(std.mem.indexOf(u8, log, "; readers none\n") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "; readers none; insecure\n") != null);
 }
 
 // docs/reference.md, Identity and access, User names: "an ID of digits only is a
@@ -823,7 +851,7 @@ test "a user name in writers stands for its UID" {
         try testing.expectEqual(cl.Status.acces, (try n.lookup(root, "by-nobody")).status);
     }
     try d.stop();
-    const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d} (nobody); readers {d}\n", .{ r.share, named.uid, reader.uid });
+    const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d} (nobody); readers {d}; insecure\n", .{ r.share, named.uid, reader.uid });
     try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
 }
 
@@ -846,7 +874,7 @@ test "empty lists admit no one, not even the daemon's own UID" {
         try testing.expectEqual(cl.Status.acces, (try create(n, root, "skynet")).status);
     }
     try d.stop();
-    try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none\n") != null);
+    try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none; insecure\n") != null);
 }
 
 // docs/reference.md, Portmapper, `portmap`: "until SIGINT or SIGTERM,
@@ -1056,7 +1084,7 @@ test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" 
     if (isRoot()) {
         if (std.c.chmod(try r.arena.allocator().dupeSentinel(u8, open_dir, 0), 0o777) != 0) return error.ChmodFailed;
     }
-    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:writers=65534:127.0.0.1", .{open_dir});
+    const open_export = try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure,writers=65534:127.0.0.1", .{open_dir});
     // Lists without 65534, which is the daemon's own UID where it runs as
     // `nobody`, and so would be the default writer.
     var d = try Daemon.start(r, .{ .args = &.{ try r.exportWith("writers=1001,readers=1002"), open_export } });
@@ -1187,7 +1215,7 @@ test "root: serve refuses root, without --run-as and with --run-as root, exiting
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
-    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share});
+    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure:127.0.0.1", .{r.share});
     const cases = [_]struct { []const []const u8, []const u8 }{
         .{ &.{share}, "znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n" },
         .{ &.{ "--run-as", "root", share }, "znfsd: --run-as root: that user is root\n" },
@@ -1209,7 +1237,7 @@ test "root: serve refuses a real UID of 0 and capabilities but CAP_DAC_READ_SEAR
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
-    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share});
+    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure:127.0.0.1", .{r.share});
     const cap_chown = 1 << 0;
     const cap_dac_read_search = 1 << 2;
     const cases = [_]struct { Keep, []const u8 }{
@@ -1275,7 +1303,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     var pm = try startPortmap(r, &.{});
     defer pm.deinit();
     errdefer pm.showLog();
-    var d = try Daemon.start(r, .{ .as_root = true, .no_portmap = false, .args = &.{ "--run-as", "nobody", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
+    var d = try Daemon.start(r, .{ .as_root = true, .no_portmap = false, .args = &.{ "--run-as", "nobody", try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure:127.0.0.1", .{r.share}) } });
     defer d.deinit();
     errdefer d.showLog();
     var t = d.case();
@@ -1315,7 +1343,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     try d.stop();
     try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
     try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));
-    const line = try std.fmt.allocPrint(r.arena.allocator(), ": writers {d} (nobody); readers none\n", .{user.uid});
+    const line = try std.fmt.allocPrint(r.arena.allocator(), ": writers {d} (nobody); readers none; insecure\n", .{user.uid});
     try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
     try pm.stop();
 }
@@ -1330,7 +1358,7 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
     // missing or otherwise.
     const pw = std.c.getpwnam("sync") orelse return error.SkipZigTest;
     if (pw.uid == 0 or pw.gid != 0) return error.SkipZigTest;
-    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{ "--run-as", "sync", try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share}) } });
+    var d = try Daemon.start(r, .{ .as_root = true, .args = &.{ "--run-as", "sync", try std.fmt.allocPrint(r.arena.allocator(), "{s}:insecure:127.0.0.1", .{r.share}) } });
     defer d.deinit();
     errdefer d.showLog();
     var t = d.case();

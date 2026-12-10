@@ -88,7 +88,7 @@ znfsd serve ~/media:"writers=,readers=*"
 
 ```sh
 sudo mount -t nfs \
-  -o vers=3,locallocks,rsize=1048576,wsize=65536 \
+  -o vers=3,locallocks,resvport,rsize=1048576,wsize=65536 \
   hal:/Users/art/projects /Volumes/projects
 ```
 
@@ -143,6 +143,8 @@ This is the model of Samba's `force user` with `write list` and `read list`, and
 
 UID lists trust what the client says. Any host a rule admits can claim any UID, so the host rule is the real boundary, as for every NFS v3 server using AUTH_SYS. The UID lists keep honest clients' users apart.
 
+**Reserved ports:** as Linux's server does by default (`secure`), znfsd takes calls only from source ports below 1024, which on Linux only root can use, so a client's ordinary users can't claim other UIDs; only its root can. Linux's client calls from them by default, and Windows' too (inferred). macOS's client does only when mounted with `resvport`, as above (or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`). The `insecure` option takes calls from any port, for a rule whose clients can't, letting any process on them claim any UID; it loses nothing for macOS clients, where any user can use those ports anyway.
+
 ## Exports
 
 An export is `PATH[:OPTIONS[:CLIENTS]]`. Options and clients are comma-separated, and clients default to `*`. Clients come last so that IPv6 addresses need no escaping; only a `:` in the path needs `\:`. A path that doesn't exist exits 2. Give several exports, or several rules for one path, at once:
@@ -155,16 +157,18 @@ znfsd serve \
 ```
 
 * **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. A rule of `*`, the default, with writers logs a warning at start, as any host reaching znfsd can claim a writer's UID; give such an export its clients. To give several exports the same clients, repeat the list in each.
+* **Loopback:** `*` admits every host but the server itself, so its own users reach an export over loopback only through a rule naming `127.0.0.1` or `::1`.
+* **`insecure`:** takes calls from any source port, not only reserved ones ([Access](#access)).
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
-* **Fixed options:** every export is synchronous, stays on the file system its root is on, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
+* **Fixed options:** every export is synchronous, stays on the file system its root is on, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534, from reserved ports unless `insecure`.
 * **No exports:** `serve` with none runs anyway, refusing every mount, and says so at start.
 
 Clients learn nothing about what they can't mount:
 
-* **Strangers:** a host no rule covers is refused by mountd, and for any file handle, before znfsd looks anything up.
+* **Strangers:** a host no rule covers, or a call from a port its rule refuses, is refused by mountd, and for any file handle, before znfsd looks anything up.
 * **Mounting:** mountd refuses any path that isn't inside an export admitting the client, so its errors don't reveal what exists elsewhere. UID lists don't apply to mounting, as clients mount as root.
-* **`showmount`:** shows a client only the exports it may mount, and its own mounts. znfsd speaks MOUNT version 3 alone, so on macOS, whose `showmount` asks version 1 by default, give `-3` (`showmount -3 -e SERVER`).
+* **`showmount`:** shows a client only the exports it may mount, and its own mounts, whichever of its users asks. znfsd speaks MOUNT version 3 alone, so on macOS, whose `showmount` asks version 1 by default, give `-3` (`showmount -3 -e SERVER`).
 * **Above the root:** `..` at an export's root leads back to the root.
 * **Symbolic links:** clients' paths never follow a link out of an export.
 

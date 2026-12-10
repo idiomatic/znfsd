@@ -946,11 +946,18 @@ const Ctx = struct {
 
     /// `serve`'s arguments: its exports, as the server's user.
     fn serveArgv(x: *Ctx) ![]const []const u8 {
-        return x.arena.dupe([]const u8, &.{
-            x.bin,                                                                "--bind",                                                           "0.0.0.0",                                                       "serve",
-            try x.fmt("{s}:{s}:{s}", .{ try x.path("exp"), exp_options, x.cli }), try x.fmt("{s}:writers=*", .{try x.path("t/rw")}),                  try x.fmt("{s}:writers=*", .{try x.path("t/rw/outer/nested")}),  try x.fmt("{s}:writers=,readers=*", .{try x.path("t/ro")}),
-            try x.fmt("{s}:writers=4242,readers=4243", .{try x.path("t/lists")}), try x.fmt("{s}:writers=*:{s}", .{ try x.path("t/v4only"), x.cli }), try x.fmt("{s}:writers=*:192.0.2.1", .{try x.path("t/hidden")}),
-        });
+        // The kernel client's export takes reserved ports alone, as its
+        // root calls from them; znfst's, as it doesn't, any (`insecure`).
+        const shares = [_][]const u8{
+            try x.fmt("{s}:{s}:{s}", .{ try x.path("exp"), exp_options, x.cli }),
+            try x.fmt("{s}:insecure,writers=*:{s}", .{ try x.path("t/rw"), x.cli }),
+            try x.fmt("{s}:insecure,writers=*:{s}", .{ try x.path("t/rw/outer/nested"), x.cli }),
+            try x.fmt("{s}:insecure,writers=,readers=*:{s}", .{ try x.path("t/ro"), x.cli }),
+            try x.fmt("{s}:insecure,writers=4242,readers=4243:{s}", .{ try x.path("t/lists"), x.cli }),
+            try x.fmt("{s}:insecure,writers=*:{s}", .{ try x.path("t/v4only"), x.cli }),
+            try x.fmt("{s}:insecure,writers=*:192.0.2.1", .{try x.path("t/hidden")}),
+        };
+        return std.mem.concat(x.arena, []const u8, &.{ &.{ x.bin, "--bind", "0.0.0.0", "serve" }, &shares });
     }
 
     /// Starts `serve` as the server's user, ready once the portmapper

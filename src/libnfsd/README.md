@@ -104,10 +104,10 @@ The pieces:
 
 An `exports.Table` holds `rules`. Each `Rule` is a canonical path, a `Client`, and `Options`.
 
-* **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`; an IPv4-mapped address matches as IPv4.
-* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`.
-* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`), the default ([Contract](#contract)). A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID. `setid`, false by default, keeps set-UID and set-GID in modes clients set (`Options.clientMode`), which are otherwise cleared.
-* **Parsing:** `Options.apply` parses one `writers=…`, `readers=…`, or `setid` word, each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass; a word repeating a list adds to the first given (`Options.given`), which replaces any default you set. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
+* **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`, which covers every address but loopback; an IPv4-mapped address matches as IPv4.
+* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`. It then takes the call only from a reserved source port (below 1024), unless its `insecure` is set.
+* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`), the default ([Contract](#contract)), and `insecure`, false by default, to take calls from any source port. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID. `setid`, false by default, keeps set-UID and set-GID in modes clients set (`Options.clientMode`), which are otherwise cleared.
+* **Parsing:** `Options.apply` parses one `writers=…`, `readers=…`, `setid`, or `insecure` word, the lists each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass; a word repeating a list adds to the first given (`Options.given`), which replaces any default you set. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
 
 Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
 
@@ -168,7 +168,7 @@ libnfsd.uncancelable.groupConcurrent(
 * **Programs:** each connection carries every program you pass, told apart by program number, so one port serves MOUNT and NFS (on macOS, `mount_nfs -o vers=3,tcp,port=P,mountport=P,locallocks`).
 * **Lifetime:** `serveConnection` serves until the peer closes the stream or the task is canceled, then closes it.
 * **Trust:** AUTH_SYS credentials are taken as given, so whoever hands over the connection vouches for it.
-* **Peer:** `stream.socket.address` stands for the peer in export rules, logs, the observer, and the pool's per-address caps. For other address families, give the unspecified address `0.0.0.0`, which counts in no address's caps, and export to `*`.
+* **Peer:** `stream.socket.address` stands for the peer in export rules (its port in their reserved-port check), logs, the observer, and the pool's per-address caps. For other address families, give the unspecified address `0.0.0.0`, port 0, which counts in no address's caps and as a reserved port, and export to `*`.
 * **Caps:** adopted connections count in their pool's caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
 * **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Limits](#limits)).
 * **Starting tasks:** through `groupConcurrent`, as the [Contract](#contract) says.

@@ -237,7 +237,8 @@ const Fixture = struct {
         f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
         // AUTH_NONE's nobody among them.
         f.uids = .{ std.c.getuid(), 1000, nfs.anonymous_id };
-        f.rules = .{.{ .path = f.root, .client = .any, .options = .{
+        // The caller's loopback address named, as `*` leaves it out.
+        f.rules = .{.{ .path = f.root, .client = try .parse("127.0.0.1"), .options = .{
             .writers = pickUids(f, smith, .{ .list = &.{} }),
             .readers = pickUids(f, smith, .all),
         } }};

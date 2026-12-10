@@ -232,11 +232,13 @@ pub const Mount = struct {
                 // Only the exports the caller may mount, each with the
                 // client of the rule it gets, so `showmount -e` and
                 // automounters see what they can use and nothing of others'.
+                // By address alone, as Linux's `rpc.mountd`, so any user's
+                // `showmount -e` lists them, though only root mounts them.
                 var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
                 defer arena_state.deinit();
                 const table = m.currentTable();
                 for (try table.paths(arena_state.allocator())) |path| {
-                    const match = table.match(path, ctx.from) orelse continue;
+                    const match = table.matchHost(path, ctx.from) orelse continue;
                     var buf: [max_name]u8 = undefined;
                     var w: Io.Writer = .fixed(&buf);
                     try match.rule.client.format(&w);
@@ -484,6 +486,10 @@ test "mount, list, and unmount" {
 
     r = try callMount(&m, .mnt, pathArg(&args_buf, share), skynet, &out);
     try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
+    // docs/reference.md, Exports, Reserved ports: an admitted host's call
+    // from an unreserved port is refused, as a stranger's.
+    r = try callMount(&m, .mnt, pathArg(&args_buf, share), try .parse("10.1.2.3", 50000), &out);
+    try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
 
     const escape = try std.fmt.allocPrint(testing.allocator, "{s}/..", .{share});
     defer testing.allocator.free(escape);
@@ -567,6 +573,11 @@ test "mount, list, and unmount" {
     try testing.expect(!try d.boolean());
     r = try callMount(&m, .@"export", "", skynet, &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
+    // By address alone: from an unreserved port too.
+    r = try callMount(&m, .@"export", "", try .parse("10.1.2.3", 50000), &out);
+    d = .init(r);
+    try testing.expect(try d.boolean());
+    try testing.expectEqualStrings(share, try d.string(max_path));
 }
 
 test "dirpaths past MNTPATHLEN are GARBAGE_ARGS" {

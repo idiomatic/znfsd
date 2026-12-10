@@ -52,15 +52,17 @@ test "every suite against libnfsd in-process" {
 
     const v4: exports.Client = try .parse("127.0.0.1");
     const v6: exports.Client = try .parse("::1");
-    const all: exports.Options = .{ .writers = .all };
-    const listed: exports.Options = .{ .writers = .{ .list = &.{h.lists.writer.uid} }, .readers = .{ .list = &.{h.lists.reader.uid} } };
+    // `insecure`, as the client calls from unreserved ports.
+    const all: exports.Options = .{ .writers = .all, .insecure = true };
+    const listed: exports.Options = .{ .writers = .{ .list = &.{h.lists.writer.uid} }, .readers = .{ .list = &.{h.lists.reader.uid} }, .insecure = true };
+    const read_only: exports.Options = .{ .readers = .all, .insecure = true };
     const rules = [_]exports.Rule{
         .{ .path = rw, .client = v4, .options = all },
         .{ .path = rw, .client = v6, .options = all },
         .{ .path = nested, .client = v4, .options = all },
         .{ .path = nested, .client = v6, .options = all },
-        .{ .path = ro, .client = v4, .options = .{ .readers = .all } },
-        .{ .path = ro, .client = v6, .options = .{ .readers = .all } },
+        .{ .path = ro, .client = v4, .options = read_only },
+        .{ .path = ro, .client = v6, .options = read_only },
         .{ .path = lists, .client = v4, .options = listed },
         .{ .path = lists, .client = v6, .options = listed },
         .{ .path = v4only, .client = v4, .options = all },
