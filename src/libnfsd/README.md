@@ -122,7 +122,7 @@ Files as the process sees them:
 
 * **One user:** run the process as the exports' owner. As root, every writer reaches everything in the exports with root's access; `Config.after_bind` runs once every port is bound and registered, before anything is served, the place to drop root.
 * **Owners:** shown as stored. New files and directories belong to the process's user, with the mode the client sent. SETATTR of an owner or group other than the file's goes to the OS (`fchownat`, following no link), answering PERM where it refuses, so a root process gives files away and another changes a group only to one of its own; the file's own changes nothing, so `cp -p` works where they match.
-* **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner.
+* **Owner override:** for writers, the process opens a regular file it owns whatever its mode, briefly granting itself read and write, as Linux's kernel server lets an owner, through the file itself rather than its name.
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
 * **Fixed options:** exports are always synchronous, stay on the file system their root is on (no crossmnt), skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
 

@@ -397,7 +397,7 @@ pub fn truncateFd(fd: Fd, size: u64) E {
     return check(c.ftruncate(fd, std.math.cast(c.off_t, size) orelse return .FBIG));
 }
 
-/// For tests: the server changes modes through directories (`chmodIn`).
+/// Changes the mode of the file open at `fd`.
 fn chmodFd(fd: Fd, mode: u32) E {
     return check(c.fchmod(fd, @intCast(mode & 0o7777)));
 }
@@ -461,7 +461,10 @@ fn overrideMutex(dev: u64, ino: u64) *std.Io.Mutex {
 /// file this process's user owns, briefly grants the owner read and write
 /// to open it, as a local owner could: an owner may always change a file's
 /// mode, and a file stays usable once open. Linux's kernel server calls
-/// this the owner override.
+/// this the owner override. The mode is granted and restored through the
+/// file itself (`Held`), and restored through the descriptor opened where
+/// that's the file, so renaming or swapping its name meanwhile can't put
+/// either change on another file.
 pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd, attr: *Attr) std.Io.Cancelable!E {
     const e = openVerified(path, flags, ino, fd, attr);
     if (e != .ACCES) return e;
@@ -476,30 +479,95 @@ pub fn openOwned(io: std.Io, path: [*:0]const u8, flags: c.O, ino: u64, fd: *Fd,
     const m = overrideMutex(found.dev, ino);
     try m.lock(io);
     defer m.unlock(io);
-    var before: Attr = undefined;
-    if (statAt(dir, name, &before) != .SUCCESS or before.ino != ino or before.dev != found.dev) return .STALE;
+    var held: Held = undefined;
+    const he = held.take(dir, name, found.dev, ino);
+    if (he != .SUCCESS) return he;
+    defer held.release();
+    const before = held.attr;
     if (before.uid != owner or before.mode & std.posix.S.IFMT != std.posix.S.IFREG) return e;
     const mode = before.mode & 0o7777;
-    if (chmodIn(dir, name, mode | 0o600) != .SUCCESS) return e;
+    if (held.chmod(mode | 0o600) != .SUCCESS) return e;
+    if (builtin.is_test) if (override_hook) |hook| hook(dir, name);
     var o = flags;
     o.NOFOLLOW = true;
     o.NONBLOCK = true;
     o.CLOEXEC = true;
     const r = c.openat(dir, name, o, @as(c.mode_t, 0));
     const open_errno = if (r < 0) errno() else E.SUCCESS;
-    _ = chmodIn(dir, name, mode);
+    const opened = open_errno == .SUCCESS and fstat(r, attr) == .SUCCESS and attr.ino == ino and attr.dev == found.dev;
+    _ = if (opened) chmodFd(r, mode) else held.chmod(mode);
     if (open_errno != .SUCCESS) return open_errno;
-    fd.* = r;
-    if (fstat(r, attr) != .SUCCESS or attr.ino != ino) {
+    if (!opened) {
         closeFd(r);
         return .STALE;
     }
+    fd.* = r;
     return .SUCCESS;
 }
 
-/// `chmodIn` of the file `ino`, never during an owner override of it,
-/// which would restore the mode it read before this change; `STALE` if
-/// `name` names another file.
+/// In tests, called by `openOwned` between granting the mode and opening,
+/// with the file's directory and name, to change what the name names.
+pub var override_hook: ?*const fn (dir: Fd, name: [*:0]const u8) void = null;
+
+/// `dir`'s entry `name`, checked to be the file `dev` and `ino`, held for
+/// changing its mode, so a rename or swap of the name can't redirect a
+/// change: on Linux, through a descriptor on the file itself, for its
+/// metadata only (`O_PATH`), which needs no permission on it; on macOS,
+/// which has no such descriptor for a file its owner can't read, by its
+/// volume's lookup by ID (`/.vol/DEV/INODE`), or on volumes without one
+/// (FAT, network volumes), by name, once a stat shows the name still
+/// names the file.
+const Held = struct {
+    dir: Fd,
+    name: [*:0]const u8,
+    /// Linux's `O_PATH` descriptor.
+    fd: Fd,
+    /// As found when taken.
+    attr: Attr,
+
+    /// `STALE` if `name` isn't the file `dev` and `ino`.
+    fn take(h: *Held, dir: Fd, name: [*:0]const u8, dev: u64, ino: u64) E {
+        h.* = .{ .dir = dir, .name = name, .fd = -1, .attr = undefined };
+        if (builtin.os.tag == .linux) {
+            const r = c.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+            if (r < 0) return if (errno() == .NOENT) .STALE else errno();
+            h.fd = r;
+            const e = fstat(r, &h.attr);
+            if (e == .SUCCESS and h.attr.ino == ino and h.attr.dev == dev) return .SUCCESS;
+            closeFd(r);
+            return if (e != .SUCCESS) e else .STALE;
+        }
+        if (statAt(dir, name, &h.attr) != .SUCCESS or h.attr.ino != ino or h.attr.dev != dev) return .STALE;
+        return .SUCCESS;
+    }
+
+    fn release(h: *Held) void {
+        if (h.fd >= 0) closeFd(h.fd);
+    }
+
+    /// Changes the held file's mode: `fchmodat2` with `AT_EMPTY_PATH` on
+    /// Linux; on macOS, by ID, else `chmodIn` if `name` still names the
+    /// file, else `STALE`, changing nothing.
+    fn chmod(h: *const Held, mode: u32) E {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const rc = linux.syscall4(.fchmodat2, @bitCast(@as(isize, h.fd)), @intFromPtr(""), mode & 0o7777, linux.AT.EMPTY_PATH);
+            return linux.errno(rc);
+        }
+        var by_id_buf: [64]u8 = undefined;
+        const by_id = std.fmt.bufPrintSentinel(&by_id_buf, "/.vol/{d}/{d}", .{ h.attr.dev, h.attr.ino }, 0) catch unreachable;
+        const e = check(c.fchmodat(c.AT.FDCWD, by_id, @intCast(mode & 0o7777), c.AT.SYMLINK_NOFOLLOW));
+        // Volumes without lookup by ID answer NOENT or NOTSUP (OPNOTSUPP).
+        if (e != .NOENT and e != .OPNOTSUPP) return e;
+        var now: Attr = undefined;
+        if (statAt(h.dir, h.name, &now) != .SUCCESS or now.ino != h.attr.ino or now.dev != h.attr.dev) return .STALE;
+        return chmodIn(h.dir, h.name, mode);
+    }
+};
+
+/// Changes the mode of `dir`'s entry `name`, the file `ino`, through
+/// `Held`, never during an owner override of it, which would restore the
+/// mode it read before this change; `STALE` if `name` names another file.
 pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, ino: u64, mode: u32) std.Io.Cancelable!E {
     var found: Attr = undefined;
     const se = statAt(dir, name, &found);
@@ -508,9 +576,11 @@ pub fn chmodInOrdered(io: std.Io, dir: Fd, name: [*:0]const u8, ino: u64, mode: 
     const m = overrideMutex(found.dev, ino);
     try m.lock(io);
     defer m.unlock(io);
-    var now: Attr = undefined;
-    if (statAt(dir, name, &now) != .SUCCESS or now.ino != ino or now.dev != found.dev) return .STALE;
-    return chmodIn(dir, name, mode);
+    var held: Held = undefined;
+    const he = held.take(dir, name, found.dev, ino);
+    if (he != .SUCCESS) return he;
+    defer held.release();
+    return held.chmod(mode);
 }
 
 pub fn setTimesIn(dir: Fd, name: [*:0]const u8, atime: SetTime, mtime: SetTime) E {
@@ -1150,6 +1220,47 @@ test "an owner opens their own file whatever its mode" {
     // The mode is as it was.
     try testing.expectEqual(E.SUCCESS, lstat(path, &attr));
     try testing.expectEqual(0, attr.mode & 0o7777);
+}
+
+test "an owner override's mode changes stay on its file when its name is swapped meanwhile" {
+    // docs/reference.md, Identity and access, Owner override
+    if (isRoot()) return error.SkipZigTest; // root needs no override
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hal", .data = "9000" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "skynet", .data = "" });
+    var buf: [max_path]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var z: [max_path + 1]u8 = undefined;
+    const hal = try std.fmt.bufPrintSentinel(&z, "{s}/hal", .{root}, 0);
+    var attr: Attr = undefined;
+    try testing.expectEqual(E.SUCCESS, lstat(hal, &attr));
+    // Unwritable by its owner, so opening it for writing overrides.
+    try testing.expectEqual(0, c.chmod(hal, 0o044));
+    var z2: [max_path + 1]u8 = undefined;
+    try testing.expectEqual(0, c.chmod(try std.fmt.bufPrintSentinel(&z2, "{s}/skynet", .{root}, 0), 0o600));
+
+    // Once the mode is granted, `skynet` takes `hal`'s name.
+    const Swap = struct {
+        fn run(dir: Fd, name: [*:0]const u8) void {
+            _ = c.renameat(dir, name, dir, "moved");
+            _ = c.renameat(dir, "skynet", dir, name);
+        }
+    };
+    override_hook = Swap.run;
+    defer override_hook = null;
+    var fd: Fd = undefined;
+    var at: Attr = undefined;
+    try testing.expectEqual(E.STALE, try openOwned(io, hal, .{ .ACCMODE = .WRONLY }, attr.ino, &fd, &at));
+
+    // The file now named `hal` keeps its mode.
+    try testing.expectEqual(E.SUCCESS, lstat(hal, &at));
+    try testing.expect(at.ino != attr.ino);
+    try testing.expectEqual(0o600, at.mode & 0o7777);
+    // And `hal`'s own is restored, under its new name.
+    try testing.expectEqual(E.SUCCESS, lstat(try std.fmt.bufPrintSentinel(&z2, "{s}/moved", .{root}, 0), &at));
+    try testing.expectEqual(0o044, at.mode & 0o7777);
 }
 
 test "owner overrides at once leave the file's mode as it was" {
