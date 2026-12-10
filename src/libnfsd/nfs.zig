@@ -408,6 +408,11 @@ const Request = struct {
         // Hosts no rule covers learn nothing of handles, and cost no lookups.
         if (!r.table.admits(r.ctx.from)) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
+        // The handle's export must admit the caller before anything is
+        // resolved, so whether its file exists (ACCES or STALE) tells
+        // nothing to callers its rule refuses.
+        const export_root = r.table.exportWithId(h.export_id) orelse return .{ .failed = .stale };
+        if (!r.admits(export_root)) return .{ .failed = .acces };
         var attr: sys.Attr = undefined;
         const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
             error.Stale => return .{ .failed = .stale },
@@ -417,14 +422,24 @@ const Request = struct {
         // A path now in another export (moved on the server) isn't where
         // the handle was given; its rules aren't the handle's.
         if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
-        // The rule's UID lists, by the procedure's class.
-        const allowed = switch (r.class) {
-            .any => true,
-            .reader => match.rule.options.mayRead(r.auth.uid),
-            .writer => match.rule.options.mayWrite(r.auth.uid),
-        };
-        if (!allowed) return .{ .failed = .acces };
+        if (!r.allows(match.rule)) return .{ .failed = .acces };
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
+    }
+
+    /// Whether the rule for the caller's host in the export holding `path`
+    /// admits the caller's UID for the procedure's class.
+    fn admits(r: *const Request, path: []const u8) bool {
+        const match = r.table.match(path, r.ctx.from) orelse return false;
+        return r.allows(match.rule);
+    }
+
+    /// Whether `rule`'s UID lists admit the caller, by the procedure's class.
+    fn allows(r: *const Request, rule: *const exports.Rule) bool {
+        return switch (r.class) {
+            .any => true,
+            .reader => rule.options.mayRead(r.auth.uid),
+            .writer => rule.options.mayWrite(r.auth.uid),
+        };
     }
 
     fn getattr(r: *Request) Error!void {
@@ -477,7 +492,9 @@ const Request = struct {
         const root = if (dot) null else r.table.rootAt(name, attr);
         // A mount point of another file system, but an export's root: the
         // export covers its root's alone, as Linux's does without crossmnt.
-        if (root == null and !files_.sameFileSystem(dir.attr, attr)) return fail(r, .acces, dir.attr);
+        // A nested export's root is reached only under its own rule.
+        const reachable = if (root) |p| r.admits(p) else files_.sameFileSystem(dir.attr, attr);
+        if (!reachable) return fail(r, .acces, dir.attr);
         const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse dir.match.path), parent.fd, parent.name, attr);
         if (root) |p| target = sys.toZ(&target_buf, p).?;
         try r.n.files.remember(r.ctx.io, h, target);
@@ -620,8 +637,10 @@ const Request = struct {
             const statted = joined != null and sys.statAt(l.fd, entry.name, &attr) == .SUCCESS;
             const root = if (statted) r.table.rootAt(entry.name, attr) else null;
             // An entry LOOKUP would refuse (a mount point of another file
-            // system, but an export's root) is listed as one it can't reach.
-            if (statted and (root != null or files_.sameFileSystem(l.dir.attr, attr))) {
+            // system, but an export's root its rule admits the caller to) is
+            // listed as one it can't reach.
+            const reachable = statted and (if (root) |p| r.admits(p) else files_.sameFileSystem(l.dir.attr, attr));
+            if (reachable) {
                 const path = root orelse joined.?;
                 const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse l.dir.match.path), l.fd, entry.name, attr);
                 try entries.append(arena_state.allocator(), .{
@@ -3443,6 +3462,7 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
 }
 
 test "case-variant names reach a nested export only under its rule" {
+    // docs/reference.md, Exports, Nested exports
     const io = testing.io;
     var f: Fixture = undefined;
     try f.init();
@@ -3463,53 +3483,56 @@ test "case-variant names reach a nested export only under its rule" {
     f.table = .{ .rules = &rules };
     const root = try f.rootHandle();
 
-    // LOOKUP, by either spelling.
+    // LOOKUP, by either spelling, refused under the nested rule, which
+    // doesn't admit 10.1.2.3.
     for ([_][]const u8{ "secret", "SECRET", "Secret" }) |name| {
-        switch (try f.lookup(root, name)) {
-            .ok => |h| {
-                const plans = try f.lookup(h, "plans");
-                try testing.expect(plans == .err and plans.err == .acces);
-            },
-            .err => |s| {
-                try testing.expect(!folds);
-                try testing.expectEqual(Status.noent, s);
-            },
-        }
+        const want: Status = if (folds or std.mem.eql(u8, name, "secret")) .acces else .noent;
+        try testing.expectEqual(want, (try f.lookup(root, name)).err);
     }
+    // READDIRPLUS, whose names are the disk's, lists it as an entry it
+    // can't reach.
+    try testing.expectEqual(Listed{ .attributes = false, .handle = false }, (try listed(&f, root, "secret", true)).?);
 
-    // READDIRPLUS, whose names are the disk's.
-    var a: Args = .{};
-    var e = a.start(root);
-    try e.u64_(0);
-    try e.fixedOpaque(&@as([8]u8, @splat(0)));
-    try e.u32_(8192);
-    try e.u32_(8192);
-    var d = try expectStatus(.ok, try f.call(f.nfs.program(), @backingInt(Proc.readdirplus), a.bytes()));
-    _ = try d.boolean();
-    _ = try d.fixedOpaque(84);
-    _ = try d.fixedOpaque(8);
-    var seen = false;
-    while (try d.boolean()) {
-        _ = try d.u64_();
-        const name = try d.string(max_name);
-        _ = try d.u64_();
-        if (try d.boolean()) _ = try d.fixedOpaque(84);
-        if (!try d.boolean()) continue;
-        const h = (try d.opaque_(64))[0..fh.size].*;
-        if (!std.mem.eql(u8, name, "secret")) continue;
-        seen = true;
-        var args: [128]u8 = undefined;
-        // Its own export's rule refuses 10.1.2.3.
-        _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.getattr), handleArgs(&args, h, "")));
-    }
-    try testing.expect(seen);
-
-    // MNT, by the disk's spelling.
+    // Its own handles, as 10.9.9.9 has them, answer ACCES, made-up ones too.
+    f.from = try .parse("10.9.9.9", 800);
     const on_disk = try std.fmt.allocPrint(testing.allocator, "{s}/secret", .{f.root});
     defer testing.allocator.free(on_disk);
+    const nested = try mntHandle(&f, on_disk);
+    const plans = (try f.lookup(nested, "plans")).ok;
+    var made_up = try fh.Handle.decode(&plans);
+    made_up.inode +%= 7777;
+    try testing.expectEqual(Status.stale, try f.getattr(made_up.encode()));
+    f.from = try .parse("10.1.2.3", 800);
+    for ([_][fh.size]u8{ nested, plans, made_up.encode() }) |h| {
+        try testing.expectEqual(Status.acces, try f.getattr(h));
+    }
+
+    // MNT, by the disk's spelling.
     try testing.expectEqual(Status.acces, try mntStatus(&f, on_disk));
     f.from = try .parse("10.9.9.9", 800);
     try testing.expectEqual(Status.ok, try mntStatus(&f, on_disk));
+}
+
+test "a nested export's root is reached only by its own rule's readers" {
+    // docs/reference.md, Exports, Nested exports
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir_path = try std.fmt.allocPrint(testing.allocator, "{s}/dir", .{f.root});
+    defer testing.allocator.free(dir_path);
+    var rules = [_]exports.Rule{
+        f.rules[0],
+        // Every host, but another UID alone.
+        .{ .path = dir_path, .client = .any, .options = .{ .readers = .{ .list = &.{f.uid +% 1} } } },
+    };
+    f.table = .{ .rules = &rules };
+    const root = try f.rootHandle();
+    try testing.expectEqual(Status.acces, (try f.lookup(root, "dir")).err);
+    try testing.expectEqual(Listed{ .attributes = false, .handle = false }, (try listed(&f, root, "dir", true)).?);
+    // Its reader reaches it.
+    f.uid +%= 1;
+    _ = (try f.lookup(root, "dir")).ok;
+    try testing.expectEqual(Listed{ .attributes = true, .handle = true }, (try listed(&f, root, "dir", true)).?);
 }
 
 test "RENAME's and LINK's second handle needs a writer under its own rule" {

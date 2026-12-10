@@ -126,7 +126,7 @@ Files as the process sees them:
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
 * **Fixed options:** exports are always synchronous, stay on the file system their root is on (no crossmnt), skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
 
-Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules. RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
+Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules; LOOKUP and READDIRPLUS reach a nested root only under its own rule, and a handle's export's rule is checked before the handle is resolved (ACCES). RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
 
 To change exports while serving, build a new table and call `setTable` on `Mount` and `Nfs`. Keep the old table alive, as requests already running may still read it; MNT, UMNT, and EXPORT each answer from one table.
 

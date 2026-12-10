@@ -73,6 +73,7 @@ ID       UID | user name
 * **Limit:** clients list such a mount point's name but can't stat or enter it, so `ls -l` shows an error for it (inferred: unit tests and `znfst` check the replies; no kernel client was run)
 * **Limit:** a Btrfs subvolume beneath an export root is a file system of its own (its device, and its ID, §7), so it's refused unless exported, where Linux's nfsd, as subvolumes aren't mounts, serves it (inferred; not run on Btrfs)
 * **Strangers** (hosts no rule covers): ACCES from MNT and for any NFS handle, before resolving anything
+* **Handles refused:** a handle whose export's rule doesn't admit the caller's host, or its UID for the procedure, answers ACCES before it's resolved, so whether its file exists is told only to callers the rule admits; one naming no export answers STALE
 * **MNT:** the path's links resolved first, ACCES unless the result lies inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
 * **MOUNT versions:** 3 only, the only one registered with the portmapper; calls in any other version answer PROG_MISMATCH (low 3, high 3), as NFS v3 clients mount with version 3 ([RFC 1813](specifications/rfc1813.txt) Appendix I)
 * **Limit:** macOS's `showmount` asks version 1 unless given `-3` (its manual, macOS 27.2), so there it's `showmount -3 -e`; whether macOS's automounter (`/net`) asks version 1 is unknown
@@ -81,6 +82,7 @@ ID       UID | user name
 * **Rule matching:** the most specific CLIENT wins, whole, without merging: the longest CIDR (an address being a /32 or /128), then `*`
 * **CLIENT keys:** canonical, CIDRs with host bits cleared, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one, as are `10.0.0.1/8` and `10.0.0.0/8`
 * **Nested exports:** a path's export is the longest exported path holding it; another spelling of an export root (case-insensitive file systems) reaches it only under its own rules (§5)
+* **Nested export roots:** LOOKUP of one answers ACCES, and READDIRPLUS lists it without attributes or handle, unless its own rule admits the caller's host and UID as a reader, so its parent's rule tells nothing of it
 * **Limit:** a nested export on another file system shows its own fileids beneath its parent's, so a client that doesn't take a changed `fsid` for a mount of its own may see two files share a fileid (inferred; Linux's client mounts it apart, macOS's unknown)
 * **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * **Paths from clients or handles:** reached through descriptors following no symbolic link in any component, so none reaches outside its export (§5)
