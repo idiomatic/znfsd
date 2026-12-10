@@ -40,7 +40,8 @@ on:
 
 # Others' code runs pinned: actions by commit (the comment names the tag)
 # and Zig by SHA-256 (.github/zig.sh). The token is read-only but in the
-# release job.
+# release job, and no checkout keeps it in .git/config, as nothing here
+# pushes and gh takes GH_TOKEN.
 permissions:
   contents: read
 
@@ -56,6 +57,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Load the NFS client's kernel modules on the host
         run: sudo modprobe -a nfs nfsv3 || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a nfs nfsv3; }
       # A privileged container shares the runner's kernel, so the interop
@@ -84,6 +87,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Load the NFS client's kernel modules on the host
         run: sudo modprobe -a nfs nfsv3 || { sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a nfs nfsv3; }
       # JavaScript actions can't run in Alpine containers, so run it directly.
@@ -104,6 +109,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: . .github/zig.sh
       - run: zig build test --summary all
       - run: zig build
@@ -120,6 +127,8 @@ jobs:
     steps:
       - run: dnf install -y --setopt=install_weak_deps=False curl tar xz git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Coverage-guided fuzzing
         # Each target fuzzes in turn (DEVELOPMENT.md, Fuzzing); a failure
         # is a panic, a leak, or an error log, failing the run. Pushes get
@@ -153,6 +162,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check the tag against build.zig.zon and CHANGELOG.md
         run: |
           v=${GITHUB_REF_NAME#v}
@@ -178,6 +189,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # musl, static, runs on any Linux; glibc on 2.34 or later (RHEL 9,
       # Ubuntu 22.04, Debian 12), with glibc's malloc.
       - name: Build the archives
@@ -202,6 +215,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Runs on macOS 13 or later.
       - name: Build the archive
         run: |
@@ -223,6 +238,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
