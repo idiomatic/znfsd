@@ -102,7 +102,8 @@ ID       UID | user name
 * **No portmapper:** finding none, `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`, and serves unregistered, as with `--no-portmap`, which neither registers nor warns; clients of an unregistered `serve` must name ports
 * **Multiple instances:** each user may run a `serve` of their own on other ports; only one per host can register, as a portmapper holds one port per program, so the others run with `--no-portmap`, and Windows clients, which can't name ports, reach only the registered one (inferred)
 * **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0
-* **`portmap --run-as USER`:** as root, once bound, takes USER's UID, primary GID, and supplementary groups for good, keeping no capability and giving USER nothing more; a USER whose UID is 0 keeps root, as `portmap` serves no files; without root, as `serve`'s `--run-as` without root
+* **`portmap --run-as USER`:** as root, once bound, takes USER's UID, primary GID, and supplementary groups for good, keeping no capability and giving USER nothing more; without root, as `serve`'s `--run-as` without root
+* **`portmap` never serves as root:** started as root without `--run-as`, it runs as `nobody`, as `rpcbind` runs as a user of its own (`-u rpc`), exiting 2 where no user is named `nobody`; a USER whose UID is 0 exits 2, naming the argument, as root is needed only to bind, and a mapping's owner is told by its caller's port, not by the portmapper's user
 * **`portmap` exits 1:** if a portmapper answers at `127.0.0.1:PORT` (probed as `serve` probes), as two would split registrations, or if a port is taken
 * **`portmap` table:** in memory; at most 1024 mappings, the last 64 the superuser's, SET past them answering false, so DUMP fits a 64 KiB record; maps itself, as `rpcbind` does
 * **`portmap` calls:** SET and UNSET only from loopback; DUMP over UDP only to loopback, as a forged source would make it an amplifier (others ask over TCP); CALLIT answers PROC_UNAVAIL, relaying no calls; TCP limited as the daemon's (below)
@@ -131,7 +132,7 @@ ID       UID | user name
 
 ## CLI
 * **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; `serve` refusing root exits 2 too, without the synopsis
-* **Bad values:** a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` naming no user, or another user without root, or, for `serve`, a user whose UID is 0, or a user name no user has exits 2 naming it, without the synopsis
+* **Bad values:** a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` naming no user, or another user without root, or a user whose UID is 0, or a user name no user has exits 2 naming it, without the synopsis
 * **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0, `serve` once it has unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
 

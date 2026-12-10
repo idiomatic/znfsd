@@ -343,12 +343,12 @@ Windows clients can't name ports, so they reach only the registered instance.
 Where there's none, as in an Alpine container, run znfsd's own, as root, before `serve`:
 
 ```sh
-sudo znfsd portmap --run-as nobody &
+sudo znfsd portmap &
 znfsd serve ~/media
 ```
 
 * **Ports:** `znfsd portmap` serves portmapper version 2 on port 111, at the `--bind` addresses. `--port` changes it, for testing only, as clients and `serve` look on 111.
-* **Privilege:** with `--run-as USER`, it drops root once its ports are bound.
+* **Privilege:** it drops root once its ports are bound, for `nobody`, or `--run-as USER`'s; it never serves as root, so a USER whose UID is 0 exits 2.
 * **Stopping:** SIGINT or SIGTERM stops it. Started in the background by a script, it ignores SIGINT, so use SIGTERM.
 * **One at a time:** it refuses to start where a portmapper already answers, rather than split registrations between two.
 * **Memory only:** it forgets registrations when it restarts, so restart `serve` after it.

@@ -1343,36 +1343,40 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
 
 // docs/reference.md, Portmapper, `portmap --run-as USER`: "as root,
 // once bound, takes USER's UID, primary GID, and supplementary groups
-// for good, keeping no capability and giving USER nothing more".
-test "root: portmap --run-as drops root once bound, and still serves" {
+// for good, keeping no capability and giving USER nothing more"; and
+// `portmap` never serves as root: "started as root without `--run-as`,
+// it runs as `nobody`".
+test "root: portmap --run-as, or as root without it, drops root once bound, and still serves" {
     const r = try Run.init();
     defer r.deinit();
     try requireIsolatedRoot(r.io);
     const user = try nobody();
-    var pm = try startPortmap(r, &.{ "--run-as", "nobody" });
-    defer pm.deinit();
-    errdefer pm.showLog();
-    // Bound before it drops root, so it may still be root at first.
-    var ids = try Ids.of(r, pm.pid);
-    for (0..40) |_| {
-        if (ids.all(user)) break;
-        try r.io.sleep(.fromMilliseconds(50), .awake);
-        ids = try Ids.of(r, pm.pid);
-    }
-    try testing.expect(ids.all(user));
-    // In every thread, with no capability.
-    for (try Ids.tasks(r, pm.pid)) |task| {
-        try testing.expectEqual(@as([4]u32, @splat(user.uid)), task.uids);
-        try testing.expectEqual(@as([4]u32, @splat(user.gid)), task.gids);
-        for (task.groups) |g| try testing.expect(g != 0);
-        try testing.expectEqual(@as(u64, 0), task.cap_prm);
-        try testing.expectEqual(@as(u64, 0), task.cap_eff);
-    }
+    for ([_][]const []const u8{ &.{ "--run-as", "nobody" }, &.{} }) |args| {
+        var pm = try startPortmap(r, args);
+        defer pm.deinit();
+        errdefer pm.showLog();
+        // Bound before it drops root, so it may still be root at first.
+        var ids = try Ids.of(r, pm.pid);
+        for (0..40) |_| {
+            if (ids.all(user)) break;
+            try r.io.sleep(.fromMilliseconds(50), .awake);
+            ids = try Ids.of(r, pm.pid);
+        }
+        try testing.expect(ids.all(user));
+        // In every thread, with no capability.
+        for (try Ids.tasks(r, pm.pid)) |task| {
+            try testing.expectEqual(@as([4]u32, @splat(user.uid)), task.uids);
+            try testing.expectEqual(@as([4]u32, @splat(user.gid)), task.gids);
+            for (task.groups) |g| try testing.expect(g != 0);
+            try testing.expectEqual(@as(u64, 0), task.cap_prm);
+            try testing.expectEqual(@as(u64, 0), task.cap_eff);
+        }
 
-    // It still answers on port 111, which it bound as root, and maps
-    // itself.
-    try testing.expectEqual(@as(u32, 111), try getport(r, 100000, 2));
-    try pm.stop();
+        // It still answers on port 111, which it bound as root, and maps
+        // itself.
+        try testing.expectEqual(@as(u32, 111), try getport(r, 100000, 2));
+        try pm.stop();
+    }
 }
 
 /// A process's or thread's real, effective, saved, and file-system IDs,

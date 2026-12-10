@@ -39,8 +39,12 @@ const Start = union(enum) {
     bound: service.Portmapper,
 };
 
+/// Whom `portmap` started as root runs as without `--run-as`.
+const default_user = "nobody";
+
 /// Parses `portmap`'s arguments, binds its ports, and drops root for
-/// --run-as.
+/// --run-as's user, or as root without it, `default_user`; refuses a
+/// user whose UID is 0.
 fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, table: *libnfsd.portmap.Server, stderr: *Io.Writer) !Start {
     const options = cli.parsePortmap(invocation.command.args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -50,10 +54,22 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         },
     };
     const binds = try daemon.parseBinds(arena, invocation.globals, stderr) orelse return .{ .exit = 2 };
-    const user: ?users.User = switch (try users.runAs(arena, options.run_as, stderr)) {
+    // Root is needed only to bind, so as root without --run-as, it
+    // becomes `nobody`, and never stays root.
+    const root = libnfsd.sys.isRoot();
+    if (root and options.run_as == null and std.c.getpwnam(default_user) == null) {
+        try stderr.writeAll("znfsd: portmap: no user is named " ++ default_user ++ " to run as; give --run-as USER\n");
+        return .{ .exit = 2 };
+    }
+    const name: ?[]const u8 = options.run_as orelse if (root) default_user else null;
+    const user: ?users.User = switch (try users.runAs(arena, name, stderr)) {
         .stay => null,
         .become => |u| u,
         .refused => return .{ .exit = 2 },
+    };
+    if (user) |u| if (u.uid == 0) {
+        try stderr.print("znfsd: --run-as {s}: that user is root\n", .{name.?});
+        return .{ .exit = 2 };
     };
 
     var diag: service.Diagnostic = .{};
@@ -116,6 +132,15 @@ test "portmap's usage errors print its synopsis" {
         try testing.expectStringStartsWith(err.buffered(), "znfsd: --run-as ");
         try testing.expect(std.mem.indexOf(u8, err.buffered(), "usage") == null);
     }
+}
+
+// docs/reference.md, Portmapper, `portmap` never serves as root
+test "portmap refuses --run-as root as root, before binding" {
+    if (!libnfsd.sys.isRoot()) return error.SkipZigTest;
+    var buf: [512]u8 = undefined;
+    var err: Io.Writer = .fixed(&buf);
+    try testing.expectEqual(2, try startTest(&.{ "--bind", "127.0.0.1", "portmap", "--port", "0", "--run-as", "root" }, &err));
+    try testing.expectEqualStrings("znfsd: --run-as root: that user is root\n", err.buffered());
 }
 
 test "portmap --run-as of its own user, without root, changes nothing" {

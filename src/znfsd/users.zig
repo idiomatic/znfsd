@@ -87,18 +87,15 @@ pub const System = struct {
 
 /// Drops root for `user`, for good: its supplementary groups, then its
 /// GID and UID, real, effective, and saved; then checks that root can't be
-/// taken back and, on Linux, that no capability is left. A `user` whose
-/// UID is 0 is root by another name (`portmap --run-as` takes one, as
-/// `serve` refuses it): it takes the groups and GID and keeps root, so
-/// there's nothing to check; one whose GID is 0 keeps that group,
-/// which root's UID doesn't come with. False, with `diag` set, if any step
-/// fails.
+/// taken back and, on Linux, that no capability is left, so a `user` whose
+/// UID is 0, which `serve` and `portmap` refuse, fails too; one whose GID
+/// is 0 keeps that group, which root's UID doesn't come with. False, with
+/// `diag` set, if any step fails.
 pub fn become(user: User, diag: *libnfsd.service.Diagnostic) bool {
     if (initgroups(user.name, @bitCast(user.gid)) != 0 or std.c.setgid(user.gid) != 0 or std.c.setuid(user.uid) != 0) {
         diag.set("--run-as {s}: can't drop root", .{user.name});
         return false;
     }
-    if (user.uid == 0) return true;
     // `setgid(0)` succeeding shows root kept, unless 0 is the user's own
     // GID (Alpine's `sync`), which it may always set.
     if (std.c.setuid(0) == 0 or (user.gid != 0 and std.c.setgid(0) == 0) or std.c.geteuid() != user.uid or std.c.getuid() != user.uid or
