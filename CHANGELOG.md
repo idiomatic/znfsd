@@ -27,7 +27,7 @@ The first release.
 * SIGINT and SIGTERM stop the daemon after it unregisters, SIGHUP is ignored, and SIGINT ignored at start (a `&` job of a script) stays ignored, on Linux as on macOS; `--version`, `--help`, and exit statuses 0, 1, and 2
 * libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, registering with the portmapper as required, if one answers (`.optional`), or not at all, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`, which reports relative, non-canonical, and repeated rules; export options default to no writers and no readers, and UID lists take names only through the embedder's `exports.Uids.Names`
 * Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, with `SHA256SUMS` and build provenance
-* [README.md](README.md) with a systemd unit and a launchd property list, [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md), and the [specifications](docs/specifications/README.md) relied on
+* [README.md](README.md) with a systemd unit and a launchd property list, the [reference](docs/reference.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md), and the [specifications](docs/specifications/README.md) relied on
 * Tests: unit and loopback tests, fuzz targets for every parser of untrusted input, [`znfst`](test/torture/README.md)'s protocol cases, [process tests](test/process/README.md) of the built daemon, and [`interop`](test/interop/README.md) with Linux's NFS client, all in CI
 
 ### Changed
@@ -40,7 +40,7 @@ For those who ran an earlier, untagged build:
 * Clients mount without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
 * `serve` registers NFS and MOUNT alone
 * File handles are format version 2, so earlier builds' handles go stale once and clients remount
-* The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md), word for word: scope, usage, and every decision and `Limit:` line; AGENTS.md is now a map of the docs for agents, and `help`'s text is checked against the new page.
+* The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md): scope, usage, and every decision and `Limit:` line; [AGENTS.md](AGENTS.md) is now a map of the docs for agents, and `help`'s text is checked against the new page
 
 ### Removed
 

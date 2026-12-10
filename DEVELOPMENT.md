@@ -26,7 +26,7 @@ Each routine covers only what changed since the commit it last looked at; update
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
 
-Every row but Spec traceability and Documentation audit last looked at a commit before `60fb088`, so its next run covers the whole of the present design. The Interoperability routine's `interop` part ran at `9ce5d1f` ([Test tiers](#test-tiers)); its Connectathon, macOS, and Windows parts haven't run since `60fb088`.
+Security review, Interoperability, Performance baseline, Crash consistency, Fuzzing campaign, and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design. The Interoperability routine's `interop` part ran at `9ce5d1f` ([Test tiers](#test-tiers)); its Connectathon, macOS, and Windows parts haven't run since `60fb088`.
 
 ## Layout
 
@@ -40,7 +40,7 @@ Every row but Spec traceability and Documentation audit last looked at a commit 
 | [test/process/](test/process/README.md) | The process tests: the built `znfsd` run unprivileged as processes of its own |
 | [test/interop/](test/interop/README.md) | `interop`, the interoperability tests: Linux's NFS client and `znfst` against a running, unprivileged znfsd |
 | [tools/perf/](tools/perf/README.md) | `perf-server` and `perf-client`, the [performance baseline](#performance)'s guest tools |
-| [tools/guest.zig](tools/guest.zig) | What the guest tools share: commands with timeouts, timing, and dropping to the test user |
+| [tools/guest.zig](tools/guest.zig) | What the guest tools share: commands with timeouts, timing, the Fedora guests' network fix, and the test user, with dropping to it |
 | [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), and release archives ([dist.sh](.github/dist.sh)) |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 
@@ -340,7 +340,7 @@ Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each 
 
 ## API review findings
 
-From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:362) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
+From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:372) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
 
 * **High: Humboldt doesn't build against libnfsd:** [`Mount.init`](src/libnfsd/mount.zig:94) takes the `Files`, and Humboldt's `agent/nfs.zig` still calls `.init(gpa, n.table)` (checked with `zig build agent` there, which also fails on two zsmbd changes); it also uses `MapEntry`, `Ids`, `Table.maps`, and `Options.read_only`, which libnfsd doesn't have (its rules want `writers` and `readers`). Proposed: Humboldt's to fix, with nothing in libnfsd; libnfsd's own test of the guide stands in for an embedder to catch the next break.
 * **Low: `service.Config` and `server.ConnectionOptions` differ:** [`Config`](src/libnfsd/service.zig:28) copies `max_record`, `max_calls`, and `observer` but can't set the timeouts or `pool` that adopted connections can, and `serveUdp` takes an observer alone. Proposed: `Config.connections: server.ConnectionOptions` in their place (breaks znfsd's [daemon.zig](src/znfsd/daemon.zig) and [portmapper.zig](src/znfsd/portmapper.zig), not Humboldt).
@@ -364,7 +364,7 @@ Deferred. A `serve` started as its user registers, with `rpcbind` or `znfsd port
 
 ## Curated root
 
-Deferred until before libnfsd's first tagged release. [root.zig](src/libnfsd/root.zig) exports every module whole, so `sys`'s file-system calls, `fh`'s handle layout, `files.Files`'s resolution methods, `quota.Held`, and every struct's working fields (`Pool.held`, `Mount.records`) are as reachable as `service.run`. Meanwhile the [guide](src/libnfsd/README.md) draws the line, and its test in [root.zig](src/libnfsd/root.zig:362) holds those names in place.
+Deferred until before libnfsd's first tagged release. [root.zig](src/libnfsd/root.zig) exports every module whole, so `sys`'s file-system calls, `fh`'s handle layout, `files.Files`'s resolution methods, `quota.Held`, and every struct's working fields (`Pool.held`, `Mount.records`) are as reachable as `service.run`. Meanwhile the [guide](src/libnfsd/README.md) draws the line, and its test in [root.zig](src/libnfsd/root.zig:372) holds those names in place.
 
 * **Root:** re-exports only what the guide names, under the paths embedders use (Humboldt's included), so no embedder's imports change.
 * **Internal:** everything else moves under `libnfsd.internal`, for znfsd, the fuzz targets, and tests; znfsd's uses of it then show what else embedders may want.
