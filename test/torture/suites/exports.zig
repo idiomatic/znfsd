@@ -8,21 +8,21 @@ const T = h.T;
 const Fh = cl.Fh;
 
 pub const cases = [_]h.Case{
-    .{ .name = "exports.xdev-rename", .spec = "RFC 1813 §3.3.14 (NFS3ERR_XDEV); docs/reference.md Nested exports", .run = xdevRename },
-    .{ .name = "exports.xdev-link", .spec = "RFC 1813 §3.3.15 (NFS3ERR_XDEV); docs/reference.md Nested exports", .run = xdevLink },
-    .{ .name = "exports.nested-root-handle", .spec = "docs/reference.md Nested exports (a path's export is the longest holding it)", .run = nestedRootHandle },
-    .{ .name = "exports.root-rename-rmdir", .spec = "docs/reference.md Export roots (RENAME and RMDIR answer ACCES)", .run = rootRenameRmdir },
-    .{ .name = "exports.holder-rename", .spec = "docs/reference.md Export roots (or of a directory holding one)", .run = holderRename },
-    .{ .name = "exports.onto-root", .spec = "docs/reference.md Export roots (RENAME or LINK onto one's place)", .run = ontoRoot },
-    .{ .name = "exports.ro-refusals", .spec = "docs/reference.md UID lists (nothing for none); docs/reference.md Procedures (else ACCES); Linux: NFS3ERR_ROFS", .run = roRefusals },
-    .{ .name = "exports.ro-access", .spec = "RFC 1813 §3.3.4; docs/reference.md ACCESS", .run = roAccess },
-    .{ .name = "exports.writer", .spec = "docs/reference.md UID lists; docs/reference.md Procedures (changes need a writer)", .run = writer },
-    .{ .name = "exports.reader", .spec = "docs/reference.md Procedures (reads need a reader, changes a writer)", .run = reader },
-    .{ .name = "exports.other-uid", .spec = "docs/reference.md Procedures (attributes for any caller, else ACCES)", .run = otherUid },
-    .{ .name = "exports.uid-zero", .spec = "docs/reference.md UID lists (UID 0 is an ordinary UID)", .run = uidZero },
-    .{ .name = "exports.access-by-list", .spec = "docs/reference.md ACCESS (by the lists, within the daemon's own access)", .run = accessByList },
-    .{ .name = "exports.new-files-daemons", .spec = "docs/reference.md Owners (new files belong to the daemon's user); docs/reference.md One user", .run = newFilesDaemons },
-    .{ .name = "exports.mnt-any-uid", .spec = "docs/reference.md MNT (UID lists don't apply)", .run = mntAnyUid },
+    .{ .name = "exports.xdev-rename", .spec = "RFC 1813 §3.3.14 (NFS3ERR_XDEV); docs/reference.md, Exports, Nested exports", .run = xdevRename },
+    .{ .name = "exports.xdev-link", .spec = "RFC 1813 §3.3.15 (NFS3ERR_XDEV); docs/reference.md, Exports, Nested exports", .run = xdevLink },
+    .{ .name = "exports.nested-root-handle", .spec = "docs/reference.md, Exports, Nested exports (a path's export is the longest holding it)", .run = nestedRootHandle },
+    .{ .name = "exports.root-rename-rmdir", .spec = "docs/reference.md, Exports, Export roots (RENAME and RMDIR answer ACCES)", .run = rootRenameRmdir },
+    .{ .name = "exports.holder-rename", .spec = "docs/reference.md, Exports, Export roots (or of a directory holding one)", .run = holderRename },
+    .{ .name = "exports.onto-root", .spec = "docs/reference.md, Exports, Export roots (RENAME or LINK onto one's place)", .run = ontoRoot },
+    .{ .name = "exports.ro-refusals", .spec = "docs/reference.md, Identity and access, UID lists (nothing for none); docs/reference.md, Identity and access, Procedures (else ACCES); Linux: NFS3ERR_ROFS", .run = roRefusals },
+    .{ .name = "exports.ro-access", .spec = "RFC 1813 §3.3.4; docs/reference.md, Identity and access, ACCESS", .run = roAccess },
+    .{ .name = "exports.writer", .spec = "docs/reference.md, Identity and access, UID lists; docs/reference.md, Identity and access, Procedures (changes need a writer)", .run = writer },
+    .{ .name = "exports.reader", .spec = "docs/reference.md, Identity and access, Procedures (reads need a reader, changes a writer)", .run = reader },
+    .{ .name = "exports.other-uid", .spec = "docs/reference.md, Identity and access, Procedures (attributes for any caller, else ACCES)", .run = otherUid },
+    .{ .name = "exports.uid-zero", .spec = "docs/reference.md, Identity and access, UID lists (UID 0 is an ordinary UID)", .run = uidZero },
+    .{ .name = "exports.access-by-list", .spec = "docs/reference.md, Identity and access, ACCESS (by the lists, within the daemon's own access)", .run = accessByList },
+    .{ .name = "exports.new-files-daemons", .spec = "docs/reference.md, Identity and access, Owners (new files belong to the daemon's user); docs/reference.md, Identity and access, One user", .run = newFilesDaemons },
+    .{ .name = "exports.mnt-any-uid", .spec = "docs/reference.md, Exports, MNT (UID lists don't apply)", .run = mntAnyUid },
 };
 
 /// The nested export's root and the directory holding it, found by

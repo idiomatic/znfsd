@@ -49,9 +49,9 @@ ID       UID | user name
 * **UID lists:** each rule's `writers` and `readers` list client UIDs (AUTH_SYS) or user names, joined by `+`, `*` for all (alone or among IDs: `*+501` is all), or nothing (`readers=`) for none, as a keyword could be a user's name; a list repeated in a rule adds to the first (`writers=501,writers=502` is both; `*` in either makes it all; nothing adds nothing), as a repeat is harmless; a writer is a reader too; UID 0 is an ordinary UID; GIDs are ignored
 * **Default lists:** `writers` the daemon's user's UID (after `--run-as`) and `readers` empty, so an export is its user's alone
 * **User names:** an ID of digits only is a UID, any other a name, looked up once, at start, in the server's user database (`getpwnam`: macOS's Directory Services, Linux's NSS), and taken as that UID; a name no user has exits 2, naming it
-* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
 * **Limit:** a name stands for its UID on the server, matched against the UID the client sends, so it means the same user only where hosts share UIDs (one directory, or accounts made alike); macOS numbers users from 501 and Linux from 1000
 * **Limit:** Linux's static musl builds look names up in `/etc/passwd` alone, without NSS, so directory users (LDAP, `sssd`) are found only by the glibc builds
+* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
 * **Procedures:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF answer any caller the host rule admits, as clients mount as root; LOOKUP, READ, READLINK, READDIR, and READDIRPLUS need a reader; SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, LINK, and COMMIT need a writer; else ACCES
 * **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each only as the daemon's own access to the file allows; nothing for other callers
 * **Owners:** shown as stored; new files and directories belong to the daemon's user, with the mode the client sent
@@ -106,24 +106,24 @@ ID       UID | user name
 ## File handles
 * **File handles:** 64 bytes, format version 2 (other versions answer BADHANDLE); they name a file without its path, so survive renames and restarts; fileids are inode numbers (§7)
 * **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale (§7)
+* **Limit:** on macOS, volumes that reuse inode numbers (FAT, exFAT) let a handle to a removed file reach a new one given its number, as they have no generation
+* **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
 * **Filesystem ID:** each export's file system's, from its UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number; file systems sharing a UUID (cloned disk images) share it, their handles told apart by export (§7)
 * **Resolution:** confined to the handle's export and the file system its root is on, by last-known path, export root, or the kernel through the export root (§7); else `NFS3ERR_STALE`
 * **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each (§7)
 * **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as a service manager can grant it alone (systemd's `AmbientCapabilities=`); `--run-as` gives it up with root
-* **Limit:** on macOS, volumes that reuse inode numbers (FAT, exFAT) let a handle to a removed file reach a new one given its number, as they have no generation
-* **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
+* **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
+* **Limit:** Linux finds a file the kernel no longer caches only through the directory its connectable handle names (Linux 6.13+; not tmpfs, which caches everything), so one moved to another directory since goes stale, as does any with a plain handle
 * **Remounts:** a file system unmounted and mounted again, under another device number too, keeps its ID, worked out afresh for each device and mount
 * **Remounts on macOS:** macOS keys file systems by device number alone, so those of devices no longer mounted are forgotten when a handle is made, at most once a second, and a volume reusing one is learned afresh
 * **Limit:** on macOS, a volume mounted under a device number another's unmount freed takes that one's ID if no handle was made between, or within the second, as telling them apart would mean reading every volume's UUID; a restart corrects it
-* **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
-* **Limit:** Linux finds a file the kernel no longer caches only through the directory its connectable handle names (Linux 6.13+; not tmpfs, which caches everything), so one moved to another directory since goes stale, as does any with a plain handle
 
 ## Limits on clients
 * **Per address:** IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's) counts in none
 * **Per IPv6 /48:** mount records of a /48's /64s together hold at most four addresses' limits, and take from the reserve only while holding under four addresses' share of it, as one subscriber may hold a /48 (RIPE's largest end-site assignment; Hurricane Electric's free tunnels)
 * **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths canonical, but a stranger's UMNT, or one whose path no longer resolves, only trims trailing slashes, touching no file system
 * **Mount record limits:** 256 per address and 16384 in all, the last 2048 for addresses with under 16, so a few addresses can't shut out the rest; past them, MNT of a path not yet recorded answers SERVERFAULT; ones an embedder restores exempt
-* **TCP connections,** accepted or adopted: up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
+* **TCP connections:** accepted or adopted, up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
 * **TCP timeouts:** closed when a reply takes over 2 minutes to write, a record part or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle
 * **Wire bounds:** TCP records at most 1 MiB + 4 KiB (`znfsd portmap`'s 64 KiB); UDP datagrams 65535 bytes, one call at a time per socket; AUTH_SYS machine names at most 255 bytes and 16 groups, AUTH_NONE bodies empty, credentials and verifiers 400 bytes, other flavors AUTH_TOOWEAK ([SECURITY.md](../SECURITY.md))
 * **Logs:** connections' and datagrams' warnings and closings, which strangers cause before any export check, each logged at most once a second, the next counting those left out
@@ -132,7 +132,7 @@ ID       UID | user name
 * **Limit:** over UDP, a source address can be forged, so what's keyed by address (mount records, quotas) holds only as far as the network stops spoofing, as for any NFS v3 server
 
 ## Daemon
-* **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0 once they've unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
+* **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0, `serve` once it has unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
 * **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; `serve` refusing root exits 2 too, without the synopsis
