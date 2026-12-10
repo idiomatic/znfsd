@@ -1,12 +1,12 @@
 # Development
 
-How to work on znfsd, for contributors and agents. [docs/reference.md](docs/reference.md) specifies what znfsd does, and [AGENTS.md](AGENTS.md) maps the docs for agents; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the mechanisms.
+How to work on znfsd, for contributors and agents: building and testing, the routine reviews and their findings, and plans not yet built. [docs/reference.md](docs/reference.md) specifies what znfsd does, and [AGENTS.md](AGENTS.md) maps the docs for agents; [README.md](README.md) explains it for users, and [ARCHITECTURE.md](ARCHITECTURE.md) describes the mechanisms.
 
 Everything [docs/reference.md](docs/reference.md) specifies is built. znfsd took its present design (one daemon user, UID lists, exports on the command line, nothing stored) at `60fb088`, on 2026-12-08; results from earlier commits below are marked *before `60fb088`*, and were of a root-run server with locking.
 
 ## Requirements
 
-* **Zig:** 0.17+ ([build.zig.zon](build.zig.zon) says 0.17.0 at least; CI pins 0.17.1)
+* **Zig:** 0.17.1 or later, CI's pin, as [AGENTS.md](AGENTS.md) says; [build.zig.zon](build.zig.zon)'s `minimum_zig_version` still says 0.17.0
 * **Host:** Linux or macOS
 * **Dependencies:** none outside the project
 
@@ -48,7 +48,7 @@ Security review, Interoperability, Performance baseline, Crash consistency, Fuzz
 
 ```sh
 zig build                 # zig-out/bin/znfsd
-zig build test            # unit, loopback, and process tests
+zig build test            # unit, loopback, process tests
 zig build process         # the process tests alone
 zig build process-build   # zig-out/bin/process-test
 zig build test -Dtest-filter=NAME   # tests naming NAME
@@ -67,8 +67,8 @@ zig fmt build.zig src test tools
 Cross-compile static Linux binaries for test machines:
 
 ```sh
-zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe \
-  --prefix /tmp/znfsd-linux
+zig build -Dtarget=aarch64-linux-musl \
+  -Doptimize=ReleaseSafe --prefix var/linux
 ```
 
 ## Fuzzing
@@ -170,11 +170,71 @@ From a Linux client, hold files open (`perf-client` or `exec 3<FILE`), restart `
 * **Locally:** `sh .github/dist.sh aarch64-macos -Dtarget=aarch64-macos.13.0` builds the host's archive into the ignored `dist/`.
 * **New Zig:** take [.github/zig.sh](.github/zig.sh)'s sums from `https://ziglang.org/download/index.json`, check each tarball's `.minisig` against the key on `https://ziglang.org/download/`, and set `ZIG_VERSION` in [ci.yml](.github/workflows/ci.yml).
 
-## Performance
+## Reviewing changes
+
+How a change is checked before it merges into `main`:
+
+* **Tests:** `zig build test` and `zig build check` pass; a change to what goes over the wire also passes [znfst](test/torture/README.md) against a znfsd of its own ([Test tiers](#test-tiers)), and one to mounting or the daemon, [`interop`](test/interop/README.md) in CI.
+* **Fixes:** each comes with a test that fails without it; a protocol-test finding's case leaves [known.zig](test/torture/known.zig) with its fix.
+* **Docs current:** the docs [AGENTS.md](AGENTS.md)'s Docs line lists change in the same commit, [CHANGELOG.md](CHANGELOG.md)'s Unreleased section included, and a new test cites the [docs/reference.md](docs/reference.md) line or RFC section it checks.
+* **Untrusted input:** a new parser of it gets a fuzz target in [fuzz.zig](src/libnfsd/fuzz.zig) and a row in [SECURITY.md](SECURITY.md); whatever a client can grow is bounded.
+* **Routines:** a change isn't held for them; each routine in [Routine](#routine) covers what changed since the commit it last looked at, its findings going under [Open](#open).
+
+## Open
+
+Findings not yet fixed or accepted, results that bear on them, and plans not yet built; each moves into the docs that specify znfsd when it's settled or built.
+
+### Findings
+
+A routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line in [docs/reference.md](docs/reference.md) ([AGENTS.md](AGENTS.md)'s Docs line lists what else each change keeps current); a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
+
+### Review findings
+
+From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line. None open.
+
+#### For the next security audit
+
+Raised by the review, inferred, and not yet assessed:
+
+* **`CAP_DAC_READ_SEARCH` bypasses read and search permission:** granted as the README's systemd unit does for handles, it lets READ, READDIR, LOOKUP, and READLINK reach files whose modes deny the daemon's user, while ACCESS still answers by mode, against [ARCHITECTURE.md](ARCHITECTURE.md) §8's "readers get only what modes allow"
+* **LOOKUP and READDIRPLUS reveal a nested export root's attributes** to hosts its rule doesn't admit ([nfs.zig:477](src/libnfsd/nfs.zig:477), [nfs.zig:621](src/libnfsd/nfs.zig:621)); the handle answers ACCES, but fileid, owner, mode, and times leak
+
+### Documentation audit findings
+
+From the documentation audit at `a911884` (2026-12-10); no doc disagrees with the code over intended behavior. Each leaves this list when settled.
+
+* **Low: unchecked copies:** [ARCHITECTURE.md](ARCHITECTURE.md) §14 lists the build's entry points and CI's steps, but no test checks it against `zig build -l` or [ci.yml](.github/workflows/ci.yml), as [layering.zig](src/layering.zig) checks the reference's Usage block against [usage.txt](src/znfsd/usage.txt); [README.md](README.md) no longer repeats that block, linking to it instead. Fix: extend [layering.zig](src/layering.zig) to §14's entry points
+* **Low: `znfsd` with no arguments prints help** ([cli.zig:62](src/znfsd/cli.zig:62)), which [docs/reference.md](docs/reference.md)'s Usage doesn't say
+* **Low: a docs reorganization in the first release's notes:** [CHANGELOG.md](CHANGELOG.md)'s Changed line about moving the spec into [docs/reference.md](docs/reference.md) isn't a change users notice; drop it
+
+### Traceability findings
+
+Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each leaves this list when the spec, a test, or the code settles it.
+
+* **Untested, worth a test:** znfst's `--target` without `--profile` and an XPASS failing the run; GIDs ignored by the UID lists; `serve` writing no file; two `serve`s at one portmapper, the second refused registration; `portmap`'s TCP limits
+* **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest, and macOS and Windows not since `60fb088`; Linux's kernel resolution under an ambient `CAP_DAC_READ_SEARCH` (at `9ce5d1f`, in a Fedora 45 VM); release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
+
+### API review findings
+
+From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:372) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
+
+* **High: Humboldt doesn't build against libnfsd:** [`Mount.init`](src/libnfsd/mount.zig:94) takes the `Files`, and Humboldt's `agent/nfs.zig` still calls `.init(gpa, n.table)` (checked with `zig build agent` there, which also fails on two zsmbd changes); it also uses `MapEntry`, `Ids`, `Table.maps`, and `Options.read_only`, which libnfsd doesn't have (its rules want `writers` and `readers`). Proposed: Humboldt's to fix, with nothing in libnfsd; libnfsd's own test of the guide stands in for an embedder to catch the next break.
+* **Low: `service.Config` and `server.ConnectionOptions` differ:** [`Config`](src/libnfsd/service.zig:28) copies `max_record`, `max_calls`, and `observer` but can't set the timeouts or `pool` that adopted connections can, and `serveUdp` takes an observer alone. Proposed: `Config.connections: server.ConnectionOptions` in their place (breaks znfsd's [daemon.zig](src/znfsd/daemon.zig) and [portmapper.zig](src/znfsd/portmapper.zig), not Humboldt).
+
+### Performance findings
+
+Found by the [Performance](#performance) baseline, *before `60fb088`*; each leaves this list when fixed or disproved.
+
+* **Reply buffers allocated per call:** each TCP call allocates its reply buffer and frees it when it ends, and large blocks are mapped afresh (musl's malloc maps blocks past about 128 KiB from the OS), so each 1 MiB READ faults in its pages anew. In-process 1 MiB READs on macOS (ReleaseFast) took 0.22 CPU seconds per GiB, and 0.12 with one reply buffer reused throughout, so reuse would halve that (measured in-process only, not over the network). It doesn't fit the pool simply: a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call will free, which a call waiting for room would wait on; it needs a cache the pool can reclaim from when a call waits.
+* **`nconnect=4` slower, inconsistently:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323), and the spot check at `4c9e0fc`, on libc's malloc, 28,255 against 34,141. Inferred: more threads allocating at once; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads, so they're unlikely.
+* **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled.
+* **1 MiB WRITEs slower than the kernel's:** from the Mac, 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. Candidates: the record buffer growing by doubling as bytes arrive (copying, and fresh pages from the allocator), and opening the file per call. It made macOS's client [limit](docs/reference.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). Linux clients wrote at 674–826 MiB/s in run A, so it shows mostly as latency.
+
+### Performance
 
 Every measurement here is *before `60fb088`*: znfsd ran as root, acting as each caller, with locking. znfsd runs as one user and switches no credentials per call (run B's randread profile spent 4.5% in `prepare_creds`) and serves with UID lists, so rerun the baseline before comparing. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
 
-### Baseline at `a9f47b2`
+#### Baseline at `a9f47b2`
 
 Two runs: A on 2026-11-30, and B on 2026-12-01, which filled A's gaps (profiles, ReleaseFast, more kernel comparisons, macOS).
 
@@ -237,7 +297,7 @@ Unmeasured, and why:
 * **ReleaseFast:** metadata work (untar, `find`, `rm`) and round trips
 * **The routine's other scope:** `rsync`, and latency by connection count past `nconnect=4`
 
-### Spot check at `4c9e0fc`
+#### Spot check at `4c9e0fc`
 
 On 2026-12-08, by the Zig tools, not a baseline: the prepared layers at 4096 MB, 4 vCPUs, the client `selinux=0`; znfsd ReleaseSafe, storage 4 GiB, default mounts (`wsize` 64 KiB by `wtpref`); each workload once and short, so only its order of magnitude counts:
 
@@ -257,7 +317,7 @@ On 2026-12-08, by the Zig tools, not a baseline: the prepared layers at 4096 MB,
 | `dirops 20` with `syncs 25` | 1.96 s; 122 syncs, 22 directories and 20 files synced, 20 creates, 21 mkdirs, 20 renames | |
 | Kernel nfsd, seq write 512 MiB | 639 MiB/s (`wsize` 1 MiB) | In range (B: 613, 853) |
 
-### macOS writes
+#### macOS writes
 
 Run B's macOS 27.2 client (`macos-27.2-quiet`, 4096 MB, .30) wrote slowly: `mount_nfs -o vers=3,tcp,rsize=1048576,wsize=1048576` is accepted (`nfsstat -m` shows `rsize=1048576,wsize=1048576,readahead=16,dsize=32768,rdirplus`; with only `vers=3,tcp`, it negotiates 32 KiB), and 64 MiB took 15.4 s (4.2 MiB/s), 875 MiB 150 s before a timeout stopped `dd`.
 
@@ -286,22 +346,13 @@ FSINFO's `wtpref` of 64 KiB (`wtmax` 1 MiB), measured on 2026-12-02 against `20b
 * **Linux** (Fedora 45, kernel 7.2.11, `selinux=0`), `dd conv=fsync`, alternating with a build without the change: unset `wsize` became 65536 (`/proc/mounts`), 692, 542, 579, 636, 661, and 656 MiB/s at 2.4–2.5 server CPU seconds each; without the change, 1 MiB, 582, 636, 632, 731, 759, and 636 MiB/s at 1.1–1.2; `wsize=1048576` with the change kept 1 MiB: 890, 716, and 806 MiB/s
 * **Windows 11** (`windows11-quiet`, 4096 MB, Client for NFS): `mount` showed `rsize=1048576, wsize=1048576` with and without the change; 1 GiB `Copy-Item`, warm, 11.1, 11.8, 10.1, and 9.1 s, against 11.6, 11.9, 11.5, and 7.3 s without
 
-## Performance findings
-
-Found by the [Performance](#performance) baseline, *before `60fb088`*; each leaves this list when fixed or disproved.
-
-* **Reply buffers allocated per call:** each TCP call allocates its reply buffer and frees it when it ends, and large blocks are mapped afresh (musl's malloc maps blocks past about 128 KiB from the OS), so each 1 MiB READ faults in its pages anew. In-process 1 MiB READs on macOS (ReleaseFast) took 0.22 CPU seconds per GiB, and 0.12 with one reply buffer reused throughout, so reuse would halve that (measured in-process only, not over the network). It doesn't fit the pool simply: a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call will free, which a call waiting for room would wait on; it needs a cache the pool can reclaim from when a call waits.
-* **`nconnect=4` slower, inconsistently:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323), and the spot check at `4c9e0fc`, on libc's malloc, 28,255 against 34,141. Inferred: more threads allocating at once; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads, so they're unlikely.
-* **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled.
-* **1 MiB WRITEs slower than the kernel's:** from the Mac, 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. Candidates: the record buffer growing by doubling as bytes arrive (copying, and fresh pages from the allocator), and opening the file per call. It made macOS's client [limit](docs/reference.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). Linux clients wrote at 674–826 MiB/s in run A, so it shows mostly as latency.
-
-## Crash consistency
+### Crash consistency
 
 A server crash must lose nothing a reply promised: directory changes, new files, SETATTR, FILE_SYNC writes, and COMMITted data on disk, and held handles resolving after the restart. znfsd stores nothing of its own, so only the file system's outcomes matter.
 
 **To do before the next audit:** build its tool, Zig guest tools in `tools/` as [tools/perf](tools/perf/README.md)'s are: a client that makes each kind of change (CREATE in each mode, MKDIR, SYMLINK, RENAME, REMOVE, LINK, SETATTR, FILE_SYNC WRITEs, UNSTABLE WRITEs then COMMIT), holds descriptors, and records each reply, a file written on the server and never synced as a control, then `echo b > /proc/sysrq-trigger` in the server right after the last reply; after the reboot, check each change on disk and reread the held descriptors through their handles, as an unprivileged `serve` with and without `CAP_DAC_READ_SEARCH`.
 
-### Audit at `84486ca`
+#### Audit at `84486ca`
 
 *Before `60fb088`*, on 2026-12-04, with tools since removed; the file-system outcomes still bear on the present design.
 
@@ -320,40 +371,7 @@ The same VM crash, rerun on 2026-12-08 at `4c9e0fc` with the client holding 700 
 
 Unverified: a host power loss (the host's cache under the VM's disk); macOS and Windows clients; ext4 or XFS under a VM crash; an unprivileged `serve`.
 
-## Review findings
-
-From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line. None open.
-
-### For the next security audit
-
-Raised by the review, inferred, and not yet assessed:
-
-* **`CAP_DAC_READ_SEARCH` bypasses read and search permission:** granted as the README's systemd unit does for handles, it lets READ, READDIR, LOOKUP, and READLINK reach files whose modes deny the daemon's user, while ACCESS still answers by mode, against [ARCHITECTURE.md](ARCHITECTURE.md) §8's "readers get only what modes allow"
-* **LOOKUP and READDIRPLUS reveal a nested export root's attributes** to hosts its rule doesn't admit ([nfs.zig:477](src/libnfsd/nfs.zig:477), [nfs.zig:621](src/libnfsd/nfs.zig:621)); the handle answers ACCES, but fileid, owner, mode, and times leak
-
-## Traceability findings
-
-Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each leaves this list when the spec, a test, or the code settles it.
-
-* **Untested, worth a test:** znfst's `--target` without `--profile` and an XPASS failing the run; GIDs ignored by the UID lists; `serve` writing no file; two `serve`s at one portmapper, the second refused registration; `portmap`'s TCP limits
-* **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest, and macOS and Windows not since `60fb088`; Linux's kernel resolution under an ambient `CAP_DAC_READ_SEARCH` (at `9ce5d1f`, in a Fedora 45 VM); release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
-
-## Documentation audit findings
-
-From the documentation audit at `a911884` (2026-12-10); no doc disagrees with the code over intended behavior. Each leaves this list when settled.
-
-* **Low: unchecked copies:** [README.md](README.md)'s usage block repeats [docs/reference.md](docs/reference.md)'s, and [ARCHITECTURE.md](ARCHITECTURE.md) §14 lists the build's entry points and CI's steps, but no test checks either against [usage.txt](src/znfsd/usage.txt), `zig build -l`, or [ci.yml](.github/workflows/ci.yml), as [layering.zig](src/layering.zig) checks the reference's. Fix: extend [layering.zig](src/layering.zig) to the README's block, and to §14's entry points
-* **Low: `znfsd` with no arguments prints help** ([cli.zig:62](src/znfsd/cli.zig:62)), which [docs/reference.md](docs/reference.md)'s Usage doesn't say
-* **Low: a docs reorganization in the first release's notes:** [CHANGELOG.md](CHANGELOG.md)'s Changed line about moving the spec into [docs/reference.md](docs/reference.md) isn't a change users notice; drop it
-
-## API review findings
-
-From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's agent (`agent/nfs.zig` and `agent/agent.zig` in Humboldt's repository, at its `1287404`), znfsd, and the tests; each leaves this list when settled. The [guide](src/libnfsd/README.md)'s names are held in place by a test in [root.zig](src/libnfsd/root.zig:372) ("everything the guide names exists, and the guide names nothing else"), whose minimal server compiles and runs as a test too.
-
-* **High: Humboldt doesn't build against libnfsd:** [`Mount.init`](src/libnfsd/mount.zig:94) takes the `Files`, and Humboldt's `agent/nfs.zig` still calls `.init(gpa, n.table)` (checked with `zig build agent` there, which also fails on two zsmbd changes); it also uses `MapEntry`, `Ids`, `Table.maps`, and `Options.read_only`, which libnfsd doesn't have (its rules want `writers` and `readers`). Proposed: Humboldt's to fix, with nothing in libnfsd; libnfsd's own test of the guide stands in for an embedder to catch the next break.
-* **Low: `service.Config` and `server.ConnectionOptions` differ:** [`Config`](src/libnfsd/service.zig:28) copies `max_record`, `max_calls`, and `observer` but can't set the timeouts or `pool` that adopted connections can, and `serveUdp` takes an observer alone. Proposed: `Config.connections: server.ConnectionOptions` in their place (breaks znfsd's [daemon.zig](src/znfsd/daemon.zig) and [portmapper.zig](src/znfsd/portmapper.zig), not Humboldt).
-
-## Opening by handle
+### Opening by handle
 
 Built, as [docs/reference.md](docs/reference.md) specifies: on Linux it needs `CAP_DAC_READ_SEARCH`, which `serve` uses when it has it (`--run-as` gives it up with root); a service manager grants it alone (systemd's `AmbientCapabilities=CAP_DAC_READ_SEARCH` with `User=`; [README.md](README.md) has the unit), and a `serve` started from a shell has none, finding files by last-known path only.
 
@@ -361,7 +379,7 @@ Built, as [docs/reference.md](docs/reference.md) specifies: on Linux it needs `C
 * **Verified on 2026-12-04**, *before `60fb088`*, in a Fedora 45 VM (kernel 7.2.11, 3072 MB) as root, exporting `/srv/crash` on its Btrfs root with a Btrfs subvolume and an ext4 loop mount inside: handles from an in-process libnfsd (MNT and LOOKUP, then GETATTR from a fresh process) resolved after a restart, and after a reboot that changed Btrfs's device numbers (38 to 37, the subvolume's 70 to 66) and the loop device (7:0 to 7:1), all but a file moved to another directory before the reboot (stale, as [docs/reference.md](docs/reference.md)'s `Limit:` says); and the kernel's NFS client (`vers=3,tcp`, over loopback, `--no-portmap`) reread four held files and a held directory after two SIGKILLs and restarts of znfsd with the caches dropped, with a held file renamed on the host, then its parent directory moved, while znfsd was down.
 * **Unverified:** removable media replugged under another device name (GPT ext4 and HFS+, on Linux and macOS); Linux `hfsplus` (whether its `f_fsid` follows the device number, it supports `name_to_handle_at`, and it reports birth times); XFS's `FS_IOC_GETFSUUID` (ext4 was tried); ZFS and F2FS.
 
-## Portmapper peer credentials
+### Portmapper peer credentials
 
 Deferred. A `serve` started as its user registers, with `rpcbind` or `znfsd portmap`, as `unknown`, so any local user can undo its registrations or take them first, a `Limit:` in [docs/reference.md](docs/reference.md); one started as root with `--run-as` registers from a reserved port before dropping root, so on Linux its are the superuser's, but that needs root at start. `znfsd portmap` on macOS also takes no caller for the superuser, as any user there can bind a reserved port on a wildcard address and call loopback from it (shown on macOS 27.2 as UID 502); Linux hosts with `net.ipv4.ip_unprivileged_port_start` below 1024 (container runtimes often set 0) are open the same way, undetected. Peer credentials would give each registration its user's UID, as `rpcbind`'s owner strings do, so only that user (or root) could undo it.
 
@@ -370,14 +388,14 @@ Deferred. A `serve` started as its user registers, with `rpcbind` or `znfsd port
 * **macOS's `rpcbind`:** it didn't answer a DUMP over `/var/run/portmap.socket` within 5 s (that socket is launchd's on-demand trigger), so whether it takes registrations over a Unix socket at all is unknown; `serve` would go on registering with it over loopback IP.
 * **Considered, stricter:** refusing SET and UNSET over loopback IP on macOS, taking them only over the Unix socket, as FreeBSD's `rpcbind` does without `-L`: stricter, but then every `serve` against `znfsd portmap` on macOS must use the socket, and older clients of the portmapper can't register.
 
-## Curated root
+### Curated root
 
 Deferred until before libnfsd's first tagged release. [root.zig](src/libnfsd/root.zig) exports every module whole, so `sys`'s file-system calls, `fh`'s handle layout, `files.Files`'s resolution methods, `quota.Held`, and every struct's working fields (`Pool.held`, `Mount.records`) are as reachable as `service.run`. Meanwhile the [guide](src/libnfsd/README.md) draws the line, and its test in [root.zig](src/libnfsd/root.zig:372) holds those names in place.
 
 * **Root:** re-exports only what the guide names, under the paths embedders use (Humboldt's included), so no embedder's imports change.
 * **Internal:** everything else moves under `libnfsd.internal`, for znfsd, the fuzz targets, and tests; znfsd's uses of it then show what else embedders may want.
 
-## File-system backends
+### File-system backends
 
 Deferred. File-system calls pass through one narrow layer, [sys.zig](src/libnfsd/sys.zig) (stat, safe open, the `*at` calls, directory reading, reads and writes, sync, and capacity), which is where a `libnfsd.Fs` interface would go, letting embedders serve synthesized file systems (in memory for tests, SQLite or object stores, generated content, overlays). `std.Io` isn't the place: libnfsd uses it only for networking, waiting, and concurrency, and its file model lacks owners, modes, inodes, links, devices, and file-system IDs.
 
@@ -386,6 +404,34 @@ Deferred. File-system calls pass through one narrow layer, [sys.zig](src/libnfsd
 * **Procedures:** NFS's procedures and MOUNT's root lookup move behind the interface; RPC and protocol logic stay as they are.
 * **In memory:** an in-memory backend comes with it, to prove the interface and speed up tests.
 
-## Findings
+## Not planned
 
-A routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line in [docs/reference.md](docs/reference.md) ([AGENTS.md](AGENTS.md)'s Docs line lists what else each change keeps current); a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
+Considered and declined, each with why; [CHANGELOG.md](CHANGELOG.md) says what replaces those earlier builds had.
+
+### NLM and NSM
+
+Network locks need a lock manager and a status monitor, and the monitor's state number and monitored hosts must outlive restarts, which earlier builds kept in a state file; znfsd stores nothing. Clients lock locally instead, and NFS v4, deferred ([docs/reference.md](docs/reference.md#status)), carries locking in its own protocol.
+
+### A config file and commands
+
+Exports are `serve`'s arguments and nothing is stored, so there's no config file, state file, control socket, or commands to edit them live. A restart costs clients only a pause, as handles survive it ([README.md](README.md#file-handles-and-restarts)).
+
+### Host-name matching
+
+Clients are CIDRs, addresses, or `*`. A caller has only an address, so matching a name would mean a reverse lookup, whose answer whoever controls that address's DNS zone sets (inferred); earlier builds refused host and `*.domain` clients for want of it, too.
+
+### crossmnt
+
+An export stays on the file system its root is on, as Linux's server does without `crossmnt`, so its fileids are plain inode numbers. A server reaching files by path can't show the directory beneath a mount point as Linux's does ([ARCHITECTURE.md](ARCHITECTURE.md) §5); exporting the inner file system gives clients the same reach, under its own rule.
+
+### Serving as root
+
+As root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; `serve` runs as the exports' owner, or drops root with `--run-as`. Prior art: Linux's server squashes root by default (`root_squash`).
+
+### MOUNT versions 1 and 2
+
+NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I); only macOS's `showmount` asks version 1 by default, and `-3` covers it.
+
+### Groups
+
+`--group` and `@GROUP` named a set of clients for several exports. With every export on one command line, repeating the CIDRs in each does the same, without names to check for being unknown or nested (inferred).

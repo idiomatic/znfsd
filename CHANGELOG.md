@@ -27,7 +27,7 @@ The first release.
 * SIGINT and SIGTERM stop the daemon after it unregisters, SIGHUP is ignored, and SIGINT ignored at start (a `&` job of a script) stays ignored, on Linux as on macOS; `--version`, `--help`, and exit statuses 0, 1, and 2
 * libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, registering with the portmapper as required, if one answers (`.optional`), or not at all, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`, which reports relative, non-canonical, and repeated rules; export options default to no writers and no readers, and UID lists take names only through the embedder's `exports.Uids.Names`
 * Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, with `SHA256SUMS` and build provenance
-* [README.md](README.md) with a systemd unit and a launchd property list, the [reference](docs/reference.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md), and the [specifications](docs/specifications/README.md) relied on
+* [README.md](README.md) with everyday tasks, a systemd unit, an OpenRC script, and a launchd property list, the [reference](docs/reference.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md), and the [specifications](docs/specifications/README.md) relied on
 * Tests: unit and loopback tests, fuzz targets for every parser of untrusted input, [`znfst`](test/torture/README.md)'s protocol cases, [process tests](test/process/README.md) of the built daemon, and [`interop`](test/interop/README.md) with Linux's NFS client, all in CI
 
 ### Changed
@@ -53,3 +53,25 @@ For those who ran an earlier, untagged build:
 * MOUNT versions 1 and 2, which answer PROG_MISMATCH; on macOS, `showmount -3`
 * Crossing mount points: an export covers the file system its root is on, as Linux's server does without `crossmnt`, listing a file system mounted inside it (a bind mount or Btrfs subvolume included) but refusing it, ACCES, unless it's exported too; fileids are plain inode numbers
 * libnfsd's `nlm`, `nsm`, `locks`, and `callback` modules; `exports.Map`, `MapEntry`, `Maps`, `Squash`, `Ids`, and `Groups`, `Table.maps`, `Table.groups`, `Client.needsName`, `Options.read_only`, and `Problem.Place` (`Problem.at` and `Problem.first` are rule indexes); `Mount.snapshot`; `Files.pathOf`; `quota.Tally` and `Limits.admits` (`Limits.admitsHeld` remains); `Volumes.idOfDev`, `Volumes.candidates`, `sys.mountPoints`, and `sys.unescapeMountPoint`; and the helpers in `sys`, `nfs`, and `files` for acting as callers, which the guide never named; `Table.match` and `Table.admits` take no caller's name
+
+### Converting from earlier builds
+
+znfsd now reads no config or state file and has no control socket: each export is an argument to `serve`, and changing one means restarting it, which costs clients a pause, not a remount. Each `export PATH CLIENT [OPTION ...]` line of the old config file becomes one argument, `PATH:OPTIONS:CLIENT`; quote any holding `*`. Then:
+
+| Earlier builds | Now |
+| --- | --- |
+| `export add`, `set`, and `del`, and hand edits of the config file | `serve`'s arguments, and a restart |
+| `--config`, `--state`, and `--socket` | Nothing; delete the old files |
+| `rw`, the default, acting as each caller | `writers=` listing the UIDs that may write, or `*` for all; by default only `serve`'s user writes |
+| `ro` | `writers=` empty, and `readers=` listing the UIDs that may read, or `*` for all; by default no one else reads |
+| `squash=root`, `all`, or `none` | Nothing: every access is `serve`'s user's; list UID 0 to let a client's root in |
+| `map=MAP`, `--map`, and `map` commands | `writers=` and `readers=`, whose user names are looked up on the server |
+| `--group`, `@GROUP` clients, and `group` commands | The group's CIDRs, repeated in each export |
+| Host and `*.domain` clients | CIDRs or addresses |
+| `znfsd --run-as USER serve`, and `serve` as root | `znfsd serve --run-as USER`, or `serve` started as the exports' owner; it won't serve as root |
+| NLM and NSM, `--lock-port`, `--stat-port`, and `lock` commands | Mounts with local locks: `local_lock=all` or `nolock` (Linux), `locallocks` (macOS), `-o nolock` (Windows) |
+| `mount list` and `mount del` | `showmount -a` lists this run's mounts; a restart forgets them |
+| `stop` | SIGINT or SIGTERM |
+| `activity` | Nothing; `serve` logs to stderr |
+| MOUNT versions 1 and 2 | Version 3; on macOS, `showmount -3` |
+| crossmnt | Each file system inside an export, exported too |

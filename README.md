@@ -1,5 +1,7 @@
 # znfsd
 
+[![CI](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml/badge.svg)](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml)
+
 znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. It's a single process, run as one user. It serves NFS and mountd for the directories named on its command line and registers them with the host's portmapper, if it has one. On hosts without a portmapper, `znfsd portmap` runs one.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
@@ -10,7 +12,7 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[docs/reference.md](docs/reference.md) is the complete reference, and this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works inside. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
+[docs/reference.md](docs/reference.md) is the complete reference, and this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works inside, [SECURITY.md](SECURITY.md) what it trusts, and [DEVELOPMENT.md](DEVELOPMENT.md) how to build, test, and work on it. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
 
 ## What it is
 
@@ -20,30 +22,17 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 * **Nothing stored:** there's no config file, state, or socket. Exports are given on the command line, and changing them means restarting znfsd.
 * **Not for:** home directories, or any tree owned by several users. Every file is served as one user's, so client users can't be kept out of each other's files. See [Access](#access).
 
-## Installing
-
-There's no release yet. Each [release](https://github.com/idiomatic/znfsd/releases) will have an archive per platform, named `znfsd-VERSION-PLATFORM.tar.gz`:
-
-| Platform | Runs on |
-| --- | --- |
-| `x86_64-linux-musl`, `aarch64-linux-musl` | any Linux (static) |
-| `x86_64-linux-gnu`, `aarch64-linux-gnu` | glibc 2.34 or later, whose malloc is faster under load |
-| `x86_64-macos`, `aarch64-macos` | macOS 13 or later |
-
-Each archive holds `bin/znfsd`, this README, the [license](LICENSE), and the [changelog](CHANGELOG.md). Check it against the release's `SHA256SUMS`, or check its build provenance with the GitHub CLI, then install it:
-
-```sh
-sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify znfsd-VERSION-aarch64-linux-musl.tar.gz --repo idiomatic/znfsd
-tar -xzf znfsd-VERSION-aarch64-linux-musl.tar.gz
-sudo install znfsd-VERSION-aarch64-linux-musl/bin/znfsd /usr/local/bin/
-```
-
-To build it from source with [Zig](https://ziglang.org/download/) 0.17, run `zig build -Doptimize=ReleaseSafe`. The binary is `zig-out/bin/znfsd`.
-
 ## Quick start
 
-Run these as yourself. To share a directory with your own UID on every client, for as long as the command runs:
+**1. Get znfsd.** There's no release yet, so [build it from source](#build-from-source). Once there is, download the archive for your system from the [releases page](https://github.com/idiomatic/znfsd/releases) (see [Which archive](#which-archive)), then install the program:
+
+```sh
+tar -xzf znfsd-VERSION-PLATFORM.tar.gz
+sudo install znfsd-VERSION-PLATFORM/bin/znfsd \
+  /usr/local/bin/
+```
+
+**2. Share a folder.** Run these as yourself. To share a directory with your own UID on every client, for as long as the command runs:
 
 ```sh
 znfsd serve ~/media
@@ -60,30 +49,71 @@ By default, an export is yours alone: your UID writes, and no one else reads. A 
 To let the users `art` and `hal` write, let everyone on `10.0.0.0/8` read, and keep everyone else out:
 
 ```sh
-znfsd serve ~/projects:writers=art+hal,readers=*:10.0.0.0/8
+znfsd serve \
+  ~/projects:"writers=art+hal,readers=*:10.0.0.0/8"
 ```
 
-The full usage, which `znfsd --help` also prints:
+**3. Connect** from another machine, as [Everyday tasks](#everyday-tasks) shows for each client.
 
-```
-znfsd --version | --help
-znfsd [--bind ADDR ...]
-    serve [--nfs-port PORT] [--mount-port PORT] [--no-portmap]
-          [--run-as USER]
-          [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
-    portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
-    help
+`znfsd help` (or `--help`) prints the full usage; the [reference](docs/reference.md#usage) has the same text.
 
-CLIENT   CIDR | *                            # an address: a /32 or /128
-OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
-         readers=[ID[+ID ...]|*]             # default: none, save writers
-ID       UID | user name
-```
-
-* **Foreground:** znfsd logs to stderr and runs until SIGINT or SIGTERM, then unregisters and exits 0. It ignores SIGHUP.
+* **Foreground:** znfsd logs to stderr and runs until it's stopped ([Stopping](#stopping)). To start it at boot, see [Run it as a service](#run-it-as-a-service).
 * **Addresses:** it listens on every address (`0.0.0.0` and `::`). Give `--bind` once per address to listen on only some.
 * **Ports:** NFS is on 2049 and mount on 20048, over both TCP and UDP. Change them with `--nfs-port` and `--mount-port`.
 * **Exit status:** 0 on success, 1 on a failure such as a port already taken, and 2 on a usage error or a bad argument, such as a user name no user has.
+
+## Everyday tasks
+
+Exports live on `serve`'s command line, so a change is a restart with new arguments: stop `serve` ([Stopping](#stopping)) and start it again. Clients pause meanwhile and carry on, without remounting ([File handles and restarts](#file-handles-and-restarts)). Quote any argument holding `*`, lest the shell expand it.
+
+**Share a folder** with yourself, on every client that sends your UID:
+
+```sh
+znfsd serve ~/media
+```
+
+**Add a writer:** a `writers=` list replaces the default, so name yourself too (here as `art`, adding `hal`):
+
+```sh
+znfsd serve ~/projects:writers=art+hal
+```
+
+**Read-only for everyone:** no writers, and every UID a reader:
+
+```sh
+znfsd serve ~/media:"writers=,readers=*"
+```
+
+**Mount from macOS,** with the host `hal` sharing `/Users/art/projects`:
+
+```sh
+sudo mount -t nfs \
+  -o vers=3,locallocks,rsize=1048576,wsize=65536 \
+  hal:/Users/art/projects /Volumes/projects
+```
+
+**Mount from Linux,** with `hal` sharing `/home/art/projects`:
+
+```sh
+sudo mount -t nfs -o vers=3,local_lock=all \
+  hal:/home/art/projects /mnt/projects
+```
+
+**Mount from Windows,** with the Client for NFS feature installed, once the export lists UID 4294967294 ([Mounting](#mounting)):
+
+```bat
+mount -o anon,nolock \\hal\home\art\projects P:
+```
+
+**Run a second instance,** on ports of its own and unregistered ([Several instances](#several-instances)), and mount it naming them:
+
+```sh
+znfsd serve --no-portmap --nfs-port 12049 \
+  --mount-port 12048 ~/scratch
+sudo mount -t nfs \
+  -o vers=3,port=12049,mountport=12048,local_lock=all \
+  perihelion:/home/hal/scratch /mnt/scratch
+```
 
 ## Access
 
@@ -117,9 +147,10 @@ UID lists trust what the client says. Any host a rule admits can claim any UID, 
 An export is `PATH[:OPTIONS[:CLIENTS]]`. Options and clients are comma-separated, and clients default to `*`. Clients come last so that IPv6 addresses need no escaping; only a `:` in the path needs `\:`. A path that doesn't exist exits 2. Give several exports, or several rules for one path, at once:
 
 ```sh
-znfsd serve ~/projects:writers=501:10.1.0.0/16,fd00:1::/64 \
-            ~/projects:readers=501:10.9.0.0/16 \
-            ~/media
+znfsd serve \
+  ~/projects:writers=501:10.1.0.0/16,fd00:1::/64 \
+  ~/projects:readers=501:10.9.0.0/16 \
+  ~/media
 ```
 
 * **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. To give several exports the same clients, repeat the list in each.
@@ -140,37 +171,20 @@ Exports can nest. A file belongs to the deepest export holding it, so `~/project
 
 ## Mounting
 
-Mount without network locks, or the first `flock` or `fcntl` lock will hang or fail. On the host `hal`, sharing `/Users/art/projects` (macOS) or `/home/art/projects` (Linux):
-
-macOS:
-
-```sh
-sudo mount -t nfs -o vers=3,locallocks,rsize=1048576,wsize=65536 \
-    hal:/Users/art/projects /Volumes/projects
-```
-
-Linux:
-
-```sh
-sudo mount -t nfs -o vers=3,local_lock=all hal:/home/art/projects /mnt/projects
-```
-
-Windows, with the Client for NFS feature installed:
-
-```bat
-mount -o anon,nolock \\hal\home\art\projects P:
-```
+Mount without network locks, as the commands in [Everyday tasks](#everyday-tasks) do, or the first `flock` or `fcntl` lock will hang or fail.
 
 * **macOS sizes:** without `rsize` and `wsize`, macOS reads and writes 32 KiB at a time. Reads go fastest at 1 MiB. Writes past 128 KiB stall in macOS's own client against any server, as it runs out of network buffers. At 64 KiB, which znfsd advertises as its preferred write size, writes run hundreds of MiB/s. `nfsstat -m` shows the sizes in use.
 * **Linux sizes:** Linux writes 64 KiB at a time unless told otherwise. `wsize=1048576` is as fast and uses about half the server's CPU.
 * **Linux locks:** `nolock` keeps locks local, as `local_lock=all` does.
 * **Windows UID:** `-o anon` sends UID 4294967294, which no default admits, so list that UID in `readers` or `writers` to admit Windows clients (on macOS, that's `nobody`'s UID too). Windows writes 1 MiB at a time.
 
-## Running as a service
+## Run it as a service
 
-znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`; it won't serve as root ([Access](#access)).
+znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`; it won't serve as root ([Access](#access)). Each example serves as `art`.
 
-systemd, as `/etc/systemd/system/znfsd.service`:
+### systemd
+
+Save this as `/etc/systemd/system/znfsd.service`:
 
 ```ini
 [Unit]
@@ -180,8 +194,10 @@ After=network-online.target rpcbind.service
 
 [Service]
 User=art
-ExecStart=/usr/local/bin/znfsd serve /home/art/projects:writers=art+hal:10.0.0.0/8
-# Optional: finds files by handle after a restart or a rename on the host.
+ExecStart=/usr/local/bin/znfsd serve \
+  /home/art/projects:writers=art+hal:10.0.0.0/8
+# Optional: finds files by handle after a restart
+# or a rename on the host.
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 Restart=on-failure
 
@@ -191,44 +207,129 @@ WantedBy=multi-user.target
 
 `AmbientCapabilities=CAP_DAC_READ_SEARCH` gives znfsd only that capability, which it uses to find files by their kernel handles (see [File handles and restarts](#file-handles-and-restarts)). Enable the unit with `sudo systemctl enable --now znfsd`. znfsd's log, including the rules it logs at start, is in `journalctl -u znfsd`.
 
-Where the service manager can't set the user, start znfsd as root with `--run-as`, as `ExecStart=/usr/local/bin/znfsd serve --run-as art ...` with no `User=`. Its registrations with `rpcbind` are then root's, which other local users can't undo, but it gives up every capability with root, `CAP_DAC_READ_SEARCH` included.
+Where the service manager can't set the user, start znfsd as root with `--run-as`, with this `[Service]` section instead, with no `User=`. Its registrations with `rpcbind` are then root's, which other local users can't undo, but it gives up every capability with root, `CAP_DAC_READ_SEARCH` included:
 
-launchd, as `/Library/LaunchDaemons/com.example.znfsd.plist`:
+```ini
+[Service]
+ExecStart=/usr/local/bin/znfsd serve --run-as art \
+  /home/art/projects:writers=art+hal:10.0.0.0/8
+Restart=on-failure
+```
+
+### OpenRC (Alpine)
+
+Save this as `/etc/init.d/znfsd`, mode 755. It starts znfsd as root, which then runs as `art`, and logs to syslog:
+
+```sh
+#!/sbin/openrc-run
+description="znfsd NFS v3 server"
+supervisor=supervise-daemon
+command=/usr/local/bin/znfsd
+command_args="serve --run-as art
+  /home/art/projects:writers=art+hal:10.0.0.0/8"
+error_logger="logger -t znfsd"
+
+depend() {
+	want rpcbind
+	after firewall
+}
+```
+
+Or start it as `art` from the first, with only the capability that finds files by handle (optional, as in the systemd unit), with these lines in place of `command_args`:
+
+```sh
+command_args="serve
+  /home/art/projects:writers=art+hal:10.0.0.0/8"
+command_user=art
+capabilities="^cap_dac_read_search"
+```
+
+Then start it, now and at boot:
+
+```bash
+rc-update add znfsd default
+rc-service znfsd start
+```
+
+`want rpcbind` starts Alpine's `rpcbind` first where it's installed (`apk add rpcbind`); without one, see [Hosts without a portmapper](#hosts-without-a-portmapper).
+
+### launchd (macOS)
+
+Save this as `/Library/LaunchDaemons/com.example.znfsd.plist`, owned by root, mode 644:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>com.example.znfsd</string>
-    <key>UserName</key>
-    <string>art</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/local/bin/znfsd</string>
-        <string>serve</string>
-        <string>/Users/art/projects:writers=art:10.0.0.0/8</string>
-    </array>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardErrorPath</key>
-    <string>/Users/art/Library/Logs/znfsd.log</string>
+  <key>Label</key>
+  <string>com.example.znfsd</string>
+  <key>UserName</key>
+  <string>art</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/znfsd</string>
+    <string>serve</string>
+    <string>/Users/art/share:writers=art:10.0.0.0/8</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/Users/art/Library/Logs/znfsd.log</string>
 </dict>
 </plist>
 ```
 
-Load it with `sudo launchctl bootstrap system /Library/LaunchDaemons/com.example.znfsd.plist`. macOS asks before a process reads `~/Documents`, `~/Desktop`, `~/Downloads`, or external volumes, and a launch daemon can't answer. Export elsewhere, or grant `znfsd` Full Disk Access in System Settings.
+Load it with:
+
+```bash
+sudo launchctl bootstrap system \
+  /Library/LaunchDaemons/com.example.znfsd.plist
+```
+
+**Folders macOS guards:** macOS asks before a process reads `~/Documents`, `~/Desktop`, `~/Downloads`, or external volumes, and a launch daemon can't answer. Export elsewhere, or grant `znfsd` Full Disk Access in System Settings.
+
+### Other systems
+
+Start `znfsd serve` from whatever starts programs at boot, as the exports' owner, or as root with `--run-as USER`. It needs no privilege, as its ports are above 1024; it runs in the foreground, logs to stderr, and stops on SIGTERM ([Stopping](#stopping)).
+
+## Which archive
+
+Each [release](https://github.com/idiomatic/znfsd/releases) will have an archive per platform, named `znfsd-VERSION-PLATFORM.tar.gz`:
+
+| PLATFORM | Runs on |
+| --- | --- |
+| `x86_64-linux-musl`, `aarch64-linux-musl` | any Linux (static) |
+| `x86_64-linux-gnu`, `aarch64-linux-gnu` | glibc 2.34 or later, whose malloc is faster under load |
+| `x86_64-macos`, `aarch64-macos` | macOS 13 or later |
+
+Each archive holds `bin/znfsd`, this README, the [license](LICENSE), and the [changelog](CHANGELOG.md). Check it against the release's `SHA256SUMS`, or check its build provenance with the GitHub CLI, then install it:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify \
+  znfsd-VERSION-aarch64-linux-musl.tar.gz \
+  --repo idiomatic/znfsd
+tar -xzf znfsd-VERSION-aarch64-linux-musl.tar.gz
+sudo install \
+  znfsd-VERSION-aarch64-linux-musl/bin/znfsd \
+  /usr/local/bin/
+```
+
+### Build from source
+
+With [Zig](https://ziglang.org/download/) 0.17.1 or later, and nothing else:
+
+```sh
+zig build -Doptimize=ReleaseSafe
+```
+
+The binary is `zig-out/bin/znfsd`.
 
 ## Several instances
 
-Each user may run a `serve` of their own, on ports of their own. A portmapper holds one port per program, so only one `serve` per host can register. The others run with `--no-portmap`, and their clients name the ports:
-
-```sh
-znfsd serve --no-portmap --nfs-port 12049 --mount-port 12048 ~/scratch
-sudo mount -t nfs -o vers=3,port=12049,mountport=12048,local_lock=all \
-    perihelion:/home/hal/scratch /mnt/scratch
-```
+Each user may run a `serve` of their own, on ports of their own. A portmapper holds one port per program, so only one `serve` per host can register. The others run with `--no-portmap`, and their clients name the ports, as in [Everyday tasks](#everyday-tasks).
 
 Windows clients can't name ports, so they reach only the registered instance.
 
@@ -268,6 +369,10 @@ Clients pause while znfsd is down and carry on once it's back, so restarting to 
 * **Writes:** writes reach storage before the reply, except those a client sends as unstable, which reach it at the client's next COMMIT (on `fsync` or close). If znfsd restarts in between, clients notice and send those writes again.
 * **Changes to names:** creating, removing, renaming, linking, and changing attributes reach storage before the reply, so a crash loses nothing a client was told of.
 * **Mount records:** `showmount -a` shows only mounts since znfsd started. No client relies on them.
+
+## Stopping
+
+Ctrl-C (SIGINT) or SIGTERM stops `serve`: it unregisters from the portmapper and exits 0. It ignores SIGHUP. Started in the background by a script, which starts it with SIGINT ignored, it keeps ignoring SIGINT, so use SIGTERM. `znfsd portmap` stops the same way. Clients pause while znfsd is down and carry on once it's back ([File handles and restarts](#file-handles-and-restarts)).
 
 ## Limits worth knowing
 
