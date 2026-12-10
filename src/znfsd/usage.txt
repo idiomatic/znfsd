@@ -9,4 +9,5 @@ znfsd [--bind ADDR ...]
 CLIENT   CIDR | *                            # an address: a /32 or /128
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
+         setid                               # keep set-ID mode bits
 ID       UID | user name

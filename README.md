@@ -130,6 +130,7 @@ Each export rule says what a client may do, by the UID the client sends (AUTH_SY
 * **Values:** IDs joined by `+`, `*` for every UID (alone or among IDs: `*+501` is every UID too), or nothing for no one, so `writers=,readers=*` makes an export read-only to all. Given twice, a list adds the second to the first: `writers=501,writers=502` lets both write.
 * **IDs:** an ID of digits only is a UID; anything else is a user name, looked up once, at start, in the server's user database (macOS's Directory Services, Linux's NSS, or `/etc/passwd` alone in the static musl builds) and taken as that user's UID. A name no user has exits 2, naming it. A name means the same user on clients only where they share the server's UIDs.
 * **UID 0:** an ordinary UID. List it to let a client's root in.
+* **`setid`:** keeps the set-UID and set-GID bits in modes clients set. Without it they're cleared, as a set-UID program a writer made would run as znfsd's user, and a set-GID one in its groups; on Linux, a directory then can't be made to pass its group on.
 * **GIDs:** ignored.
 * **AUTH_NONE:** a client sending no credentials counts as UID 65534 (`nobody` on Linux), as with Linux's server, so list 65534, or `*`, to admit it. Other kinds of credentials, such as Kerberos, are refused.
 

@@ -77,14 +77,18 @@ pub const Options = struct {
     /// default, and a repeat adds to it, as repeating a list lifts more
     /// restrictions rather than undoing the earlier.
     given: struct { writers: bool = false, readers: bool = false } = .{},
+    /// Whether modes clients set keep set-UID and set-GID (`setid`).
+    setid: bool = false,
 
     pub const ParseError = error{UnknownOption} || Uids.ParseError;
 
-    /// Applies one `OPTION` word (`writers=...`, `readers=...`), lists in
-    /// `arena`, names looked up in `names` (`Uids.parse`); a list given
-    /// before is added to (`*` making it all, nothing adding nothing).
+    /// Applies one `OPTION` word (`writers=...`, `readers=...`, `setid`),
+    /// lists in `arena`, names looked up in `names` (`Uids.parse`); a list
+    /// given before is added to (`*` making it all, nothing adding nothing).
     pub fn apply(o: *Options, arena: std.mem.Allocator, word: []const u8, names: ?Uids.Names) (ParseError || std.mem.Allocator.Error)!void {
-        if (std.mem.startsWith(u8, word, "writers=")) {
+        if (std.mem.eql(u8, word, "setid")) {
+            o.setid = true;
+        } else if (std.mem.startsWith(u8, word, "writers=")) {
             try give(arena, &o.writers, &o.given.writers, try .parse(arena, word["writers=".len..], names));
         } else if (std.mem.startsWith(u8, word, "readers=")) {
             try give(arena, &o.readers, &o.given.readers, try .parse(arena, word["readers=".len..], names));
@@ -111,6 +115,12 @@ pub const Options = struct {
 
     pub fn mayWrite(o: Options, uid: u32) bool {
         return o.writers.has(uid);
+    }
+
+    /// The permission bits of a mode a client sets: set-UID and set-GID
+    /// cleared unless `setid`, the sticky bit kept.
+    pub fn clientMode(o: Options, mode: u32) u32 {
+        return mode & @as(u32, if (o.setid) 0o7777 else 0o1777);
     }
 };
 

@@ -24,7 +24,7 @@ fn report(w: *Io.Writer, text: []const u8, err: Error, context: *const Context) 
     try w.print("znfsd: {s}: ", .{text});
     try switch (err) {
         error.NoPath => w.writeAll("no PATH before the first `:` (escape a `:` in PATH as `\\:`)"),
-        error.UnknownOption => w.writeAll("an option isn't writers=[ID[+ID ...]|*] or readers=[ID[+ID ...]|*]"),
+        error.UnknownOption => w.writeAll("an option isn't writers=[ID[+ID ...]|*], readers=[ID[+ID ...]|*], or setid"),
         error.BadUids => w.writeAll("a UID list isn't IDs (UIDs or user names) joined by `+`, `*`, or nothing"),
         error.UnknownUser => w.print("no user is named {s}", .{context.missing}),
         error.BadClient => w.writeAll("a client isn't a CIDR, an address, or *"),
@@ -160,16 +160,17 @@ pub fn table(
 }
 
 /// Writes each rule of `t` as resolved, `znfsd: PATH CLIENT: writers
-/// LIST; readers LIST`, each UID beside its name in `db` where it has
-/// one, so neither a default nor a name surprises; a rule letting every
-/// host write (`*` with writers) is followed by a warning, as any host
-/// can claim a writer's UID.
+/// LIST; readers LIST`, then `; setid` if given, each UID beside its name
+/// in `db` where it has one, so neither a default nor a name surprises; a
+/// rule letting every host write (`*` with writers) is followed by a
+/// warning, as any host can claim a writer's UID.
 pub fn writeRules(w: *Io.Writer, t: *const exports.Table, db: users.Database) Io.Writer.Error!void {
     for (t.rules) |r| {
         try w.print("znfsd: {s} {f}: writers ", .{ r.path, r.client });
         try writeUids(w, r.options.writers, db);
         try w.writeAll("; readers ");
         try writeUids(w, r.options.readers, db);
+        if (r.options.setid) try w.writeAll("; setid");
         try w.writeByte('\n');
         if (r.client == .any and hasWriters(r.options.writers)) {
             try w.print("znfsd: warning: {s}: every host may write as a writer's UID; give its clients as CIDRs or addresses\n", .{r.path});
@@ -267,7 +268,7 @@ test "exports: path only, options, clients, and escapes" {
     }
 }
 
-test "options: writers and readers only, as IDs joined by +, *, or nothing" {
+test "options: writers and readers, as IDs joined by +, *, or nothing, and setid" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -290,6 +291,11 @@ test "options: writers and readers only, as IDs joined by +, *, or nothing" {
     // (docs/reference.md, Identity and access, UID lists).
     const o = (try parseExport(arena, "/srv:readers=1,readers=2", &c)).options;
     try testing.expectEqualSlices(u32, &.{ 1, 2 }, o.readers.list);
+    // `setid` alone, off unless given
+    // (docs/reference.md, Identity and access, Set-ID bits).
+    try testing.expect(!o.setid);
+    try testing.expect((try parseExport(arena, "/srv:setid", &c)).options.setid);
+    try testing.expectError(error.UnknownOption, parseExport(arena, "/srv:setid=1", &c));
 }
 
 test "options: user names, looked up as their UIDs; digits a UID; an unknown name named" {
@@ -343,7 +349,7 @@ test "the table: canonical paths, and every bad argument named" {
         \\znfsd: {s}: a second rule for {s} 10.0.0.1; the first is in {s}
         \\znfsd: {s}: {s} can't be reached: NOENT
         \\znfsd: {s}: a client isn't a CIDR, an address, or *
-        \\znfsd: /srv:ro: an option isn't writers=[ID[+ID ...]|*] or readers=[ID[+ID ...]|*]
+        \\znfsd: /srv:ro: an option isn't writers=[ID[+ID ...]|*], readers=[ID[+ID ...]|*], or setid
         \\znfsd: {s}: no user is named skynet
         \\
     , .{ again, dir, first, missing, missing, host, no_user }), out.written());
@@ -373,7 +379,7 @@ test "each rule logged as resolved: defaults, names beside UIDs, all, and none" 
     var c = TestDb.context(501);
     const args = [_][]const u8{
         try std.fmt.allocPrint(arena, "{s}::10.0.0.1/8", .{dir}),
-        try std.fmt.allocPrint(arena, "{s}:writers=hal+7,readers=*:fd00::/8", .{dir}),
+        try std.fmt.allocPrint(arena, "{s}:writers=hal+7,setid,readers=*:fd00::/8", .{dir}),
         try std.fmt.allocPrint(arena, "{s}:writers=", .{dir}),
     };
     const t = (try table(arena, &args, &c, &out.writer)).?;
@@ -381,7 +387,7 @@ test "each rule logged as resolved: defaults, names beside UIDs, all, and none" 
     try writeRules(&out.writer, t, c.db);
     try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
         \\znfsd: {0s} 10.0.0.0/8: writers 501 (art); readers none
-        \\znfsd: {0s} fd00::/8: writers 1000 (hal), 7; readers all
+        \\znfsd: {0s} fd00::/8: writers 1000 (hal), 7; readers all; setid
         \\znfsd: {0s} *: writers none; readers none
         \\
     , .{dir}), out.written());

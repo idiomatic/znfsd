@@ -892,7 +892,7 @@ const Request = struct {
             if (e != .SUCCESS) return .fromErrno(e);
         }
         if (s.mode) |mode| if (kind != .lnk) {
-            const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, f.handle.inode, mode & 0o7777);
+            const e = try sys.chmodInOrdered(r.ctx.io, parent.fd, parent.name, f.handle.inode, f.match.rule.options.clientMode(mode));
             if (e != .SUCCESS) return .fromErrno(e);
         };
         if (s.atime != .omit or s.mtime != .omit) {
@@ -1042,6 +1042,11 @@ const Request = struct {
             return if (sys.fstat(w.fd, &a) == .SUCCESS) a else null;
         }
 
+        /// The mode a client sent, as its rule lets it be set.
+        fn clientMode(w: *const Where, mode: u32) u32 {
+            return w.dir.match.rule.options.clientMode(mode);
+        }
+
         fn path(w: *const Where, buf: *[sys.max_path + 1]u8) ?[:0]const u8 {
             return join(buf, w.dir.path, w.name);
         }
@@ -1091,10 +1096,11 @@ const Request = struct {
         return .{ .ok = w.* };
     }
 
-    /// Sets any mode asked for exactly, without the umask. A new entry
-    /// belongs to the daemon's user, whatever owner was asked for.
+    /// Sets any mode asked for exactly, without the umask, less what the
+    /// rule clears (`clientMode`). A new entry belongs to the daemon's
+    /// user, whatever owner was asked for.
     fn settle(w: *const Where, s: Sattr, kind: Ftype) sys.E {
-        if (s.mode) |mode| if (kind != .lnk) return sys.chmodIn(w.fd, w.name, mode & 0o7777);
+        if (s.mode) |mode| if (kind != .lnk) return sys.chmodIn(w.fd, w.name, w.clientMode(mode));
         return .SUCCESS;
     }
 
@@ -1172,7 +1178,7 @@ const Request = struct {
     /// its directory.
     fn createNew(w: *const Where, s: Sattr) sys.E {
         var fd: sys.Fd = undefined;
-        var e = sys.createIn(w.fd, w.name, s.mode orelse 0o600, &fd);
+        var e = sys.createIn(w.fd, w.name, if (s.mode) |m| w.clientMode(m) else 0o600, &fd);
         if (e != .SUCCESS) return e;
         e = settleFile(w, fd, s);
         if (e == .SUCCESS) e = syncChange(fd);
@@ -1227,7 +1233,7 @@ const Request = struct {
         defer w.close();
         // Made readable by its owner (the daemon) until `settle` sets the
         // mode asked for, so it opens to be flushed whatever that mode is.
-        var e = sys.mkdirIn(w.fd, w.name, if (s.mode) |m| m | 0o700 else 0o755);
+        var e = sys.mkdirIn(w.fd, w.name, if (s.mode) |m| w.clientMode(m) | 0o700 else 0o755);
         if (e != .SUCCESS) return r.made(&w, e);
         var fd: sys.Fd = undefined;
         e = sys.openDirIn(w.fd, w.name, &fd);
@@ -1297,7 +1303,7 @@ const Request = struct {
             .fifo => posix.S.IFIFO,
             .reg, .dir, .lnk => unreachable,
         };
-        var e = sys.mknodIn(w.fd, w.name, format | ((s.mode orelse 0o644) & 0o7777), sys.makeDev(major, minor));
+        var e = sys.mknodIn(w.fd, w.name, format | w.clientMode(s.mode orelse 0o644), sys.makeDev(major, minor));
         if (e == .SUCCESS) e = settle(&w, s, k);
         // Opening a device or FIFO can have effects, so the directory's
         // sync carries the new node.
@@ -2567,6 +2573,60 @@ test "attribute changes reach stable storage before their replies" {
         _ = try d.fixedOpaque(24);
         try testing.expect(try d.boolean());
         try testing.expectEqual(null, sys.sync_log.fail_next);
+    }
+}
+
+test "set-ID bits clients send are cleared, unless the rule keeps them" {
+    // docs/reference.md, Identity and access, Set-ID bits
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    const root = try f.rootHandle();
+    var a: Args = .{};
+    var buf: [sys.max_path + 1]u8 = undefined;
+    for ([_]bool{ false, true }) |setid| {
+        f.rules[0].options.setid = setid;
+        const kept: u32 = if (setid) 0o6000 else 0;
+        const names: [3][]const u8 = if (setid) .{ "f1", "d1", "p1" } else .{ "f0", "d0", "p0" };
+
+        // CREATE, MKDIR, and MKNOD with set-ID bits, and MKDIR sticky.
+        var e = a.start(root);
+        try e.string(names[0]);
+        try e.u32_(1); // GUARDED
+        try sattrMode(e, 0o6755);
+        const file = try createdHandle(try f.call(nfs, @backingInt(Proc.create), a.bytes()));
+        e = a.start(root);
+        try e.string(names[1]);
+        // Set-GID alone, as macOS drops a directory's set-UID.
+        try sattrMode(e, 0o3755);
+        _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mkdir), a.bytes()));
+        e = a.start(root);
+        try e.string(names[2]);
+        try e.u32_(@backingInt(Ftype.fifo));
+        try sattrMode(e, 0o6644);
+        _ = try createdHandle(try f.call(nfs, @backingInt(Proc.mknod), a.bytes()));
+
+        var attr: sys.Attr = undefined;
+        const modes = [_]u32{ 0o755 | kept, 0o1755 | (kept & 0o2000), 0o644 | kept };
+        for (names, modes) |name, want| {
+            const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ f.root, name }, 0);
+            try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
+            try testing.expectEqual(want, attr.mode & 0o7777);
+        }
+
+        // SETATTR of a mode: the file is made plain first.
+        e = a.start(file);
+        try sattrMode(e, 0o644);
+        try e.boolean(false);
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+        e = a.start(file);
+        try sattrMode(e, 0o6711);
+        try e.boolean(false);
+        _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ f.root, names[0] }, 0);
+        try testing.expectEqual(sys.E.SUCCESS, sys.lstat(path, &attr));
+        try testing.expectEqual(0o711 | kept, attr.mode & 0o7777);
     }
 }
 

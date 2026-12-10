@@ -23,6 +23,7 @@ znfsd [--bind ADDR ...]
 CLIENT   CIDR | *                            # an address: a /32 or /128
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
+         setid                               # keep set-ID mode bits
 ID       UID | user name
 ```
 
@@ -51,7 +52,9 @@ ID       UID | user name
 * **Limit:** Linux's static musl builds look names up in `/etc/passwd` alone, without NSS, so directory users (LDAP, `sssd`) are found only by the glibc builds
 * **Procedures:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF answer any caller the host rule admits, as clients mount as root; LOOKUP, READ, READLINK, READDIR, and READDIRPLUS need a reader; SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, LINK, and COMMIT need a writer; else ACCES
 * **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each only as the daemon's own access to the file allows; nothing for other callers
-* **Owners:** shown as stored; new files and directories belong to the daemon's user, with the mode the client sent
+* **Owners:** shown as stored; new files and directories belong to the daemon's user, with the mode the client sent, less set-ID bits (below)
+* **Set-ID bits:** CREATE, MKDIR, MKNOD, and SETATTR clear set-UID and set-GID (`0o6000`) from the mode a client sends, directories' set-GID too, unless the rule's options include `setid`, as a set-UID program would run as the daemon's user and a set-GID one in its groups; the sticky bit is kept; prior art: Samba's default `create mask` (0744) and `directory mask` (0755)
+* **Limit:** without `setid`, a client can't give a directory set-GID, so on Linux what's made in it takes the daemon's group, not the directory's (macOS always takes the directory's), and `cp -p` or `rsync -a` of a set-ID file stores it without the bit
 * **Owner changes:** SETATTR of an owner or group other than the file's goes to the OS (`fchownat`, following no link), answering what it returns (`EPERM` as PERM), so the daemon may change a file's group to one of its own, and other owner changes answer PERM; the file's own owner or group changes nothing, so `cp -p` and `rsync -a` work where owners already match
 * **Owner override:** the daemon opens a file it owns whatever its mode, by briefly granting itself read and write, for writers only, so a writer keeps writing a file it made read-only, as Linux's server lets an owner (§8)
 * **Limit:** every access is one user's, so any writer can change or remove any file in the export, sticky directories included, and exports of trees owned by several users (home directories) aren't served as their owners would see them; per-user quotas and permissions between client users aren't enforced
@@ -144,7 +147,7 @@ ID       UID | user name
 * **Root kept otherwise:** started as another user, `serve` exits 2 likewise, before binding anything, if its real UID is 0, or on Linux its saved UID (`getresuid`), saying to start it as the exports' owner alone or as root with `--run-as`; or if on Linux it holds any permitted capability but `CAP_DAC_READ_SEARCH` (ambient ones from a service manager included), saying to grant only that one, as `CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_MKNOD`, or `CAP_DAC_OVERRIDE` would let writers do as root could
 * **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument
 * **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2
-* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
+* **Start:** `serve` logs each rule as resolved, its path, client, writers, readers, and `setid`, names beside their UIDs, so a default or a name is never a surprise
 * **Open writers:** after each rule whose client is `*` and whose writers aren't none, `serve` logs `znfsd: warning: PATH: every host may write as a writer's UID; give its clients as CIDRs or addresses`, as any host reaching the port can claim a UID (AUTH_SYS); `*` stays the default client, as Linux's `exportfs` exports a path given no client to every host, warning likewise
 
 ## Status
