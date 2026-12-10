@@ -376,6 +376,26 @@ pub const Table = struct {
         return null;
     }
 
+    /// Whether `path` may lie in an export admitting `peer`, its source
+    /// port included: it begins, by whole components, with such an
+    /// export's path, each component compared as names a file system may
+    /// take for one (`mayNameSame`), as a case-insensitive one reaches a
+    /// root by other spellings. Touches no file system, so a path it
+    /// refuses is never looked up.
+    pub fn mayHold(t: *const Table, path: []const u8, peer: net.IpAddress) bool {
+        for (t.rules) |*r| {
+            if (!r.client.matches(peer) or !r.admitsPort(peer)) continue;
+            var rule_parts = std.mem.tokenizeScalar(u8, r.path, '/');
+            var parts = std.mem.tokenizeScalar(u8, path, '/');
+            const begins = while (rule_parts.next()) |want| {
+                const got = parts.next() orelse break false;
+                if (!mayNameSame(want, got)) break false;
+            } else true;
+            if (begins) return true;
+        }
+        return false;
+    }
+
     /// Whether the directory with `attr`, reached by `name`, is an export
     /// root or holds one, so moving or removing it would move an export.
     pub fn holdsRoot(t: *const Table, name: []const u8, attr: sys.Attr) bool {

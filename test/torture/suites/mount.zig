@@ -15,14 +15,14 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.missing-outside", .spec = "docs/reference.md, Exports, MNT (tells nothing of other paths)", .run = missingOutside },
     .{ .name = "mount.dotdot", .spec = "docs/reference.md, Exports, MNT; docs/reference.md, Exports, Paths from clients or handles", .run = dotdot },
     .{ .name = "mount.link-out", .spec = "docs/reference.md, Exports, MNT (reached without links)", .run = linkOut },
-    .{ .name = "mount.link-in", .spec = "docs/reference.md, Exports, MNT; mount.zig canonical paths", .run = linkIn },
+    .{ .name = "mount.link-in", .spec = "docs/reference.md, Exports, MNT (following no link; a link mounts by its target's path)", .run = linkIn },
     .{ .name = "mount.dangling-link", .spec = "docs/reference.md, Exports, MNT (tells nothing of other paths)", .run = danglingLink },
     .{ .name = "mount.file", .spec = "RFC 1813 §5.2.1 (MNT3ERR_NOTDIR)", .run = file },
     .{ .name = "mount.hidden", .spec = "docs/reference.md, Exports, Strangers; docs/reference.md, Exports, MNT", .run = hidden },
     .{ .name = "mount.by-address", .spec = "docs/reference.md, Exports, Rule matching (by address)", .run = byAddress },
     .{ .name = "mount.export-list", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
-    .{ .name = "mount.umnt", .spec = "docs/reference.md, Resource limits, Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
+    .{ .name = "mount.umnt", .spec = "docs/reference.md, Resource limits, Mount records (UMNT's path by name, else trimmed of trailing slashes)", .run = umnt },
     .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
 };
 
@@ -78,12 +78,20 @@ fn linkOut(t: *T) !void {
     try t.expectMount(.acces, (try m.mnt(try t.str("{s}/{s}/out", .{ t.env.exports.rw, d.name }))).status);
 }
 
+/// znfsd follows no link, even to a directory inside, which mounts by
+/// its own path; Linux's `rpc.mountd` resolves links first.
 fn linkIn(t: *T) !void {
     const d = try t.scratch();
     const sub = try d.dir("sub");
     try t.expectStatus(.ok, (try d.n.symlink(d.fh, "in", "sub")).status);
     const m = try t.mount();
     const r = try m.mnt(try t.str("{s}/{s}/in", .{ t.env.exports.rw, d.name }));
+    if (t.env.profile == .znfsd) {
+        try t.expectMount(.acces, r.status);
+        const by_target = try m.mnt(try t.str("{s}/{s}/sub", .{ t.env.exports.rw, d.name }));
+        try t.expectMount(.ok, by_target.status);
+        return t.expectEq((try d.n.attr(sub)).fileid, (try d.n.attr(by_target.fh.?)).fileid, "the target's fileid");
+    }
     try t.expectMount(.ok, r.status);
     try t.expectEq((try d.n.attr(sub)).fileid, (try d.n.attr(r.fh.?)).fileid, "the link's target's fileid");
 }

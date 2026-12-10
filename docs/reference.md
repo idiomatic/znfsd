@@ -84,7 +84,8 @@ ID       UID | user name
 * **Limit:** a Btrfs subvolume beneath an export root is a file system of its own (its device, and its ID, §7), so it's refused unless exported, where Linux's nfsd, as subvolumes aren't mounts, serves it (inferred; not run on Btrfs)
 * **Strangers** (hosts no rule covers, or calls from a source port no rule covering them takes): ACCES from MNT and for any NFS handle, before resolving anything
 * **Handles refused:** a handle whose export's rule doesn't admit the caller's host, or its UID for the procedure, answers ACCES before it's resolved, so whether its file exists is told only to callers the rule admits; one naming no export answers STALE
-* **MNT:** the path's links resolved first, ACCES unless the result lies inside an export admitting the caller's host, so it tells nothing of other paths; UID lists don't apply, as clients mount as root (§5)
+* **MNT:** a path not inside an export admitting the caller's host, by its components as named (`.` and `..` taken by name, and names compared as a case-insensitive file system may take them), answers ACCES before anything of it is looked up, so it tells nothing of other paths and triggers no automount; inside, it's reached following no link, a link answering ACCES, so a link mounts only by its target's own path; UID lists don't apply, as clients mount as root (§5)
+* **MNT paths:** as the export's is spelled in its rule, canonical (as `serve` logs it), so on macOS `/private/tmp/x`, not `/tmp/x`
 * **MOUNT versions:** 3 only, the only one registered with the portmapper; calls in any other version answer PROG_MISMATCH (low 3, high 3), as NFS v3 clients mount with version 3 ([RFC 1813](specifications/rfc1813.txt) Appendix I)
 * **Limit:** macOS's `showmount` asks version 1 unless given `-3` (its manual, macOS 27.2), so there it's `showmount -3 -e`; whether macOS's automounter (`/net`) asks version 1 is unknown
 * **`..` at an export root:** LOOKUP answers the root itself, so no name leads above an export
@@ -133,7 +134,7 @@ ID       UID | user name
 ## Resource limits
 * **Per address:** IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's) counts in none
 * **Per IPv6 /48:** mount records of a /48's /64s together hold at most four addresses' limits, and take from the reserve only while holding under four addresses' share of it, as one subscriber may hold a /48 (RIPE's largest end-site assignment; Hurricane Electric's free tunnels)
-* **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths canonical, but a stranger's UMNT, or one whose path no longer resolves, only trims trailing slashes, touching no file system
+* **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths by name, export roots respelled as their rules spell them, but a stranger's UMNT, or one whose path `..` takes above `/`, only trims trailing slashes, touching no file system
 * **Mount record limits:** 256 per address and 16384 in all, the last 2048 for addresses with under 16, so a few addresses can't shut out the rest; past them, MNT of a path not yet recorded answers SERVERFAULT; ones an embedder restores exempt
 * **TCP connections:** accepted or adopted, up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
 * **TCP timeouts:** closed when a reply takes over 2 minutes to write, a record part or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle

@@ -210,21 +210,18 @@ pub const Mount = struct {
                 try e.boolean(false);
             },
             .umnt => {
-                // Records hold MNT's canonical paths, export roots spelled
-                // as their rules spell them. A stranger's path touches no
-                // file system, which costs a stat per component and could
-                // block on a dead network mount: its records, from before a
-                // rule change, match by trimmed text, as do paths that no
-                // longer resolve.
+                // Records hold MNT's paths by name, export roots spelled as
+                // their rules spell them. A stranger's path touches no file
+                // system, which costs a stat per component and could block
+                // on a dead network mount: its records, from before a rule
+                // change, match by trimmed text, as do paths that don't
+                // name a path by name (`..` above `/`).
                 const path = try d.string(max_path);
                 const table = m.currentTable();
-                var canonical_buf: [sys.max_path]u8 = undefined;
-                var canonical: []const u8 = undefined;
+                var named_buf: [sys.max_path]u8 = undefined;
                 var spelled_buf: [sys.max_path]u8 = undefined;
-                const key = if (table.admits(ctx.from) and sys.canonical(path, &canonical_buf, &canonical) == .SUCCESS)
-                    table.respell(canonical, &spelled_buf)
-                else
-                    trimmedPath(path);
+                const named = if (table.admits(ctx.from)) byName(path, &named_buf) else null;
+                const key = if (named) |n| table.respell(n, &spelled_buf) else trimmedPath(path);
                 try m.unmount(ctx.io, host, key);
             },
             .umntall => try m.unmountAll(ctx.io, host),
@@ -261,44 +258,39 @@ pub const Mount = struct {
     /// Checks access to `path` and makes its handle.
     fn mnt(m: *Mount, ctx: server.Context, host: []const u8, path: []const u8, out: *[fh.size]u8) !Status {
         // Callers learn what exists only inside exports that admit them,
-        // reached without following links, as NFS reaches files. Strangers
-        // are refused first: resolving can block. One table throughout, as
+        // reached without following links, as NFS reaches files: a path
+        // not inside one, by its components as named, is refused before
+        // anything of it is looked up, as following it could block on a
+        // dead mount or trigger an automount. One table throughout, as
         // `setTable` may replace it mid-call.
         const table = m.currentTable();
         if (!table.admits(ctx.from)) return .acces;
-        var canonical_buf: [sys.max_path]u8 = undefined;
-        var canonical: []const u8 = undefined;
-        var z: [sys.max_path + 1]u8 = undefined;
-        var attr: sys.Attr = undefined;
-        if (sys.canonical(path, &canonical_buf, &canonical) != .SUCCESS) {
-            var parts = std.mem.splitScalar(u8, path, '/');
-            const dotdot = while (parts.next()) |p| {
-                if (std.mem.eql(u8, p, "..")) break true;
-            } else false;
-            if (dotdot or table.match(path, ctx.from) == null) return .acces;
-            return switch (sys.lstatSafe(sys.toZ(&z, path) orelse return .acces, &attr)) {
-                // A link whose target is missing, or a path changed since
-                // resolving: ACCES, as for a link whose target exists.
-                .SUCCESS => .acces,
-                .NOENT => .noent,
-                .NOTDIR => .notdir,
-                .NAMETOOLONG => .nametoolong,
-                else => .acces,
-            };
-        }
+        var named_buf: [sys.max_path]u8 = undefined;
+        const named = byName(path, &named_buf) orelse return .acces;
+        if (!table.mayHold(named, ctx.from)) return .acces;
         // Export roots are matched as their rules spell them, whatever
         // spelling a case-insensitive file system took.
         var spelled_buf: [sys.max_path]u8 = undefined;
-        const spelled = table.respell(canonical, &spelled_buf);
+        const spelled = table.respell(named, &spelled_buf);
         const match = table.match(spelled, ctx.from) orelse return .acces;
 
+        var z: [sys.max_path + 1]u8 = undefined;
+        var attr: sys.Attr = undefined;
         const spelled_z = sys.toZ(&z, spelled) orelse return .acces;
         switch (sys.lstatSafe(spelled_z, &attr)) {
             .SUCCESS => {},
             .NOENT => return .noent,
+            .NOTDIR => return .notdir,
+            .NAMETOOLONG => return .nametoolong,
+            // A link on the way (ELOOP), whatever lies past it.
             else => return .acces,
         }
-        if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return .notdir;
+        switch (attr.mode & std.posix.S.IFMT) {
+            std.posix.S.IFDIR => {},
+            // A link mounts only by its target's own path.
+            std.posix.S.IFLNK => return .acces,
+            else => return .notdir,
+        }
         // An export covers the file system its root is on, without crossmnt.
         if (!files_.onFileSystemOf(match.path, attr)) return .acces;
         // The handle first, so a failure records nothing, and its path
@@ -402,6 +394,30 @@ fn exportSize(table: *const exports.Table) usize {
     var size: usize = 4;
     for (table.rules) |r| size += exportEntrySize(r.path);
     return size;
+}
+
+/// Absolute `path` resolved by name alone, following no link: empty and
+/// `.` components dropped, and each `..` taking off the one before it, as
+/// MNT reaches no further than its export by name. Null if `path` isn't
+/// absolute, `..` climbs above `/`, or it doesn't fit.
+fn byName(path: []const u8, out: *[sys.max_path]u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var len: usize = 0;
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (len == 0) return null;
+            len = std.mem.lastIndexOfScalar(u8, out[0..len], '/').?;
+            continue;
+        }
+        if (len + 1 + part.len > out.len) return null;
+        out[len] = '/';
+        @memcpy(out[len + 1 ..][0..part.len], part);
+        len += 1 + part.len;
+    }
+    if (len == 0) return "/";
+    return out[0..len];
 }
 
 /// `path` without trailing slashes, `/` staying itself.
@@ -544,7 +560,7 @@ test "mount, list, and unmount" {
     r = try callMount(&m, .dump, "", try net.IpAddress.parse("10.9.9.9", 700), &out);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, r);
 
-    // UMNT finds MNT's canonical records by any spelling of their paths,
+    // UMNT finds MNT's records by any spelling of their paths by name,
     // even once they're gone.
     const spelled = try std.fmt.allocPrint(testing.allocator, "{s}/sub/../", .{share});
     defer testing.allocator.free(spelled);
@@ -578,6 +594,64 @@ test "mount, list, and unmount" {
     d = .init(r);
     try testing.expect(try d.boolean());
     try testing.expectEqualStrings(share, try d.string(max_path));
+}
+
+// docs/reference.md, Exports, MNT: "a path not inside an export admitting
+// the caller's host, by its components as named, answers ACCES before
+// anything of it is looked up ... following no link".
+test "MNT refuses a path outside admitting exports unlooked, and follows no link" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "share/sub");
+    try tmp.dir.createDirPath(testing.io, "outside/present");
+    try tmp.dir.symLink(testing.io, "sub", "share/alias", .{});
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const share = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{root});
+    defer testing.allocator.free(share);
+    const rules = [_]exports.Rule{.{ .path = share, .client = try .parse("10.0.0.0/8"), .options = .{} }};
+    const table: exports.Table = .{ .rules = &rules };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var m: Mount = .init(testing.allocator, &table, &files);
+    defer m.deinit();
+    const lab = try net.IpAddress.parse("10.1.2.3", 700);
+    var args_buf: [sys.max_path + 8]u8 = undefined;
+    var out: [512]u8 = undefined;
+
+    // Outside, existing or not, or reached by `..`: refused, nothing of
+    // it looked up, as an automount (`/net/HOST`) might be.
+    for ([_][]const u8{ "{s}/outside/present", "{s}/share/../outside/present", "{s}/sharex", "/net/skynet/{s}", "{s}/../../../../../../..", "relative{s}" }) |f| {
+        const p = try std.mem.replaceOwned(u8, testing.allocator, f, "{s}", root);
+        defer testing.allocator.free(p);
+        sys.parents_opened = 0;
+        const r = try callMount(&m, .mnt, pathArg(&args_buf, p), lab, &out);
+        try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
+        try testing.expectEqual(0, sys.parents_opened);
+    }
+    // A link inside mounts only by its target's path; `.` and `..` are
+    // taken by name.
+    for ([_]struct { []const u8, Status }{
+        .{ "alias", .acces },
+        .{ "alias/", .acces },
+        .{ "sub", .ok },
+        .{ "./alias/../sub/.", .ok },
+    }) |c| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ share, c[0] });
+        defer testing.allocator.free(p);
+        const r = try callMount(&m, .mnt, pathArg(&args_buf, p), lab, &out);
+        try testing.expectEqual(@backingInt(c[1]), std.mem.readInt(u32, r[0..4], .big));
+    }
+    try testing.expectEqual(1, m.records.items.len);
+}
+
+test "paths by name" {
+    var buf: [sys.max_path]u8 = undefined;
+    try testing.expectEqualStrings("/srv/a", byName("//srv/./b/../a/", &buf).?);
+    try testing.expectEqualStrings("/", byName("/srv/..", &buf).?);
+    try testing.expectEqual(null, byName("/..", &buf));
+    try testing.expectEqual(null, byName("srv", &buf));
+    try testing.expectEqual(null, byName("", &buf));
 }
 
 test "dirpaths past MNTPATHLEN are GARBAGE_ARGS" {

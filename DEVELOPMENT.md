@@ -196,9 +196,7 @@ From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read who
 
 From the security audit of the whole codebase at `ebc4ce1` (2026-12-10), the first since `60fb088`, read whole and serially: libnfsd, znfsd, CI and release scripts, and the guest tools. Proven by a scratch test (in-process on macOS 27.2, and in Apple's `container` as Alpine on Linux 6.18) unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line where it applies. Not for issues, commit messages, or anything pushed until settled.
 
-#### Low
-
-* **L3: MNT resolves any path it's given, following links, before checking it's in an export** ([mount.zig:271](src/libnfsd/mount.zig:271)): `realpath` of a client's path walks wherever it leads, so an admitted host can make the daemon trigger automounts (macOS's `/net/HOST`, Linux autofs maps), connecting to hosts of its choosing, or stall MOUNT's UDP socket on a hung mount (inferred; not run). Fix: refuse, before resolving, a path that doesn't begin, by whole components, with an export path whose rule admits the host, and resolve it without following links (a link inside an export then mounts only by its target's own path).
+None open.
 
 #### Held
 
