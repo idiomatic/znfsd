@@ -264,7 +264,7 @@ File handles are 64 bytes, a `Handle`: format version, export ID (`exports.expor
 * **Generation:** on Linux, a hash of the birth time, as `statx` reports no generation; none on macOS.
 * **Resolution:** through the handle's export, to its file's last-known path while the file there is still the handle's; to the export root it names; else to where the kernel finds the file, if that lies in the export (`open_by_handle_at` on Linux, `fsgetpath` on macOS). Otherwise it's stale.
 * **Last-known paths:** recorded by MNT, LOOKUP, READDIRPLUS, and creation, moved by renames, and kept in memory, bounded at two generations of 65536 paths and 16 MiB each.
-* **Kernel resolution on Linux:** needs `CAP_DAC_READ_SEARCH`, used when the process has it (systemd's `AmbientCapabilities=` grants it alone); without it, handles resolve by last-known path only.
+* **Kernel resolution on Linux:** needs `CAP_DAC_READ_SEARCH`, used when the process has it (systemd's `AmbientCapabilities=` grants it alone); without it, handles resolve by last-known path only. `Files.init` lowers it from the calling thread's effective set, keeping it permitted, and each lookup by kernel handle raises it in its thread for that call alone, so no other access reads past modes; capabilities are per thread on Linux and threads inherit their maker's, so make `Files` before starting threads, or threads made earlier keep it effective until their first lookup by kernel handle.
 * **Fileids:** inode numbers, as every file of an export is on its root's file system; a mount point of another inside it is refused (ACCES) unless it's an export's root itself.
 
 ## Limits

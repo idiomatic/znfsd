@@ -198,7 +198,7 @@ User=art
 ExecStart=/usr/local/bin/znfsd serve \
   /home/art/projects:writers=art+hal:10.0.0.0/8
 # Optional: finds files by handle after a restart
-# or a rename on the host.
+# or a rename on the host; used for that alone.
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 Restart=on-failure
 
@@ -206,7 +206,7 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-`AmbientCapabilities=CAP_DAC_READ_SEARCH` gives znfsd only that capability, which it uses to find files by their kernel handles (see [File handles and restarts](#file-handles-and-restarts)). Enable the unit with `sudo systemctl enable --now znfsd`. znfsd's log, including the rules it logs at start, is in `journalctl -u znfsd`.
+`AmbientCapabilities=CAP_DAC_READ_SEARCH` gives znfsd only that capability, which it uses only to find files by their kernel handles (see [File handles and restarts](#file-handles-and-restarts)), holding it in reserve otherwise, so it reads no file or directory past its mode. Enable the unit with `sudo systemctl enable --now znfsd`. znfsd's log, including the rules it logs at start, is in `journalctl -u znfsd`.
 
 Where the service manager can't set the user, start znfsd as root with `--run-as`, with this `[Service]` section instead, with no `User=`. Its registrations with `rpcbind` are then root's, which other local users can't undo, but it gives up every capability with root, `CAP_DAC_READ_SEARCH` included:
 

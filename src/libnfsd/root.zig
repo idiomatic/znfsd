@@ -269,6 +269,7 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Class", "nfs.Class" },
     .{ "classOf", "nfs.classOf" },
     .{ "Files", "files.Files" },
+    .{ "Files.init", "files.Files.init" },
     .{ "Key", "files.Key" },
     .{ "Entry", "files.Entry" },
     .{ "volumes.Volumes", "volumes.Volumes" },

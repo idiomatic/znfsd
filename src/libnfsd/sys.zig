@@ -775,18 +775,79 @@ pub fn kernelHandle(dir: Fd, name: [*:0]const u8, out: *KernelHandle) bool {
 
 /// Opens the file `h` names, for paths and metadata only (`O_PATH`), on
 /// the file system of `mount_fd`, a directory opened for reading:
-/// `open_by_handle_at`, which needs `CAP_DAC_READ_SEARCH`.
+/// `open_by_handle_at`, which needs `CAP_DAC_READ_SEARCH`, raised in this
+/// thread's effective set for the call alone where it's permitted, and
+/// lowered after, so no other access reads past modes. Nothing between
+/// waits, so the thread is the same throughout.
 pub fn openByHandle(mount_fd: Fd, h: *const KernelHandle, fd: *Fd) E {
     if (builtin.os.tag != .linux) return .NOSYS;
     const linux = std.os.linux;
     var raw: RawHandle = .{ .bytes = h.len, .type = @bitCast(h.type), .f = h.bytes };
     const o: c.O = .{ .PATH = true, .CLOEXEC = true };
+    var caps: ?Capabilities = .get();
+    if (caps) |*k| if (!k.raiseReadSearch()) {
+        caps = null;
+    };
+    defer if (caps) |*k| k.lowerReadSearch();
     const rc = linux.syscall3(.open_by_handle_at, @bitCast(@as(isize, mount_fd)), @intFromPtr(&raw), @as(u32, @bitCast(o)));
     const e = linux.errno(rc);
     if (e != .SUCCESS) return e;
     fd.* = @intCast(rc);
     return .SUCCESS;
 }
+
+/// Lowers `CAP_DAC_READ_SEARCH` from the calling thread's effective set
+/// on Linux, keeping it permitted for `openByHandle`, so the thread's file
+/// access is its user's alone. Threads made after inherit the lowered
+/// set; capabilities are per thread, so threads made before keep theirs
+/// until they call `openByHandle`. Elsewhere, nothing.
+pub fn lowerReadSearch() void {
+    if (builtin.os.tag != .linux) return;
+    var caps = Capabilities.get() orelse return;
+    if (caps.data[0].effective & Capabilities.read_search != 0) caps.lowerReadSearch();
+}
+
+/// The calling thread's capability sets on Linux (`capget`'s version 3,
+/// two words each: std's `cap_user_header_t` has the wrong pid width).
+const Capabilities = struct {
+    header: Header,
+    data: [2]Data,
+
+    const Header = extern struct { version: u32, pid: c_int };
+    const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+    const version_3 = 0x20080522;
+    /// `CAP_DAC_READ_SEARCH`, bit 2 of the first word.
+    const read_search: u32 = 1 << 2;
+
+    fn get() ?Capabilities {
+        if (builtin.os.tag != .linux) return null;
+        const linux = std.os.linux;
+        var caps: Capabilities = .{ .header = .{ .version = version_3, .pid = 0 }, .data = @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 }) };
+        if (linux.errno(linux.syscall2(.capget, @intFromPtr(&caps.header), @intFromPtr(&caps.data))) != .SUCCESS) return null;
+        return caps;
+    }
+
+    /// Makes the sets as `data` says, for this thread.
+    fn set(caps: *Capabilities) bool {
+        const linux = std.os.linux;
+        caps.header = .{ .version = version_3, .pid = 0 };
+        return linux.errno(linux.syscall2(.capset, @intFromPtr(&caps.header), @intFromPtr(&caps.data))) == .SUCCESS;
+    }
+
+    /// Raises `CAP_DAC_READ_SEARCH` into the effective set; false if it
+    /// isn't permitted, or the OS refuses.
+    fn raiseReadSearch(caps: *Capabilities) bool {
+        if (caps.data[0].permitted & read_search == 0) return false;
+        caps.data[0].effective |= read_search;
+        return caps.set();
+    }
+
+    fn lowerReadSearch(caps: *Capabilities) void {
+        caps.data[0].effective &= ~read_search;
+        // Refused, the set stays as it was: nothing more to do.
+        _ = caps.set();
+    }
+};
 
 /// The path the kernel gives `fd`'s file, from `/proc/self/fd`: where it
 /// was reached, ` (deleted)` appended once it's removed, or only its name

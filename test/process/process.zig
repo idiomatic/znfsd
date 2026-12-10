@@ -1229,6 +1229,12 @@ test "root: serve refuses a real UID of 0 and capabilities but CAP_DAC_READ_SEAR
     defer d.deinit();
     errdefer d.showLog();
     try testing.expectEqual(cap_dac_read_search, (try Ids.of(r, d.pid)).cap_prm);
+    // Permitted, but effective in no thread (docs/reference.md, File
+    // handles, Capability in use).
+    for (try Ids.tasks(r, d.pid)) |task| {
+        try testing.expectEqual(cap_dac_read_search, task.cap_prm);
+        try testing.expectEqual(@as(u64, 0), task.cap_eff);
+    }
     try d.stop();
 }
 

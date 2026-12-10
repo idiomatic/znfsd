@@ -94,6 +94,7 @@ ID       UID | user name
 * **Resolution:** confined to the handle's export and the file system its root is on, by last-known path, export root, or the kernel through the export root (§7); else `NFS3ERR_STALE`
 * **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each (§7)
 * **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as a service manager can grant it alone (systemd's `AmbientCapabilities=`); `--run-as` gives it up with root
+* **Capability in use:** on Linux, `CAP_DAC_READ_SEARCH` is lowered from the effective set at start and raised, in the calling thread only, around each lookup by kernel handle (`open_by_handle_at`), so every other access (READ, READDIR, LOOKUP) is the daemon's user's own, as modes allow (§7)
 * **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
 * **Limit:** Linux finds a file the kernel no longer caches only through the directory its connectable handle names (Linux 6.13+; not tmpfs, which caches everything), so one moved to another directory since goes stale, as does any with a plain handle
 * **Remounts:** a file system unmounted and mounted again, under another device number too, keeps its ID, worked out afresh for each device and mount

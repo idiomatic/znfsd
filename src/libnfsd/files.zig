@@ -156,7 +156,12 @@ pub const Files = struct {
 
     pub const Error = std.mem.Allocator.Error || Io.Cancelable;
 
+    /// Lowers `CAP_DAC_READ_SEARCH` from the calling thread's effective
+    /// set (`sys.lowerReadSearch`), which threads made after inherit, so
+    /// make `Files` before other threads; finding files by kernel handle
+    /// raises it for that call alone.
     pub fn init(gpa: std.mem.Allocator) Files {
+        sys.lowerReadSearch();
         return .{ .gpa = gpa, .volumes = .init(gpa) };
     }
 
@@ -302,7 +307,7 @@ pub fn sameFileSystem(a: sys.Attr, b: sys.Attr) bool {
 
 /// Where the kernel finds `h`'s file now, through its export root `root`:
 /// on Linux by its kernel handle (`open_by_handle_at`, which needs
-/// `CAP_DAC_READ_SEARCH`) through the root, opened for each lookup so it
+/// `CAP_DAC_READ_SEARCH`, raised for that call alone) through the root, opened for each lookup so it
 /// stays free to unmount, then its path from `/proc/self/fd`; on macOS by
 /// inode (`fsgetpath`) on the root's volume. Unchecked: the caller checks
 /// it lies in the export and is the file.

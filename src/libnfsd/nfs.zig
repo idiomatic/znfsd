@@ -3568,16 +3568,16 @@ test "a handle made up for a case-variant nested export's file finds it only und
 }
 
 /// Whether this server finds files by handle through the kernel: always on
-/// macOS (`fsgetpath`), on Linux with `CAP_DAC_READ_SEARCH`.
+/// macOS (`fsgetpath`), on Linux with `CAP_DAC_READ_SEARCH` permitted.
 fn kernelResolves() bool {
     if (builtin.os.tag.isDarwin()) return true;
     if (builtin.os.tag != .linux) return false;
-    const caps = effectiveCapabilities() catch return false;
+    const caps = threadCapabilities(.permitted) catch return false;
     return caps & (1 << 2) != 0;
 }
 
-/// On Linux, this thread's effective capabilities, from `/proc`.
-fn effectiveCapabilities() !u64 {
+/// On Linux, one of this thread's capability sets, from `/proc`.
+fn threadCapabilities(set: enum { permitted, effective }) !u64 {
     const linux = std.os.linux;
     const rc = linux.open("/proc/thread-self/status", .{}, 0);
     if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
@@ -3586,11 +3586,47 @@ fn effectiveCapabilities() !u64 {
     var buf: [4096]u8 = undefined;
     const n = linux.read(fd, &buf, buf.len);
     if (linux.errno(n) != .SUCCESS) return error.Unexpected;
-    const key = "\nCapEff:\t";
+    const key = switch (set) {
+        .permitted => "\nCapPrm:\t",
+        .effective => "\nCapEff:\t",
+    };
     const i = std.mem.indexOf(u8, buf[0..n], key) orelse return error.Unexpected;
     const start = i + key.len;
     const end = std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n') orelse return error.Unexpected;
     return std.fmt.parseInt(u64, buf[start..end], 16);
+}
+
+test "CAP_DAC_READ_SEARCH reads nothing past modes: readers get what modes allow" {
+    // docs/reference.md, File handles, Kernel resolution
+    if (builtin.os.tag != .linux or std.c.geteuid() == 0 or !kernelResolves()) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const io = testing.io;
+    // Readers, not writers, so no owner override.
+    f.rules[0].options = .{ .readers = .all };
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/secret", .data = "plans" });
+    try f.tmp.dir.setFilePermissions(io, "share/secret", .fromMode(0), .{});
+    try f.tmp.dir.setFilePermissions(io, "share/dir", .fromMode(0), .{});
+    defer f.tmp.dir.setFilePermissions(io, "share/dir", .fromMode(0o700), .{}) catch {};
+    const root = try f.rootHandle();
+    const secret = (try f.lookup(root, "secret")).ok;
+    const dir = (try f.lookup(root, "dir")).ok;
+    var args: [128]u8 = undefined;
+    var read_args: [12]u8 = undefined;
+    std.mem.writeInt(u64, read_args[0..8], 0, .big);
+    std.mem.writeInt(u32, read_args[8..12], 5, .big);
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.read), handleArgs(&args, secret, &read_args)));
+    const listing = @as([16]u8, @splat(0)) ++ [_]u8{ 0, 0, 0x10, 0 };
+    _ = try expectStatus(.acces, try f.call(f.nfs.program(), @backingInt(Proc.readdir), handleArgs(&args, dir, &listing)));
+    try testing.expectEqual(Status.acces, (try f.lookup(dir, "art")).err);
+    // A server restarted still finds the files by handle.
+    var r: Restarted = undefined;
+    r.init(&f);
+    defer r.files.deinit();
+    try testing.expectEqual(Status.ok, try r.getattr(&f, secret));
+    // Permitted, but not effective, before and after.
+    try testing.expectEqual(0, try threadCapabilities(.effective) & (1 << 2));
 }
 
 /// A server restarted: the same exports, nothing cached.
