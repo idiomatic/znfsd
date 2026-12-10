@@ -68,16 +68,21 @@ test "the guide's minimal server binds and serves until canceled" {
     // Export paths must be canonical.
     var buf: [libnfsd.sys.max_path]u8 = undefined;
     var path: []const u8 = undefined;
-    if (libnfsd.sys.canonical(tmp_path, &buf, &path) != .SUCCESS)
-        return error.NoSuchExport;
+    if (libnfsd.sys.canonical(
+        tmp_path,
+        &buf,
+        &path,
+    ) != .SUCCESS) return error.NoSuchExport;
 
     const rules = [_]libnfsd.exports.Rule{.{
         .path = path,
         .client = try .parse("192.168.1.0/24"),
         .options = .{ .writers = .{ .list = &.{1000} } },
     }};
-    const table: libnfsd.exports.Table = .{ .rules = &rules };
-    // Serving doesn't check the table: refuse one with problems.
+    const table: libnfsd.exports.Table = .{
+        .rules = &rules,
+    };
+    // Serving doesn't check it: refuse one with problems.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     if ((try table.check(arena_state.allocator())).len > 0)
@@ -85,10 +90,13 @@ test "the guide's minimal server binds and serves until canceled" {
 
     var file_cache: libnfsd.files.Files = .init(gpa);
     defer file_cache.deinit();
-    var mountd: libnfsd.mount.Mount = .init(gpa, &table, &file_cache);
+    var mountd: libnfsd.mount.Mount =
+        .init(gpa, &table, &file_cache);
     defer mountd.deinit();
     // A write verifier that differs at each start.
-    var nfsd: libnfsd.nfs.Nfs = .init(gpa, &table, &file_cache, libnfsd.nfs.startVerifier(io));
+    const verifier = libnfsd.nfs.startVerifier(io);
+    var nfsd: libnfsd.nfs.Nfs =
+        .init(gpa, &table, &file_cache, verifier);
 
     const Bound = struct {
         event: std.Io.Event = .unset,
