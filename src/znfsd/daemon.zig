@@ -300,7 +300,7 @@ test "serve's default writer is its own user, --run-as's as root, and names are 
     // The log names root beside its UID.
     var system: users.System = .{ .arena = arena };
     try arguments.writeRules(&err.writer, named.table, system.database());
-    try testing.expect(std.mem.endsWith(u8, err.written(), "; readers 0 (root)\n"));
+    try testing.expect(std.mem.indexOf(u8, err.written(), "; readers 0 (root)\n") != null);
 }
 
 test "serve's usage errors print its synopsis, and bad values name themselves without it" {

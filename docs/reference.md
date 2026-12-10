@@ -143,6 +143,7 @@ ID       UID | user name
 * **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument
 * **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2
 * **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
+* **Open writers:** after each rule whose client is `*` and whose writers aren't none, `serve` logs `znfsd: warning: PATH: every host may write as a writer's UID; give its clients as CIDRs or addresses`, as any host reaching the port can claim a UID (AUTH_SYS); `*` stays the default client, as Linux's `exportfs` exports a path given no client to every host, warning likewise
 
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15

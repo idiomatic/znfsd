@@ -161,7 +161,9 @@ pub fn table(
 
 /// Writes each rule of `t` as resolved, `znfsd: PATH CLIENT: writers
 /// LIST; readers LIST`, each UID beside its name in `db` where it has
-/// one, so neither a default nor a name surprises.
+/// one, so neither a default nor a name surprises; a rule letting every
+/// host write (`*` with writers) is followed by a warning, as any host
+/// can claim a writer's UID.
 pub fn writeRules(w: *Io.Writer, t: *const exports.Table, db: users.Database) Io.Writer.Error!void {
     for (t.rules) |r| {
         try w.print("znfsd: {s} {f}: writers ", .{ r.path, r.client });
@@ -169,7 +171,17 @@ pub fn writeRules(w: *Io.Writer, t: *const exports.Table, db: users.Database) Io
         try w.writeAll("; readers ");
         try writeUids(w, r.options.readers, db);
         try w.writeByte('\n');
+        if (r.client == .any and hasWriters(r.options.writers)) {
+            try w.print("znfsd: warning: {s}: every host may write as a writer's UID; give its clients as CIDRs or addresses\n", .{r.path});
+        }
     }
+}
+
+fn hasWriters(writers: exports.Uids) bool {
+    return switch (writers) {
+        .all => true,
+        .list => |l| l.len > 0,
+    };
 }
 
 fn writeUids(w: *Io.Writer, uids: exports.Uids, db: users.Database) Io.Writer.Error!void {
@@ -371,6 +383,39 @@ test "each rule logged as resolved: defaults, names beside UIDs, all, and none" 
         \\znfsd: {0s} 10.0.0.0/8: writers 501 (art); readers none
         \\znfsd: {0s} fd00::/8: writers 1000 (hal), 7; readers all
         \\znfsd: {0s} *: writers none; readers none
+        \\
+    , .{dir}), out.written());
+}
+
+// docs/reference.md, serve, Open writers
+test "a rule letting every host write is followed by a warning; CIDRs and no writers aren't" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDir(io, "a", .default_dir);
+    try tmp.dir.createDir(io, "b", .default_dir);
+    var buf: [libnfsd.sys.max_path]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var out: Io.Writer.Allocating = .init(arena);
+    var c = TestDb.context(501);
+    const args = [_][]const u8{
+        dir,
+        try std.fmt.allocPrint(arena, "{s}::10.0.0.0/8", .{dir}),
+        try std.fmt.allocPrint(arena, "{s}/a:writers=*", .{dir}),
+        try std.fmt.allocPrint(arena, "{s}/b:writers=,readers=*", .{dir}),
+    };
+    const t = (try table(arena, &args, &c, &out.writer)).?;
+    try writeRules(&out.writer, t, c.db);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+        \\znfsd: {0s} *: writers 501 (art); readers none
+        \\znfsd: warning: {0s}: every host may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: {0s} 10.0.0.0/8: writers 501 (art); readers none
+        \\znfsd: {0s}/a *: writers all; readers none
+        \\znfsd: warning: {0s}/a: every host may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: {0s}/b *: writers none; readers all
         \\
     , .{dir}), out.written());
 }

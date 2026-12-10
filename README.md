@@ -153,7 +153,7 @@ znfsd serve \
   ~/media
 ```
 
-* **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. To give several exports the same clients, repeat the list in each.
+* **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. A rule of `*`, the default, with writers logs a warning at start, as any host reaching znfsd can claim a writer's UID; give such an export its clients. To give several exports the same clients, repeat the list in each.
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
 * **Fixed options:** every export is synchronous, stays on the file system its root is on, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534.
