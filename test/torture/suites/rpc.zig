@@ -23,8 +23,7 @@ pub const cases = [_]h.Case{
     .{ .name = "record.oversize-announced", .spec = "SECURITY.md TCP record marking (records past 1 MiB + 4 KiB refused)", .run = oversizeAnnounced },
     .{ .name = "record.oversize-fragments", .spec = "SECURITY.md TCP record marking (fragments add up)", .run = oversizeFragments },
     .{ .name = "record.half-sent", .spec = "docs/reference.md, Resource limits, TCP timeouts (30 s for a record part's next bytes)", .run = halfSent },
-    .{ .name = "udp.null", .spec = "RFC 1813 §3.3.0 over UDP", .run = udpNull },
-    .{ .name = "udp.mnt-getattr", .spec = "SECURITY.md UDP datagrams", .run = udpMntGetattr },
+    .{ .name = "udp.unanswered", .spec = "docs/reference.md, serve, Ports (over TCP alone)", .run = udpUnanswered },
 };
 
 fn null_(t: *T) !void {
@@ -334,37 +333,19 @@ fn halfSent(t: *T) !void {
     try t.expect(took >= (limit -| 1) * 1000, "closed after {d} ms, before the {d} s timeout", .{ took, limit });
 }
 
-fn udpNull(t: *T) !void {
+/// NFS and MOUNT answer nothing over UDP, where a forged source would
+/// make their large replies a flood's amplifier; Linux's nfsd may serve
+/// UDP, as configured.
+fn udpUnanswered(t: *T) !void {
+    try t.only(.znfsd);
     inline for (.{ cl.Program.nfs, cl.Program.mount }) |p| {
-        var u = try cl.Udp.open(t.env.io, try t.addr(.v4, try t.port(p)), t.env.timeout_ms);
+        // A server on the network answers within a second, so a second
+        // without a reply is none.
+        var u = try cl.Udp.open(t.env.io, try t.addr(.v4, try t.port(p)), @min(t.env.timeout_ms, 1000));
         defer u.close();
-        const r = try u.call(t.gpa, p, 0, null, "");
-        defer r.deinit();
-        try t.expect(r.outcome == .success, "{t} NULL over UDP: {any}", .{ p, r.outcome });
+        if (u.call(t.gpa, p, 0, null, "")) |r| {
+            r.deinit();
+            return t.fail("{t} answered NULL over UDP", .{p});
+        } else |_| {}
     }
-}
-
-fn udpMntGetattr(t: *T) !void {
-    var mu = try cl.Udp.open(t.env.io, try t.addr(.v4, t.env.ports.mount), t.env.timeout_ms);
-    defer mu.close();
-    var a: cl.Args = .init(t.a());
-    try a.string(t.env.exports.rw);
-    const r = try mu.call(t.gpa, .mount, 1, t.env.cred, a.bytes());
-    defer r.deinit();
-    try t.expect(r.outcome == .success, "MNT over UDP: {any}", .{r.outcome});
-    var d = r.decoder();
-    try t.expectEq(@as(u32, 0), try d.u32_(), "MNT status");
-    const root = try cl.fh(&d);
-
-    var nu = try cl.Udp.open(t.env.io, try t.addr(.v4, t.env.ports.nfs), t.env.timeout_ms);
-    defer nu.close();
-    var g: cl.Args = .init(t.a());
-    try g.opaque_(root.slice());
-    const rg = try nu.call(t.gpa, .nfs, 1, t.env.cred, g.bytes());
-    defer rg.deinit();
-    try t.expect(rg.outcome == .success, "GETATTR over UDP: {any}", .{rg.outcome});
-    var dg = rg.decoder();
-    try t.expectEq(@as(u32, 0), try dg.u32_(), "GETATTR status");
-    const attr = try cl.Fattr.decode(&dg);
-    try t.expectEq(cl.Ftype.dir, attr.type, "root's type");
 }

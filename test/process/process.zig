@@ -983,7 +983,7 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     // So low that the daemon's own descriptors (standard streams and
     // listeners) hold over half, and accepting runs out before the cap at
     // half is reached.
-    const limit = 12;
+    const limit = 8;
     var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("readers=*")}, .nofile = limit });
     defer d.deinit();
     errdefer d.showLog();
@@ -1105,10 +1105,11 @@ test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" 
 test "serve exits 1 on a taken port, naming it" {
     const r = try Run.init();
     defer r.deinit();
+    // Taken for TCP, as NFS listens over TCP alone.
     const port = try sparePort(r.io, &.{});
     const at: net.IpAddress = .{ .ip4 = .loopback(port) };
-    const taken = try at.bind(r.io, .{ .mode = .dgram, .protocol = .udp });
-    defer taken.close(r.io);
+    var taken = try at.listen(r.io, .{});
+    defer taken.deinit(r.io);
     var d = try Daemon.spawnOnly(r, .{ .nfs_port = port, .args = &.{try r.exportWith("")} });
     defer d.deinit();
     errdefer d.showLog();

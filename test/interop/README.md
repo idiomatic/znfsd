@@ -20,7 +20,7 @@ The server runs in a network namespace of its own (`znfsd-interop`, at `10.99.0.
 | Group | Tests | Client | Covers |
 |---|---|---|---|
 | znfst, own server | `znfst-own-server` | `znfst --server`, as UID 4321 | every case against a znfsd it starts as that user |
-| exports on the command line | `registers-nfs-and-mount-only` | the CLI, `rpcinfo` | the portmapper holds NFS and MOUNT, and neither NLM nor NSM |
+| exports on the command line | `registers-nfs-and-mount-only` | the CLI, `rpcinfo` | the portmapper holds NFS and MOUNT, over TCP alone, and neither NLM nor NSM |
 | znfst, running server | `znfst-target` | `znfst --target --profile znfsd` | every case against the server under test, over the veth pair, with exports on its command line: `writers=*`, nested, read-only (`writers=,readers=*`), `writers=4242,readers=4243`, one admitting only this side, and one admitting no one |
 | kernel client | `kernel-cp-a`, `kernel-rsync`, `kernel-git-clone`, `kernel-dd`, `kernel-truncate-touch`, `kernel-ls-l-and-df`, `kernel-rename`, `kernel-rm-rf`, `kernel-uid-lists`, `kernel-local-locks`, `kernel-unexported-refused`, `kernel-restart` | `mount -t nfs -o vers=3,tcp,local_lock=all` | `cp -a`, `rsync -a`, `git clone` and `fsck`, `dd` of 200 MiB with `conv=fsync`, `truncate`, `touch -d`, `ls -l`, `df`, renames of a directory and a file (root's new file the server's user's), `rm -rf` of clones, each checked on the server's side too; UID 4322, in no `writers`, reading but neither writing nor creating; `flock` and `fcntl` locks kept on the client, a second owner refused; an unexported path refused; a restart of `serve` under the mount, files read and written by path after it |
 

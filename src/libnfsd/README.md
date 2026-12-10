@@ -91,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-`service.run` binds UDP and TCP at each address, registers with the portmapper, and serves until its task is canceled, then unregisters. Start it with `io.concurrent` to do other work alongside, as znfsd does. The test "the guide's minimal server binds and serves until canceled" in [root.zig](root.zig) compiles and runs this example, on loopback with ports the OS picks; change both together.
+`service.run` listens over TCP alone at each address, registers with the portmapper for TCP, and serves until its task is canceled, then unregisters. Start it with `io.concurrent` to do other work alongside, as znfsd does. The test "the guide's minimal server binds and serves until canceled" in [root.zig](root.zig) compiles and runs this example, on loopback with ports the OS picks; change both together.
 
 The pieces:
 
@@ -270,7 +270,7 @@ File handles are 64 bytes, a `Handle`: format version, export ID (`exports.expor
 ## Limits
 
 * **Transfers:** reads and writes up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply.
-* **UDP:** replies up to 65,535 bytes, so large reads need TCP; each socket answers one call at a time.
+* **UDP:** `service.run` serves NFS and MOUNT over TCP alone, as over UDP a forged source would make their large replies a flood's amplifier; `server.serveUdp` serves any program over a socket of yours, replies up to 65,535 bytes, one call at a time per socket.
 * **Calls per connection:** a TCP connection, accepted or adopted, answers up to `max_calls` calls at once, each in a task of its own, replying as each finishes, matched by XID. Without a task to spare, a call is answered before the next is read.
 * **Buffers:** each call in flight holds a buffer for its record, grown as its bytes arrive, and then one for its reply: as large as its program's `Program.reply_bound` allows (NFS: 1 KiB, plus READ's, READDIR's, and READDIRPLUS's counts and READLINK's path; MOUNT: a few bytes, plus DUMP's records and EXPORT's rules), else `max_record`.
 * **The pool:** buffers come from a `server.Pool`, by default `Pool.process`, whose `max_bytes` (256 MiB) and `max_bytes_per_address` (64 MiB) calls wait on while some call that isn't waiting holds bytes, so calls can't all wait on each other.

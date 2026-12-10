@@ -76,21 +76,19 @@ test "every suite against libnfsd in-process" {
     var nfs: libnfsd.nfs.Nfs = .init(gpa, &table, &files, "znfst-in".*);
     const programs = [_]libnfsd.server.Program{ mount.program(), nfs.program() };
 
-    // Every program on one port, IPv4 and, where the host has it, IPv6.
+    // Every program on one port, IPv4 and, where the host has it, IPv6,
+    // over TCP alone, as `serve` serves them.
     var listener4 = try (net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
     defer listener4.deinit(io);
     const port = listener4.socket.address.getPort();
     var listener6: ?net.Server = (net.IpAddress{ .ip6 = .loopback(port) }).listen(io, .{ .reuse_address = true }) catch null;
     defer if (listener6) |*l| l.deinit(io);
-    const udp = try (net.IpAddress{ .ip4 = .loopback(port) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
-    defer udp.close(io);
     const options: libnfsd.server.ConnectionOptions = .{ .record_timeout = .fromSeconds(1) };
 
     var group: Io.Group = .init;
     defer group.cancel(io);
     try group.concurrent(io, libnfsd.server.serveTcp, .{ io, gpa, &programs, &listener4, options });
     if (listener6) |*l| try group.concurrent(io, libnfsd.server.serveTcp, .{ io, gpa, &programs, l, options });
-    try group.concurrent(io, libnfsd.server.serveUdp, .{ io, gpa, &programs, udp, null });
 
     const env: h.Env = .{
         .gpa = gpa,

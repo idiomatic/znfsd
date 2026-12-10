@@ -59,7 +59,7 @@ znfsd serve \
 
 * **Foreground:** znfsd logs to stderr and runs until it's stopped ([Stopping](#stopping)). To start it at boot, see [Run it as a service](#run-it-as-a-service).
 * **Addresses:** it listens on every address (`0.0.0.0` and `::`). Give `--bind` once per address to listen on only some.
-* **Ports:** NFS is on 2049 and mount on 20048, over both TCP and UDP. Change them with `--nfs-port` and `--mount-port`.
+* **Ports:** NFS is on 2049 and mount on 20048, over TCP alone: over UDP, forged requests could make znfsd flood others. Every supported client mounts over TCP by default. Change them with `--nfs-port` and `--mount-port`.
 * **Exit status:** 0 on success, 1 on a failure such as a port already taken, and 2 on a usage error or a bad argument, such as a user name no user has.
 
 ## Everyday tasks
@@ -391,8 +391,7 @@ znfsd's memory stays bounded whatever clients send. Limits apply per address, co
 
 * **Mount records:** past the limit, mounting a path not yet recorded fails (SERVERFAULT). An IPv6 /48 gets four addresses' worth in all, as one subscriber may hold a /48.
 * **Connections:** each answers up to 16 calls at once. It's closed after 6 minutes idle, 30 seconds stalled partway through a request, or 2 minutes failing to take a reply.
-* **Transfers:** reads and writes are up to 1 MiB, over TCP; UDP datagrams are up to 65,535 bytes, so large reads need TCP.
-* **Forged addresses:** over UDP, a source address can be forged, so what's counted by address holds only as far as the network stops spoofing, as for any NFS v3 server.
+* **Transfers:** reads and writes are up to 1 MiB.
 * **Many addresses:** eight addresses (or eight IPv6 /64s) together can fill the connection limit.
 * **Inode reuse:** on macOS, FAT and exFAT volumes reuse inode numbers without a generation, so an old handle to a removed file can reach a new one.
 

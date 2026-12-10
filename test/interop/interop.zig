@@ -578,7 +578,8 @@ const Ctx = struct {
         }, .{ .cwd = x.w });
     }
 
-    /// The portmapper holds NFS and MOUNT, and neither NLM nor NSM.
+    /// The portmapper holds NFS and MOUNT, over TCP alone, and neither NLM
+    /// nor NSM.
     fn registersNfsAndMountOnly(x: *Ctx) !bool {
         const r = try x.run(&.{ "rpcinfo", "-p", x.srv }, .{ .timeout = 30 });
         if (r.outcome == .not_found) {
@@ -587,7 +588,9 @@ const Ctx = struct {
         }
         if (!r.ok()) return false;
         if (!x.check(registered(r.output, 100003), "NFS isn't registered", .{}) or
-            !x.check(registered(r.output, 100005), "MOUNT isn't registered", .{})) return false;
+            !x.check(registered(r.output, 100005), "MOUNT isn't registered", .{}) or
+            !x.check(!registeredOverUdp(r.output, 100003), "NFS is registered over UDP", .{}) or
+            !x.check(!registeredOverUdp(r.output, 100005), "MOUNT is registered over UDP", .{})) return false;
         // On loopback, the portmapper is this host's, where its kernel's
         // lockd and statd may be.
         if (x.ns == null) return true;
@@ -1027,6 +1030,20 @@ fn registered(text: []const u8, prog: u32) bool {
     return false;
 }
 
+/// Whether `rpcinfo -p` output lists program `prog` over UDP: a line
+/// whose first word is its number and third `udp`.
+fn registeredOverUdp(text: []const u8, prog: u32) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const first = words.next() orelse continue;
+        if ((std.fmt.parseUnsigned(u32, first, 10) catch continue) != prog) continue;
+        _ = words.next();
+        if (std.mem.eql(u8, words.next() orelse continue, "udp")) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- users
 
 /// The hidden subcommand by which this tool runs a command as another
@@ -1066,6 +1083,8 @@ test "registered finds a program by its number" {
     try std.testing.expect(registered(text, 100005));
     try std.testing.expect(!registered(text, 100021));
     try std.testing.expect(!registered(text, 2049));
+    try std.testing.expect(registeredOverUdp(text, 100005));
+    try std.testing.expect(!registeredOverUdp(text, 100003));
 }
 
 // ---------------------------------------------------------------- processes

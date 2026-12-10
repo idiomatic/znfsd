@@ -94,11 +94,17 @@ pub const Diagnostic = struct {
 };
 
 const Listener = struct {
-    udp: net.Socket,
+    /// The portmapper's alone: NFS and MOUNT are served over TCP only.
+    udp: ?net.Socket,
     tcp: net.Server,
     programs: []const server.Program,
     /// The bound port, for registration.
     port: u16,
+
+    fn close(l: *Listener, io: Io) void {
+        if (l.udp) |udp| udp.close(io);
+        l.tcp.deinit(io);
+    }
 };
 
 /// Binds, registers, and serves `registrations` until canceled.
@@ -112,17 +118,14 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
 
     const binds = try effectiveBinds(arena, config.binds);
     var listeners: std.ArrayList(Listener) = .empty;
-    defer for (listeners.items) |*l| {
-        l.udp.close(io);
-        l.tcp.deinit(io);
-    };
+    defer for (listeners.items) |*l| l.close(io);
     inline for (@typeInfo(Service).@"enum".field_names) |name| {
         const service = @field(Service, name);
         var programs: std.ArrayList(server.Program) = .empty;
         for (registrations) |r| if (r.service == service) try programs.append(arena, r.program);
         if (programs.items.len > 0) {
             for (binds) |bind| {
-                try listeners.append(arena, try listen(io, bind, @field(config.ports, name), programs.items, name, diag));
+                try listeners.append(arena, try listenTcp(io, bind, @field(config.ports, name), programs.items, name, diag));
             }
         }
     }
@@ -164,7 +167,7 @@ fn serveAll(io: Io, gpa: std.mem.Allocator, listeners: []Listener, options: serv
     var group: Io.Group = .init;
     defer group.cancel(io);
     for (listeners) |*l| {
-        try uncancelable.groupConcurrent(&group, io, server.serveUdp, .{ io, gpa, l.programs, l.udp, options.observer });
+        if (l.udp) |udp| try uncancelable.groupConcurrent(&group, io, server.serveUdp, .{ io, gpa, l.programs, udp, options.observer });
         try uncancelable.groupConcurrent(&group, io, server.serveTcp, .{ io, gpa, l.programs, &l.tcp, options });
     }
     try group.await(io);
@@ -207,10 +210,7 @@ pub const Portmapper = struct {
         const arena = arena_state.allocator();
         const programs = try arena.dupe(server.Program, &.{table.program()});
         var listeners: std.ArrayList(Listener) = .empty;
-        errdefer for (listeners.items) |*l| {
-            l.udp.close(io);
-            l.tcp.deinit(io);
-        };
+        errdefer for (listeners.items) |*l| l.close(io);
         for (try effectiveBinds(arena, config.binds)) |address| {
             try listeners.append(arena, try listen(io, address, config.port, programs, "portmap", diag));
         }
@@ -231,10 +231,7 @@ pub const Portmapper = struct {
     }
 
     pub fn deinit(p: *Portmapper, io: Io) void {
-        for (p.listeners) |*l| {
-            l.udp.close(io);
-            l.tcp.deinit(io);
-        }
+        for (p.listeners) |*l| l.close(io);
         p.arena_state.deinit();
     }
 };
@@ -261,6 +258,7 @@ fn isAny6(address: net.IpAddress) bool {
     return address == .ip6 and std.mem.allEqual(u8, &address.ip6.bytes, 0);
 }
 
+/// Listens over UDP and TCP, as the portmapper does.
 fn listen(io: Io, bind: net.IpAddress, port: u16, programs: []const server.Program, name: []const u8, diag: *Diagnostic) Error!Listener {
     var address = bind;
     address.setPort(port);
@@ -271,6 +269,15 @@ fn listen(io: Io, bind: net.IpAddress, port: u16, programs: []const server.Progr
     address.setPort(udp.address.getPort());
     const tcp = address.listen(io, .{ .reuse_address = true }) catch |err| return inUse(err, name, address, diag);
     return .{ .udp = udp, .tcp = tcp, .programs = programs, .port = udp.address.getPort() };
+}
+
+/// Listens over TCP alone, as NFS and MOUNT do: over UDP, a forged source
+/// would make their large replies (READ, READDIRPLUS) a flood's amplifier.
+fn listenTcp(io: Io, bind: net.IpAddress, port: u16, programs: []const server.Program, name: []const u8, diag: *Diagnostic) Error!Listener {
+    var address = bind;
+    address.setPort(port);
+    const tcp = address.listen(io, .{ .reuse_address = true }) catch |err| return inUse(err, name, address, diag);
+    return .{ .udp = null, .tcp = tcp, .programs = programs, .port = tcp.socket.address.getPort() };
 }
 
 fn inUse(err: anytype, name: []const u8, address: net.IpAddress, diag: *Diagnostic) Error {
@@ -331,18 +338,17 @@ fn register(client: *portmap.Client, registrations: []const Registration, listen
             }
         }
     }
-    // None was registered, so any registered from here on is ours.
+    // None was registered, so any registered from here on is ours. TCP
+    // alone, as programs are served over it alone.
     errdefer unregister(client, registrations);
     for (listeners) |l| for (l.programs) |p| {
         var v = p.low;
         while (v <= p.high) : (v += 1) {
-            for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
-                const ok = client.set(.{ .prog = p.prog, .vers = v, .prot = prot, .port = l.port }) catch |err| return noPortmapper(err);
-                // Several bind addresses share a port, so repeats are expected.
-                if (!ok and (client.getport(p.prog, v, prot) catch 0) != l.port) {
-                    diag.set("the portmapper refused program {d} version {d}", .{ p.prog, v });
-                    return error.RegistrationRefused;
-                }
+            const ok = client.set(.{ .prog = p.prog, .vers = v, .prot = .tcp, .port = l.port }) catch |err| return noPortmapper(err);
+            // Several bind addresses share a port, so repeats are expected.
+            if (!ok and (client.getport(p.prog, v, .tcp) catch 0) != l.port) {
+                diag.set("the portmapper refused program {d} version {d}", .{ p.prog, v });
+                return error.RegistrationRefused;
             }
         }
     };
@@ -370,7 +376,9 @@ fn nullHandler(ptr: *anyopaque, ctx: server.Context, call: rpc.Call, results: *I
     return if (call.proc == 0) .success else .proc_unavail;
 }
 
-test "register with an existing portmapper, serve, and unregister" {
+// docs/reference.md, serve, Ports: "over TCP alone"; Portmapper,
+// Registration.
+test "register with an existing portmapper, serve over TCP alone, and unregister" {
     const io = testing.io;
 
     // A stand-in for the system's portmapper, on an ephemeral port.
@@ -396,12 +404,13 @@ test "register with an existing portmapper, serve, and unregister" {
     };
     var diag: Diagnostic = .{};
     var service = try io.concurrent(run, .{ io, testing.allocator, config, &registrations, &diag });
+    errdefer _ = service.cancel(io) catch {};
 
     // Wait for registration, then call the program through its registered port.
     var client: portmap.Client = try .init(io, pmap_udp.address, .{ .raw = .fromSeconds(1), .clock = .awake });
     defer client.deinit();
     const port = for (0..100) |_| {
-        const p = try client.getport(400000, 3, .udp);
+        const p = try client.getport(400000, 3, .tcp);
         if (p != 0) break p;
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.NotRegistered;
@@ -409,20 +418,32 @@ test "register with an existing portmapper, serve, and unregister" {
     // Root registers from a reserved port, as the superuser where only
     // root can bind one.
     const owner: portmap.Owner = if (sys.isRoot() and portmap.ReservedPorts.host == .root_only) .superuser else .unknown;
-    try testing.expectEqual(owner, try pmap.ownerOf(io, 400000, 3, .udp));
+    try testing.expectEqual(owner, try pmap.ownerOf(io, 400000, 3, .tcp));
 
+    // Over TCP, in one record.
     var address = loopback;
     address.setPort(@intCast(port));
-    const sock = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
-    defer sock.close(io);
     var call_buf: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&call_buf);
+    try w.writeInt(u32, 0, .big); // the record mark, filled in below
     const call: rpc.Call = .{ .xid = 5, .prog = 400000, .vers = 3, .proc = 0, .cred = .none, .verf = .none, .args = &.{} };
     try call.encode(.init(&w));
-    try sock.send(io, &address, w.buffered());
-    var in: [64]u8 = undefined;
-    const reply = try sock.receiveTimeout(io, &in, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
-    try testing.expectEqual(24, reply.data.len);
+    std.mem.writeInt(u32, call_buf[0..4], 0x8000_0000 | @as(u32, @intCast(w.end - 4)), .big);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var out_buf: [64]u8 = undefined;
+    var out = stream.writer(io, &out_buf);
+    try out.interface.writeAll(w.buffered());
+    try out.interface.flush();
+    var in_buf: [64]u8 = undefined;
+    var in = stream.reader(io, &in_buf);
+    const reply = try in.interface.takeArray(4 + 24);
+    try testing.expectEqual(0x8000_0000 | 24, std.mem.readInt(u32, reply[0..4], .big));
+
+    // Nothing over UDP: neither registered nor bound, so the port is free.
+    try testing.expectEqual(0, try client.getport(400000, 3, .udp));
+    const udp = try address.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    udp.close(io);
 
     // A second service collides with the first's registration.
     var diag2: Diagnostic = .{};
@@ -430,7 +451,7 @@ test "register with an existing portmapper, serve, and unregister" {
     try testing.expectStringStartsWith(diag2.message(), "program 400000 version 1 is already registered");
 
     _ = service.cancel(io) catch {};
-    try testing.expectEqual(0, try client.getport(400000, 3, .udp));
+    try testing.expectEqual(0, try client.getport(400000, 3, .tcp));
 }
 
 test "a refused registration undoes the others" {
@@ -505,7 +526,7 @@ test "a failed after_bind stops the service, saying why, and unregisters" {
         fn call(ptr: *anyopaque, diag: *Diagnostic) bool {
             const f: *@This() = @ptrCast(@alignCast(ptr));
             // Registered by now, as `after_bind` runs after registering.
-            f.registered = f.pmap.getport(f.io, 400000, 1, .udp) catch 0;
+            f.registered = f.pmap.getport(f.io, 400000, 1, .tcp) catch 0;
             diag.set("can't say hal is ready", .{});
             return false;
         }
@@ -671,7 +692,7 @@ test "no portmapper fails, as root too, unless optional, which says so, or off" 
     try testing.expectStringStartsWith(seen.why[0..seen.len], "no portmapper answers at 127.0.0.1:");
 }
 
-test "a port taken, over UDP or TCP, fails the start, naming it" {
+test "a port taken over TCP fails the start, naming it" {
     const io = testing.io;
     const loopback: net.IpAddress = .{ .ip4 = .loopback(0) };
     var dummy: u8 = 0;
@@ -679,21 +700,18 @@ test "a port taken, over UDP or TCP, fails the start, naming it" {
         .program = .{ .prog = 100005, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler },
         .service = .mount,
     }};
-    const udp = try loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
-    defer udp.close(io);
     var tcp = try loopback.listen(io, .{});
     defer tcp.deinit(io);
-    for ([_]u16{ udp.address.getPort(), tcp.socket.address.getPort() }) |taken| {
-        const config: Config = .{
-            .binds = &.{loopback},
-            .ports = .{ .nfs = 0, .mount = taken },
-            .portmap = .off,
-        };
-        var diag: Diagnostic = .{};
-        try testing.expectError(error.PortInUse, run(io, testing.allocator, config, &registrations, &diag));
-        var want_buf: [64]u8 = undefined;
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "mount: 127.0.0.1:{d} is in use", .{taken}), diag.message());
-    }
+    const taken = tcp.socket.address.getPort();
+    const config: Config = .{
+        .binds = &.{loopback},
+        .ports = .{ .nfs = 0, .mount = taken },
+        .portmap = .off,
+    };
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.PortInUse, run(io, testing.allocator, config, &registrations, &diag));
+    var want_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "mount: 127.0.0.1:{d} is in use", .{taken}), diag.message());
 }
 
 test "canceled while probing for a portmapper, run returns Canceled" {

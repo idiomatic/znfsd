@@ -137,11 +137,11 @@ ID       UID | user name
 * **Mount record limits:** 256 per address and 16384 in all, the last 2048 for addresses with under 16, so a few addresses can't shut out the rest; past them, MNT of a path not yet recorded answers SERVERFAULT; ones an embedder restores exempt
 * **TCP connections:** accepted or adopted, up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
 * **TCP timeouts:** closed when a reply takes over 2 minutes to write, a record part or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle
-* **Wire bounds:** TCP records at most 1 MiB + 4 KiB (`znfsd portmap`'s 64 KiB); UDP datagrams 65535 bytes, one call at a time per socket; AUTH_SYS machine names at most 255 bytes and 16 groups, AUTH_NONE bodies empty, credentials and verifiers 400 bytes, other flavors AUTH_TOOWEAK ([SECURITY.md](../SECURITY.md))
+* **Wire bounds:** TCP records at most 1 MiB + 4 KiB (`znfsd portmap`'s 64 KiB); UDP datagrams (`znfsd portmap`'s, and an embedder's) 65535 bytes, one call at a time per socket; AUTH_SYS machine names at most 255 bytes and 16 groups, AUTH_NONE bodies empty, credentials and verifiers 400 bytes, other flavors AUTH_TOOWEAK ([SECURITY.md](../SECURITY.md))
 * **Logs:** connections' and datagrams' warnings and closings, which strangers cause before any export check, each logged at most once a second, the next counting those left out
 * **Buffer budget:** 256 MiB process-wide, 64 MiB per address; buffers grow as bytes arrive and are sized by what calls ask (§4)
 * **Limit:** many addresses can still fill the connection caps (8 at 128 each, or 8 IPv6 /64s), each idling 6 minutes, and bytes trickled under 30 s apart hold the budget, as the server layer, serving any program, can't tell admitted hosts from strangers
-* **Limit:** over UDP, a source address can be forged, so what's keyed by address (mount records, quotas) holds only as far as the network stops spoofing, as for any NFS v3 server
+* **Limit:** over UDP, which only `znfsd portmap` serves, a source address can be forged, so what it keys by address (SET and UNSET from loopback) holds only as far as the network stops spoofing
 
 ## Files
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
@@ -153,7 +153,8 @@ ID       UID | user name
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
 
 ## serve
-* **Ports:** fixed, not portmapper-assigned: nfs 2049, mount 20048, each on TCP and UDP at every `--bind` (repeatable; default `0.0.0.0` and `::`, which together bind one dual-stack `::` socket) (§4)
+* **Ports:** fixed, not portmapper-assigned: nfs 2049, mount 20048, each over TCP alone at every `--bind` (repeatable; default `0.0.0.0` and `::`, which together bind one dual-stack `::` socket), and registered for TCP alone (§4)
+* **No UDP:** NFS and MOUNT aren't served over UDP, where a forged source would make large replies (READ, READDIRPLUS) a flood aimed at others; every supported client mounts over TCP by default (Windows' inferred), as Linux's `rpc.nfsd` serves none by default (`nfs.conf`'s `udp=n`; inferred); the portmapper keeps UDP
 * **Host NFS services** (macOS `nfsd`, Linux kernel `nfsd`): fail on any port or RPC registration collision
 * **Privilege:** none needed, as its ports are above 1024
 * **Not root:** `serve` never serves as root: started as root without `--run-as USER`, it exits 2 before binding anything, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or give `--run-as`; as root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; prior art: Linux's nfsd squashes root by default (`root_squash`)

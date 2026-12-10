@@ -24,9 +24,9 @@ zig build process-build                         # zig-out/bin/process-test
 | empty lists | `writers=,readers=` admits no UID, the daemon's own and 0 included, to LOOKUP or CREATE, though GETATTR answers; the log shows `writers none; readers none` |
 | `portmap` | `znfsd portmap`, on a spare port, keeps serving after SIGHUP, and SIGINT and SIGTERM end it with exit 0; started with SIGINT ignored, it keeps serving after SIGINT, and SIGTERM ends it |
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
-| accepting backs off | with `RLIMIT_NOFILE` 12, descriptors run out before the cap; queued connections then neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one), and serving resumes once they close |
+| accepting backs off | with `RLIMIT_NOFILE` 8, descriptors run out before the cap; queued connections then neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one), and serving resumes once they close |
 | no portmapper | `serve` without `--no-portmap` warns that no portmapper answers, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`, serves a MNT, and stops with exit 0; Linux only, and only where nothing answers at `127.0.0.1:111` |
-| a taken port | `serve` whose NFS port is taken for UDP exits 1, logging `nfs: 127.0.0.1:PORT is in use`; `portmap` on a port taken for UDP (by a socket answering nothing, so its probe finds no portmapper) exits 1, naming it the same way |
+| a taken port | `serve` whose NFS port is taken for TCP exits 1, logging `nfs: 127.0.0.1:PORT is in use`; `portmap` on a port taken for UDP (by a socket answering nothing, so its probe finds no portmapper) exits 1, naming it the same way |
 | no exports | `serve` with none starts, refuses MNT of its share and of `/`, and logs that it exports nothing |
 | AUTH_NONE | an AUTH_NONE caller gets GETATTR and ACCES for LOOKUP where the lists hold 1001 and 1002, and creates where `writers=65534` |
 | root: `serve` refuses root | `serve` started as root without `--run-as`, and with `--run-as root`, exits 2, its log only the refusal (to run as the exports' owner or give `--run-as`; `--run-as root: that user is root`), so no rule was logged nor port bound |
