@@ -2,7 +2,7 @@
 
 znfsd is an NFS v3 server for Linux and macOS hosts, written in Zig, serving macOS, Linux, and Windows clients. One library, libnfsd, holds the protocols (NFS, MOUNT, and a portmapper); znfsd is its CLI daemon, run as one user, its exports on its command line, storing nothing.
 
-This document covers how it works: processes and tasks, each module's job, the data between them, and the reasons behind them. The rules are in [AGENTS.md](AGENTS.md), which cites this document by section (§); plans and findings are in [DEVELOPMENT.md](DEVELOPMENT.md). "RFC 1813 §x" refers to [NFS v3's specification](docs/specifications/rfc1813.txt).
+This document covers how it works: processes and tasks, each module's job, the data between them, and the reasons behind them. What znfsd does is in [docs/reference.md](docs/reference.md), which cites this document by section (§); plans and findings are in [DEVELOPMENT.md](DEVELOPMENT.md). "RFC 1813 §x" refers to [NFS v3's specification](docs/specifications/rfc1813.txt).
 
 ---
 
@@ -20,7 +20,7 @@ This document covers how it works: processes and tasks, each module's job, the d
 
 ### Non-goals
 
-Left out to keep the server small; each is a decision in [AGENTS.md](AGENTS.md).
+Left out to keep the server small; each is a decision in [docs/reference.md](docs/reference.md).
 
 - **NFS v4.** Deferred, supported by design; its locking is in the protocol.
 - **Network locking (NLM and NSM).** Clients mount with locks kept local (Linux's `nolock` or `local_lock=all`, macOS's `locallocks`, Windows's `-o nolock`), so a lock coordinates programs on one client, not across clients or with the server's own. A client mounting without them asks the portmapper for NLM at its first lock, finds none, and fails or hangs (inferred), which znfsd can't change.
@@ -51,7 +51,7 @@ build.zig            build, test, check, torture steps
 build.zig.zon        the version
 src/
   layering.zig       holds imports to the list below,
-                     and help's text to AGENTS.md's
+                     and help's text to docs/reference.md's
   libnfsd/
     README.md        the embedding guide
     root.zig         libnfsd's public API
@@ -197,7 +197,7 @@ Files are reached through descriptors, never bare paths: a handle's cached path 
 
 An export covers the file system its root is on, as Linux's nfsd does without `crossmnt` or `nohide`: a file belongs to it only if its device, and on Linux its mount (`statx`'s unique mount ID), are the root's (`files.sameFileSystem`), so a bind mount, even of the export's own file system, is another, as Linux's nfsd tells mounts apart, and so is a Btrfs subvolume, which has a device of its own. LOOKUP of an entry on another file system answers ACCES, unless the entry is an export's root, reached then under that export's rule (nested exports, above), and MNT of a path on one does too; READDIR lists the entry by name, as it can't tell without a stat, and READDIRPLUS, which stats each entry, lists it without attributes or handle, as an entry it couldn't stat. Linux's nfsd shows the directory beneath a mount point instead, which a server reaching files by path can't reach. Clients then list the name but can't stat or enter it (inferred). A handle resolved to a file on another file system (something mounted since over its path) is stale (§7).
 
-So every file an export hands out shares its root's file system, and fileids are its inode numbers. A nested export on another file system shows its own beneath its parent's, so a client crossing into it from the parent's mount sees two file systems' fileids: Linux's client takes the changed `fsid` (the device number) for a mount of its own (inferred), and others may see two files share a fileid (a `Limit:` in [AGENTS.md](AGENTS.md)).
+So every file an export hands out shares its root's file system, and fileids are its inode numbers. A nested export on another file system shows its own beneath its parent's, so a client crossing into it from the parent's mount sees two file systems' fileids: Linux's client takes the changed `fsid` (the device number) for a mount of its own (inferred), and others may see two files share a fileid (a `Limit:` in [docs/reference.md](docs/reference.md)).
 
 ---
 
@@ -205,7 +205,7 @@ So every file an export hands out shares its root's file system, and fileids are
 
 ### Sizes
 
-FSINFO's values are in [AGENTS.md](AGENTS.md). `wtpref` 64 KiB steers macOS past a stall, as macOS lowers any larger `wsize` to it; Linux takes it when `wsize` is unset, and gets `wsize=1048576` if it asks; Windows keeps 1 MiB. macOS clients write slowly with WRITEs past 128 KiB against any server, as their client holds each WRITE's 16 KiB mbuf clusters until the reply and sleeps seconds when its pool runs short; without `wsize`, macOS writes 32 KiB.
+FSINFO's values are in [docs/reference.md](docs/reference.md#nfs-procedures). `wtpref` 64 KiB steers macOS past a stall, as macOS lowers any larger `wsize` to it; Linux takes it when `wsize` is unset, and gets `wsize=1048576` if it asks; Windows keeps 1 MiB. macOS clients write slowly with WRITEs past 128 KiB against any server, as their client holds each WRITE's 16 KiB mbuf clusters until the reply and sleeps seconds when its pool runs short; without `wsize`, macOS writes 32 KiB.
 
 ### Writes
 
@@ -213,7 +213,7 @@ Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the re
 
 ### Directory changes and new files
 
-Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory before the reply, RENAME both when they differ, as RFC 1813 §1.6 requires. The directory is opened for lookups only (`O_PATH`, `O_SEARCH`), so its write and search permission suffice, as with Linux's server, without read (0300); macOS syncs that descriptor, but Linux's `fsync` refuses `O_PATH`, so there it's opened again for reading to sync it, else, lacking read, its file system is synced, as for SETATTR's links (below), which means each change in such a directory flushes all the file system's dirty data (a `Limit:` in [AGENTS.md](AGENTS.md)). CREATE and MKDIR sync the new file or directory first; MKDIR's is made owner-readable until its mode is set, so it opens. New files and directories belong to the daemon's user, with the mode the client sent, whatever owner CREATE, MKDIR, SYMLINK, or MKNOD asks for, as a client creating as root sends its own. CREATE UNCHECKED of an existing file, for a writer, applies only the size and syncs only its truncation; a retransmitted EXCLUSIVE CREATE syncs its directory again. A new link, device, or FIFO, and LINK's file, can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the daemon may lack read permission), so it reaches storage with its directory's sync, which journaling file systems carry.
+Changes to directories (CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, and LINK) sync the directory before the reply, RENAME both when they differ, as RFC 1813 §1.6 requires. The directory is opened for lookups only (`O_PATH`, `O_SEARCH`), so its write and search permission suffice, as with Linux's server, without read (0300); macOS syncs that descriptor, but Linux's `fsync` refuses `O_PATH`, so there it's opened again for reading to sync it, else, lacking read, its file system is synced, as for SETATTR's links (below), which means each change in such a directory flushes all the file system's dirty data (a `Limit:` in [docs/reference.md](docs/reference.md)). CREATE and MKDIR sync the new file or directory first; MKDIR's is made owner-readable until its mode is set, so it opens. New files and directories belong to the daemon's user, with the mode the client sent, whatever owner CREATE, MKDIR, SYMLINK, or MKNOD asks for, as a client creating as root sends its own. CREATE UNCHECKED of an existing file, for a writer, applies only the size and syncs only its truncation; a retransmitted EXCLUSIVE CREATE syncs its directory again. A new link, device, or FIFO, and LINK's file, can't be opened safely (a link can't be opened at all, opening a device or FIFO has effects, and the daemon may lack read permission), so it reaches storage with its directory's sync, which journaling file systems carry.
 
 ### Attribute changes
 
@@ -233,7 +233,7 @@ Handles name a file without its path, so they survive renames; they're 64 bytes,
 
 ### Filesystem IDs and fileids
 
-A file system is named by an ID from its UUID where it has one, so handles outlive reboots and remounts that renumber devices (Btrfs's renumber at each mount), as Linux's nfsd's `uuid` fsids do: Linux's `f_fsid` for ext2, 3, and 4, Btrfs (each subvolume its own), ZFS, and F2FS, which derive it from their UUIDs; XFS's UUID (`FS_IOC_GETFSUUID`, hashed); macOS's volume UUID (`ATTR_VOL_UUID`, hashed); else the device number. As an export holds one file system (§5), that's its root's. IDs are worked out once per device and mount (Linux's unique mount ID, never reused, so a reused device number is told apart), for up to 4096 file systems, then afresh each time, so a file system remounted, under another device number too, gets its ID again. macOS keys file systems by device number alone, so there IDs of devices no longer mounted (`getfsstat`) are dropped when a handle is made, at most once a second, as a volume mounted later at an export's root may reuse the number; one mounted before that takes the old volume's ID (a `Limit:` in [AGENTS.md](AGENTS.md)). File systems sharing a UUID (cloned disk images) share an ID; their handles differ by export, and resolve only on their export root's file system.
+A file system is named by an ID from its UUID where it has one, so handles outlive reboots and remounts that renumber devices (Btrfs's renumber at each mount), as Linux's nfsd's `uuid` fsids do: Linux's `f_fsid` for ext2, 3, and 4, Btrfs (each subvolume its own), ZFS, and F2FS, which derive it from their UUIDs; XFS's UUID (`FS_IOC_GETFSUUID`, hashed); macOS's volume UUID (`ATTR_VOL_UUID`, hashed); else the device number. As an export holds one file system (§5), that's its root's. IDs are worked out once per device and mount (Linux's unique mount ID, never reused, so a reused device number is told apart), for up to 4096 file systems, then afresh each time, so a file system remounted, under another device number too, gets its ID again. macOS keys file systems by device number alone, so there IDs of devices no longer mounted (`getfsstat`) are dropped when a handle is made, at most once a second, as a volume mounted later at an export's root may reuse the number; one mounted before that takes the old volume's ID (a `Limit:` in [docs/reference.md](docs/reference.md)). File systems sharing a UUID (cloned disk images) share an ID; their handles differ by export, and resolve only on their export root's file system.
 
 Fileids are inode numbers, unique within the one file system an export holds.
 
@@ -261,7 +261,7 @@ The kernel's handles are connectable (`AT_HANDLE_CONNECTABLE`, Linux 6.13+: ext4
 
 `--run-as USER` is resolved by `users.runAs` ([users.zig](src/znfsd/users.zig)), shared with `znfsd portmap --run-as`: USER is looked up (`getpwnam`; a name no user has exits 2, and for `serve`, a user whose UID is 0, root by any name); without root, USER the process's own user changes nothing and another exits 2, as switching users needs root. As root, `serve` binds every port, probes and registers with the portmapper (from a reserved port, so on Linux the registrations are the superuser's, §4), then, in `Config.after_bind`, before any request is served, drops root for good: `initgroups` for USER's supplementary groups, `setgid`, and `setuid`, which as root sets the real, effective, and saved IDs, in every thread (libc broadcasts them). It then checks that `setuid(0)` fails, and `setgid(0)` too unless USER's GID is 0 (Alpine's `sync`), which it may always set, that the real and effective IDs are USER's, and, on Linux, that no capability is permitted or effective (`capget`); otherwise `serve` stops, exiting 1. A `portmap --run-as` USER whose UID is 0 takes its groups and GID and stays root, with nothing to check, as `portmap` serves no files. Unregistering at exit reuses the registration's socket, still bound to its reserved port. Root gives up `CAP_DAC_READ_SEARCH` with the rest, so files are found by last-known path only (§7).
 
-The UID lists (§5) then sort callers into writers, readers, and others. Owners are shown as stored, not mapped; creation ignores any owner asked for (§6), and SETATTR passes an owner or group other than the file's to the OS, which lets the daemon's user change a group only to one of its own, answering PERM to the rest, as a silent no-op would mislead `cp -p`. Every access is one user's, so writers share everything: any can change or remove any file, sticky directories included (a `Limit:` in [AGENTS.md](AGENTS.md)).
+The UID lists (§5) then sort callers into writers, readers, and others. Owners are shown as stored, not mapped; creation ignores any owner asked for (§6), and SETATTR passes an owner or group other than the file's to the OS, which lets the daemon's user change a group only to one of its own, answering PERM to the rest, as a silent no-op would mislead `cp -p`. Every access is one user's, so writers share everything: any can change or remove any file, sticky directories included (a `Limit:` in [docs/reference.md](docs/reference.md)).
 
 ### Owner override
 
@@ -281,7 +281,7 @@ Changing exports means restarting `serve`. Clients see the server go and come ba
 
 ## 10. Stopping
 
-SIGINT and SIGTERM end `serve`: `sigwait` in the main task wakes, the service's group is canceled, connections close, and NFS and MOUNT are unregistered before it exits 0. `serve` takes SIGHUP in the same `sigwait` and goes on, rather than ending as by default, as there's nothing to reload. `znfsd portmap` waits for SIGINT and SIGTERM alike, canceling its listeners and exiting 0. A process started with SIGINT ignored, as a non-interactive shell starts a `&` job, keeps it ignored, as POSIX intends for background jobs, so only SIGTERM stops it (a `Limit:` in [AGENTS.md](AGENTS.md)): SIGINT is then left out of the blocked and waited set, as Linux hands `sigwait` a blocked signal though it's ignored, where macOS discards it. Each blocks its signals before binding, so one sent once a port listens is waited for, not taken by its default action. A signal is the only way to stop either; a second `serve` on the same ports finds them taken and exits 1.
+SIGINT and SIGTERM end `serve`: `sigwait` in the main task wakes, the service's group is canceled, connections close, and NFS and MOUNT are unregistered before it exits 0. `serve` takes SIGHUP in the same `sigwait` and goes on, rather than ending as by default, as there's nothing to reload. `znfsd portmap` waits for SIGINT and SIGTERM alike, canceling its listeners and exiting 0. A process started with SIGINT ignored, as a non-interactive shell starts a `&` job, keeps it ignored, as POSIX intends for background jobs, so only SIGTERM stops it (a `Limit:` in [docs/reference.md](docs/reference.md)): SIGINT is then left out of the blocked and waited set, as Linux hands `sigwait` a blocked signal though it's ignored, where macOS discards it. Each blocks its signals before binding, so one sent once a port listens is waited for, not taken by its default action. A signal is the only way to stop either; a second `serve` on the same ports finds them taken and exits 1.
 
 ---
 
@@ -340,7 +340,9 @@ Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
 
 ## 14. Build and test
 
-The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) has the commands and test tiers.
+[DEVELOPMENT.md](DEVELOPMENT.md) has the commands and test tiers.
+
+- **Entry points:** `zig build`, `zig build test`, `zig build process` (the process tests alone, which `test` runs too) and `zig build process-build` (their binary, for containers), `zig build torture`, `zig build perf` (`perf-server` and `perf-client`, the performance baseline's guest tools), `zig build interop`, and `zig build check`; Windows and Android aren't hosts.
 
 - **Version:** from [build.zig.zon](build.zig.zon) alone; [build.zig](build.zig) passes it as `build_options.version`, which `znfsd --version` and `znfst --version` print.
 - **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests, the process tests, and the guest tools ([`perf-server` and `perf-client`](tools/perf/README.md), [`interop`](test/interop/README.md)), for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
@@ -350,7 +352,7 @@ The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) 
 - **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
 - **`znfst`:** `zig build torture` makes it ([test/torture/](test/torture/README.md)), an NFS and MOUNT client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes. `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap`; `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd). Judging znfsd, cases of open findings ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run.
 - **Interoperability:** `interop` ([test/interop/](test/interop/README.md)), built by `zig build interop`, as root on Linux: a real `znfsd serve`, run as an unprivileged user with UID lists, in a network namespace of its own with `znfsd portmap`, driven by the kernel's NFS client (with `local_lock=all`) and `znfst --server` and `--target`. Kernel groups skip without an NFS client, or fail with `INTEROP_REQUIRE_KERNEL=1`. It runs the workloads (`mount`, `cp -a`, `rsync`, `git`, `dd`, `ip`) as commands, each with a timeout, and checks what they did itself, comparing trees and files, so guests need no Python or shell beyond the workloads.
-- **CI** ([ci.yml](.github/workflows/ci.yml)): Fedora and Alpine (x86_64 and aarch64), each in a privileged container on a runner that loaded `nfs` and `nfsv3`: `zig build test`, `check`, `build`, `torture`, and the interoperability tests with the kernel's required; macOS: test, build, and `znfst --server`; fuzzing as root on Fedora, ReleaseSafe, `--fuzz=100K` per push and `20M` weekly (stopped at 5 hours), keeping the fuzzer's inputs as an artifact on failure. Pushes and pull requests changing only docs (`*.md` but ARCHITECTURE.md, AGENTS.md, and libnfsd's guide, which tests read; `docs/`; LICENSE) skip it, and tags never do.
+- **CI** ([ci.yml](.github/workflows/ci.yml)): Fedora and Alpine (x86_64 and aarch64), each in a privileged container on a runner that loaded `nfs` and `nfsv3`: `zig build test`, `check`, `build`, `torture`, and the interoperability tests with the kernel's required; macOS: test, build, and `znfst --server`; fuzzing as root on Fedora, ReleaseSafe, `--fuzz=100K` per push and `20M` weekly (stopped at 5 hours), keeping the fuzzer's inputs as an artifact on failure. Pushes and pull requests changing only docs (`*.md` but ARCHITECTURE.md, docs/reference.md, and libnfsd's guide, which tests read; `docs/`; LICENSE) skip it, and tags never do.
 - **Supply chain:** actions pinned by commit, container images by digest, Zig by SHA-256 per platform in [.github/zig.sh](.github/zig.sh), from ziglang.org's index, minisign-checked when pinned; the token is read-only outside the release job.
 - **Releases:** a `vX.Y.Z` tag fails unless it's [build.zig.zon](build.zig.zon)'s version and [CHANGELOG.md](CHANGELOG.md) has its section. Once every check passes, [.github/dist.sh](.github/dist.sh) builds ReleaseSafe archives on each platform's own runner, smoke-testing `--version`: Linux static musl and glibc 2.34+, macOS 13+, each on x86_64 and aarch64, as `znfsd-VERSION-PLATFORM.tar.gz` (`bin/znfsd`, README.md, LICENSE, CHANGELOG.md); then a GitHub Release with the section as notes, `SHA256SUMS`, and build provenance.
 
@@ -358,7 +360,7 @@ The rules are in [AGENTS.md](AGENTS.md#build); [DEVELOPMENT.md](DEVELOPMENT.md) 
 
 ## 15. Status
 
-Everything in sections 2 to 13 is built. Deferred work (NFS v4 and file-system backends) is in [AGENTS.md](AGENTS.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was taken at; those before `60fb088` ran a root daemon acting as each caller, with network locking, and are kept where they still bear on serving, until rerun.
+Everything in sections 2 to 13 is built. Deferred work (NFS v4 and file-system backends) is in [docs/reference.md](docs/reference.md#status) and [DEVELOPMENT.md](DEVELOPMENT.md). Each result names the commit it was taken at; those before `60fb088` ran a root daemon acting as each caller, with network locking, and are kept where they still bear on serving, until rerun.
 
 | Check | Result |
 | --- | --- |

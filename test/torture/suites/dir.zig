@@ -9,12 +9,12 @@ const T = h.T;
 pub const cases = [_]h.Case{
     .{ .name = "dir.readdir-all", .spec = "RFC 1813 §3.3.16 (cookies resume a listing)", .run = readdirAll },
     .{ .name = "dir.readdirplus-all", .spec = "RFC 1813 §3.3.17", .run = readdirplusAll },
-    .{ .name = "dir.toosmall", .spec = "AGENTS.md READDIR and READDIRPLUS (NFS3ERR_TOOSMALL when no entry fits)", .run = toosmall },
-    .{ .name = "dir.toosmall-long-name", .spec = "AGENTS.md READDIR and READDIRPLUS (NFS3ERR_TOOSMALL when no entry fits)", .run = toosmallLongName },
-    .{ .name = "dir.dircount-hint", .spec = "AGENTS.md READDIR and READDIRPLUS (`dircount` a hint the first entry may exceed)", .run = dircountHint },
+    .{ .name = "dir.toosmall", .spec = "docs/reference.md READDIR and READDIRPLUS (NFS3ERR_TOOSMALL when no entry fits)", .run = toosmall },
+    .{ .name = "dir.toosmall-long-name", .spec = "docs/reference.md READDIR and READDIRPLUS (NFS3ERR_TOOSMALL when no entry fits)", .run = toosmallLongName },
+    .{ .name = "dir.dircount-hint", .spec = "docs/reference.md READDIR and READDIRPLUS (`dircount` a hint the first entry may exceed)", .run = dircountHint },
     .{ .name = "dir.bad-cookie", .spec = "RFC 1813 §3.3.16 (NFS3ERR_BAD_COOKIE)", .run = badCookie },
     .{ .name = "dir.verifier-changes", .spec = "RFC 1813 §3.3.16 (cookieverf)", .run = verifierChanges },
-    .{ .name = "dir.reversed-verifier", .spec = "AGENTS.md READDIR and READDIRPLUS (a verifier byte-reversed, as Windows returns it)", .run = reversedVerifier },
+    .{ .name = "dir.reversed-verifier", .spec = "docs/reference.md READDIR and READDIRPLUS (a verifier byte-reversed, as Windows returns it)", .run = reversedVerifier },
     .{ .name = "dir.cookie-zero", .spec = "RFC 1813 §3.3.16 (cookieverf ignored with cookie 0)", .run = cookieZero },
     .{ .name = "dir.not-directory", .spec = "RFC 1813 §3.3.16 (NFS3ERR_NOTDIR)", .run = notDirectory },
 };

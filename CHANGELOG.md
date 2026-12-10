@@ -40,6 +40,7 @@ For those who ran an earlier, untagged build:
 * Clients mount without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
 * `serve` registers NFS and MOUNT alone
 * File handles are format version 2, so earlier builds' handles go stale once and clients remount
+* The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md), word for word: scope, usage, and every decision and `Limit:` line; AGENTS.md is now a map of the docs for agents, and `help`'s text is checked against the new page.
 
 ### Removed
 

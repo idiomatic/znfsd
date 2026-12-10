@@ -274,7 +274,7 @@ test "options: writers and readers only, as IDs joined by +, *, or nothing" {
     try testing.expectEqual(0, empty.readers.list.len);
     // `*` among IDs is all.
     try testing.expectEqual(exports.Uids.all, (try parseExport(arena, "/srv:writers=*+501,readers=art+*", &c)).options.writers);
-    // A later word for one list adds to the earlier one (AGENTS.md's UID lists).
+    // A later word for one list adds to the earlier one (docs/reference.md's UID lists).
     const o = (try parseExport(arena, "/srv:readers=1,readers=2", &c)).options;
     try testing.expectEqualSlices(u32, &.{ 1, 2 }, o.readers.list);
 }

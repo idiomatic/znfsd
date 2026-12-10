@@ -16,7 +16,7 @@
 //! user), `serve --run-as`, and `znfsd portmap` on port 111, with
 //! `--run-as` and with `serve` registering. Elsewhere they skip.
 //!
-//! Each test names the AGENTS.md line it checks.
+//! Each test names the docs/reference.md line it checks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -467,7 +467,7 @@ fn listening(io: Io, port: u16) bool {
 
 // ---------------------------------------------------------------- tests
 
-// AGENTS.md, Daemon, Stopping: "SIGHUP is ignored, rather than ending the
+// docs/reference.md, Daemon, Stopping: "SIGHUP is ignored, rather than ending the
 // daemon as by default".
 test "SIGHUP is ignored" {
     const r = try Run.init();
@@ -485,7 +485,7 @@ test "SIGHUP is ignored" {
     try d.stop();
 }
 
-// AGENTS.md, Daemon, Stopping: "SIGINT or SIGTERM ends `serve` and
+// docs/reference.md, Daemon, Stopping: "SIGINT or SIGTERM ends `serve` and
 // `portmap`, exiting 0".
 test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
     const r = try Run.init();
@@ -500,7 +500,7 @@ test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
     };
 }
 
-// AGENTS.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// docs/reference.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
 // ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
 // does".
 test "serve started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
@@ -519,7 +519,7 @@ test "serve started with SIGINT ignored keeps serving on SIGINT, and SIGTERM end
     try d.stop();
 }
 
-// AGENTS.md, Identity and access, UID lists: "each rule's `writers` and
+// docs/reference.md, Identity and access, UID lists: "each rule's `writers` and
 // `readers` list client UIDs (AUTH_SYS) ..., `*` for all, or nothing
 // (`readers=`) for none; ... a writer is a reader too"; Procedures;
 // ACCESS; and Exports, MNT: "UID lists don't apply".
@@ -587,7 +587,7 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
     try d.stop();
 }
 
-// AGENTS.md, Identity and access, UID lists: "`*` for all"; and "UID 0 is
+// docs/reference.md, Identity and access, UID lists: "`*` for all"; and "UID 0 is
 // an ordinary UID".
 test "UID lists: writers=* admits every UID, and UID 0 only as listed" {
     const r = try Run.init();
@@ -619,7 +619,7 @@ test "UID lists: writers=* admits every UID, and UID 0 only as listed" {
     try again.stop();
 }
 
-// AGENTS.md, Identity and access, Owner override: "the daemon opens a
+// docs/reference.md, Identity and access, Owner override: "the daemon opens a
 // file it owns whatever its mode, ... for writers only, so a writer keeps
 // writing a file it made read-only"; and Owner changes: "SETATTR of an owner or
 // group other than the file's goes to the OS ..., answering what it
@@ -650,7 +650,7 @@ test "a writer writes a file made read-only, a reader can't, and a user's daemon
     try testing.expectEqualStrings("still", try r.read("share/locked"));
 }
 
-// AGENTS.md, Writes and sync, Write verifier: "the start time, so it
+// docs/reference.md, Writes and sync, Write verifier: "the start time, so it
 // changes at each start and clients resend UNSTABLE writes a restart may
 // have lost"; and File handles: "they name a file without its path, so
 // survive renames and restarts" (an export root's, everywhere).
@@ -697,7 +697,7 @@ test "the write verifier is constant within a run and changes at each start, and
     try testing.expectEqualStrings("onetwothree", try r.read("share/f"));
 }
 
-// AGENTS.md, Daemon, Bad values: "... an export that doesn't parse or
+// docs/reference.md, Daemon, Bad values: "... an export that doesn't parse or
 // whose path doesn't resolve ... exits 2 naming it, without the
 // synopsis"; and Exports, Checks.
 test "a bad export exits 2, naming it, without the synopsis or binding a port" {
@@ -722,7 +722,7 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
     try testing.expectEqualStrings(text, try d.logText());
 }
 
-// AGENTS.md, Identity and access, Default lists: "`writers` the
+// docs/reference.md, Identity and access, Default lists: "`writers` the
 // daemon's user's UID (after `--run-as`) and `readers` empty, so an
 // export is its user's alone"; and Start: "`serve` logs each rule as
 // resolved".
@@ -763,7 +763,7 @@ test "by default, an export is the daemon's own UID's alone, as its log says" {
     try testing.expect(std.mem.indexOf(u8, log, "; readers none\n") != null);
 }
 
-// AGENTS.md, Identity and access, User names: "an ID of digits only is a
+// docs/reference.md, Identity and access, User names: "an ID of digits only is a
 // UID, any other a name, looked up once, at start, ... and taken as that
 // UID"; and Start: "names beside their UIDs".
 test "a user name in writers stands for its UID" {
@@ -798,7 +798,7 @@ test "a user name in writers stands for its UID" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), line) != null);
 }
 
-// AGENTS.md, Identity and access, UID lists: "or nothing (`readers=`) for
+// docs/reference.md, Identity and access, UID lists: "or nothing (`readers=`) for
 // none".
 test "empty lists admit no one, not even the daemon's own UID" {
     const r = try Run.init();
@@ -820,7 +820,7 @@ test "empty lists admit no one, not even the daemon's own UID" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none\n") != null);
 }
 
-// AGENTS.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
+// docs/reference.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
 // exiting 0"; Daemon, Stopping: "SIGHUP is ignored".
 test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
     const r = try Run.init();
@@ -853,7 +853,7 @@ test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
     }
 }
 
-// AGENTS.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// docs/reference.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
 // ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
 // does".
 test "portmap started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
@@ -885,7 +885,7 @@ test "portmap started with SIGINT ignored keeps serving on SIGINT, and SIGTERM e
     }
 }
 
-// AGENTS.md, Limits on clients, TCP connections: "up to 1024 in all, half
+// docs/reference.md, Limits on clients, TCP connections: "up to 1024 in all, half
 // the descriptor limit (raised to its hard limit at start)".
 test "connections are capped at half the descriptor limit, and serving resumes once they close" {
     const r = try Run.init();
@@ -918,7 +918,7 @@ test "connections are capped at half the descriptor limit, and serving resumes o
     try d.stop();
 }
 
-// AGENTS.md, Limits on clients, TCP connections: "accepting backs off
+// docs/reference.md, Limits on clients, TCP connections: "accepting backs off
 // while descriptors run out".
 test "accepting backs off while descriptors run out, and resumes once they free" {
     const r = try Run.init();
@@ -978,7 +978,7 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     try testing.expect(d.exit.?.cpu_us < 1_000_000);
 }
 
-// AGENTS.md, Network and portmapper, No portmapper: "finding none,
+// docs/reference.md, Network and portmapper, No portmapper: "finding none,
 // `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and
 // `--no-portmap`, and serves unregistered".
 test "serve with no portmapper warns, naming rpcbind, znfsd portmap, and --no-portmap, and serves" {
@@ -1002,7 +1002,7 @@ test "serve with no portmapper warns, naming rpcbind, znfsd portmap, and --no-po
     }
 }
 
-// AGENTS.md, Exports, No exports: "`serve` given none runs, logging that
+// docs/reference.md, Exports, No exports: "`serve` given none runs, logging that
 // it exports nothing, and answers every MNT ACCES".
 test "serve with no exports runs, refusing every MNT, as its log says" {
     const r = try Run.init();
@@ -1017,7 +1017,7 @@ test "serve with no exports runs, refusing every MNT, as its log says" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), "znfsd: exporting nothing, so every MNT is refused\n") != null);
 }
 
-// AGENTS.md, Identity and access, AUTH_NONE: "served as UID 65534 and GID
+// docs/reference.md, Identity and access, AUTH_NONE: "served as UID 65534 and GID
 // 65534 (`nobody`) ..., so admitted where a list holds 65534 or `*`".
 test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" {
     const r = try Run.init();
@@ -1044,7 +1044,7 @@ test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" 
     try d.stop();
 }
 
-// AGENTS.md, Daemon, Exit status: "1 on failure (a port taken, ...)".
+// docs/reference.md, Daemon, Exit status: "1 on failure (a port taken, ...)".
 test "serve exits 1 on a taken port, naming it" {
     const r = try Run.init();
     defer r.deinit();
@@ -1060,7 +1060,7 @@ test "serve exits 1 on a taken port, naming it" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), want) != null);
 }
 
-// AGENTS.md, Network and portmapper, `portmap` exits 1: "if a port is
+// docs/reference.md, Network and portmapper, `portmap` exits 1: "if a port is
 // taken".
 test "portmap exits 1 on a taken port, naming it" {
     const r = try Run.init();
@@ -1149,7 +1149,7 @@ fn unset(r: *Run, prog: u32, vers: u32) !bool {
     return try dec.u32_() != 0;
 }
 
-// AGENTS.md, Identity and access, Not root: "started as root without
+// docs/reference.md, Identity and access, Not root: "started as root without
 // `--run-as USER`, it exits 2 before binding anything, saying to run it as
 // the exports' owner ... or give `--run-as`"; and `--run-as USER`: "a USER
 // whose UID is 0 (root, or another name for it) exits 2, naming the
@@ -1172,7 +1172,7 @@ test "root: serve refuses root, without --run-as and with --run-as root, exiting
     }
 }
 
-// AGENTS.md, Network and portmapper, Registration: "`serve` registers NFS
+// docs/reference.md, Network and portmapper, Registration: "`serve` registers NFS
 // and MOUNT"; and Daemon, Stopping: "exiting 0 once they've
 // unregistered".
 test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
@@ -1196,7 +1196,7 @@ test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     try pm.stop();
 }
 
-// AGENTS.md, Identity and access, `--run-as USER`: "as root, `serve` binds
+// docs/reference.md, Identity and access, `--run-as USER`: "as root, `serve` binds
 // every port, then takes USER's UID, primary GID, and supplementary groups
 // for good, before serving anything, keeping no capability"; UID lists:
 // "default `writers` the daemon's user's UID (after `--run-as`)"; and
@@ -1254,7 +1254,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     try pm.stop();
 }
 
-// AGENTS.md, Identity and access, `--run-as USER`: "takes USER's UID,
+// docs/reference.md, Identity and access, `--run-as USER`: "takes USER's UID,
 // primary GID, and supplementary groups for good", GID 0 included.
 test "root: serve --run-as a user whose group is root's drops root and serves" {
     const r = try Run.init();
@@ -1281,7 +1281,7 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
     try d.stop();
 }
 
-// AGENTS.md, Network and portmapper, `portmap`: "`--run-as USER` drops
+// docs/reference.md, Network and portmapper, `portmap`: "`--run-as USER` drops
 // root once bound, giving USER nothing"; and Identity and access,
 // `--run-as USER`: "keeping no capability", "`portmap --run-as`
 // likewise".

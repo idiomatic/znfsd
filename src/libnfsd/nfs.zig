@@ -21,7 +21,7 @@ pub const vers: u32 = 3;
 pub const max_transfer: u32 = 1024 * 1024;
 /// WRITE's preferred size (FSINFO `wtpref`). macOS's client lowers its
 /// `wsize` to it, and stalls with WRITEs past 128 KiB as its 16 KiB mbuf
-/// clusters run short (AGENTS.md's Limit), so 64 KiB steers it clear.
+/// clusters run short (docs/reference.md's Limit), so 64 KiB steers it clear.
 pub const pref_write: u32 = 64 * 1024;
 /// The longest name a component may have: `NAME_MAX` on Linux and macOS.
 /// Names (filename3) decode at any length the record holds, so a longer

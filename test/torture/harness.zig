@@ -75,7 +75,7 @@ pub const Env = struct {
 pub const Case = struct {
     /// `suite.name`.
     name: []const u8,
-    /// The AGENTS.md line or RFC section the case checks.
+    /// The docs/reference.md line or RFC section the case checks.
     spec: []const u8,
     run: *const fn (*T) anyerror!void,
 };

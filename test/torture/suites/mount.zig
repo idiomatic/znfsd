@@ -8,22 +8,22 @@ const h = @import("../harness.zig");
 const T = h.T;
 
 pub const cases = [_]h.Case{
-    .{ .name = "mount.export-root", .spec = "RFC 1813 §5.2.1 (MNT); AGENTS.md Exports (AUTH_SYS)", .run = exportRoot },
-    .{ .name = "mount.subdirectory", .spec = "AGENTS.md MNT (a path inside an export)", .run = subdirectory },
-    .{ .name = "mount.missing-inside", .spec = "AGENTS.md MNT", .run = missingInside },
-    .{ .name = "mount.outside", .spec = "AGENTS.md MNT (ACCES unless inside an export)", .run = outside },
-    .{ .name = "mount.missing-outside", .spec = "AGENTS.md MNT (tells nothing of other paths)", .run = missingOutside },
-    .{ .name = "mount.dotdot", .spec = "AGENTS.md MNT; AGENTS.md Paths from clients", .run = dotdot },
-    .{ .name = "mount.link-out", .spec = "AGENTS.md MNT (reached without links)", .run = linkOut },
-    .{ .name = "mount.link-in", .spec = "AGENTS.md MNT; mount.zig canonical paths", .run = linkIn },
-    .{ .name = "mount.dangling-link", .spec = "AGENTS.md MNT (tells nothing of other paths)", .run = danglingLink },
+    .{ .name = "mount.export-root", .spec = "RFC 1813 §5.2.1 (MNT); docs/reference.md Exports (AUTH_SYS)", .run = exportRoot },
+    .{ .name = "mount.subdirectory", .spec = "docs/reference.md MNT (a path inside an export)", .run = subdirectory },
+    .{ .name = "mount.missing-inside", .spec = "docs/reference.md MNT", .run = missingInside },
+    .{ .name = "mount.outside", .spec = "docs/reference.md MNT (ACCES unless inside an export)", .run = outside },
+    .{ .name = "mount.missing-outside", .spec = "docs/reference.md MNT (tells nothing of other paths)", .run = missingOutside },
+    .{ .name = "mount.dotdot", .spec = "docs/reference.md MNT; docs/reference.md Paths from clients", .run = dotdot },
+    .{ .name = "mount.link-out", .spec = "docs/reference.md MNT (reached without links)", .run = linkOut },
+    .{ .name = "mount.link-in", .spec = "docs/reference.md MNT; mount.zig canonical paths", .run = linkIn },
+    .{ .name = "mount.dangling-link", .spec = "docs/reference.md MNT (tells nothing of other paths)", .run = danglingLink },
     .{ .name = "mount.file", .spec = "RFC 1813 §5.2.1 (MNT3ERR_NOTDIR)", .run = file },
-    .{ .name = "mount.hidden", .spec = "AGENTS.md Strangers; AGENTS.md MNT", .run = hidden },
-    .{ .name = "mount.by-address", .spec = "AGENTS.md Rule matching (by address)", .run = byAddress },
-    .{ .name = "mount.export-list", .spec = "AGENTS.md MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
-    .{ .name = "mount.dump-own", .spec = "AGENTS.md MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
-    .{ .name = "mount.umnt", .spec = "AGENTS.md Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
-    .{ .name = "mount.versions-1-2", .spec = "AGENTS.md MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
+    .{ .name = "mount.hidden", .spec = "docs/reference.md Strangers; docs/reference.md MNT", .run = hidden },
+    .{ .name = "mount.by-address", .spec = "docs/reference.md Rule matching (by address)", .run = byAddress },
+    .{ .name = "mount.export-list", .spec = "docs/reference.md MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
+    .{ .name = "mount.dump-own", .spec = "docs/reference.md MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
+    .{ .name = "mount.umnt", .spec = "docs/reference.md Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
+    .{ .name = "mount.versions-1-2", .spec = "docs/reference.md MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
 };
 
 fn exportRoot(t: *T) !void {

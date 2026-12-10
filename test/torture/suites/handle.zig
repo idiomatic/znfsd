@@ -8,18 +8,18 @@ const T = h.T;
 const Fh = cl.Fh;
 
 pub const cases = [_]h.Case{
-    .{ .name = "handle.garbage", .spec = "RFC 1813 §2.6 (NFS3ERR_BADHANDLE); AGENTS.md File handles (format version 2)", .run = garbage },
-    .{ .name = "handle.wrong-length", .spec = "AGENTS.md File handles (64 bytes); SECURITY.md File handles", .run = wrongLength },
+    .{ .name = "handle.garbage", .spec = "RFC 1813 §2.6 (NFS3ERR_BADHANDLE); docs/reference.md File handles (format version 2)", .run = garbage },
+    .{ .name = "handle.wrong-length", .spec = "docs/reference.md File handles (64 bytes); SECURITY.md File handles", .run = wrongLength },
     .{ .name = "handle.too-long", .spec = "RFC 1813 §2.5 (fhandle3 at most NFS3_FHSIZE, 64)", .run = tooLong },
-    .{ .name = "handle.old-version", .spec = "AGENTS.md File handles (format version 2)", .run = oldVersion },
-    .{ .name = "handle.forged-inode", .spec = "AGENTS.md Resolution (else NFS3ERR_STALE)", .run = forgedInode },
-    .{ .name = "handle.wrong-export", .spec = "AGENTS.md Resolution (confined to the handle's export)", .run = wrongExport },
-    .{ .name = "handle.not-admitted", .spec = "AGENTS.md Rule matching; AGENTS.md Strangers", .run = notAdmitted },
+    .{ .name = "handle.old-version", .spec = "docs/reference.md File handles (format version 2)", .run = oldVersion },
+    .{ .name = "handle.forged-inode", .spec = "docs/reference.md Resolution (else NFS3ERR_STALE)", .run = forgedInode },
+    .{ .name = "handle.wrong-export", .spec = "docs/reference.md Resolution (confined to the handle's export)", .run = wrongExport },
+    .{ .name = "handle.not-admitted", .spec = "docs/reference.md Rule matching; docs/reference.md Strangers", .run = notAdmitted },
     .{ .name = "handle.stale-after-remove", .spec = "RFC 1813 §2.6 (NFS3ERR_STALE)", .run = staleAfterRemove },
-    .{ .name = "handle.stale-after-recreate", .spec = "AGENTS.md Generation (a remade file is a different file)", .run = staleAfterRecreate },
+    .{ .name = "handle.stale-after-recreate", .spec = "docs/reference.md Generation (a remade file is a different file)", .run = staleAfterRecreate },
     .{ .name = "handle.stale-directory", .spec = "RFC 1813 §2.6 (NFS3ERR_STALE)", .run = staleDirectory },
-    .{ .name = "handle.survives-rename", .spec = "AGENTS.md Last-known paths (moved by NFS renames)", .run = survivesRename },
-    .{ .name = "handle.child-of-renamed", .spec = "AGENTS.md Last-known paths (moved by NFS renames)", .run = childOfRenamed },
+    .{ .name = "handle.survives-rename", .spec = "docs/reference.md Last-known paths (moved by NFS renames)", .run = survivesRename },
+    .{ .name = "handle.child-of-renamed", .spec = "docs/reference.md Last-known paths (moved by NFS renames)", .run = childOfRenamed },
 };
 
 /// Statuses a malformed handle may get: znfsd's BADHANDLE, or under

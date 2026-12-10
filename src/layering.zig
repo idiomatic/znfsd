@@ -158,14 +158,14 @@ fn usageBlock(agents: []const u8) ?[]const u8 {
 }
 
 // Not about layering, but this is the test that reads the repository.
-test "help's usage text is AGENTS.md's Usage block" {
+test "help's usage text is docs/reference.md's Usage block" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var root = try Io.Dir.cwd().openDir(io, paths.root, .{});
     defer root.close(io);
-    const agents = try root.readFileAlloc(io, "AGENTS.md", arena, .limited(1 << 20));
+    const agents = try root.readFileAlloc(io, "docs/reference.md", arena, .limited(1 << 20));
     const usage = try root.readFileAlloc(io, "src/znfsd/usage.txt", arena, .limited(1 << 20));
     try testing.expectEqualStrings(usageBlock(agents) orelse return error.NoUsageBlock, usage);
 }

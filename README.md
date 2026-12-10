@@ -10,7 +10,7 @@ znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and W
 >
 > Significant portions of this code have been authored by AI.
 
-[AGENTS.md](AGENTS.md) is the authoritative specification, and this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works inside. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
+[docs/reference.md](docs/reference.md) is the complete reference, and this page explains it; [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works inside. The protocol specifications znfsd follows are in [docs/specifications](docs/specifications/README.md). The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
 
 ## What it is
 

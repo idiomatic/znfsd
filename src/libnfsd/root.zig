@@ -18,7 +18,7 @@ pub const nfs = @import("nfs.zig");
 pub const quota = @import("quota.zig");
 pub const uncancelable = @import("uncancelable.zig");
 
-test "defaults are AGENTS.md's values" {
+test "defaults are docs/reference.md's values" {
     const t = std.testing;
     const Limits = quota.Limits;
     // Mount records: per address, in all, the reserve, and whom it's for.
