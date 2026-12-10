@@ -101,7 +101,8 @@ ID       UID | user name
 * **Registration:** `serve` registers NFS and MOUNT with a portmapper found at `127.0.0.1:111` (waking macOS's on-demand `rpcbind` first, §4); it never serves a portmapper
 * **No portmapper:** finding none, `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`, and serves unregistered, as with `--no-portmap`, which neither registers nor warns; clients of an unregistered `serve` must name ports
 * **Multiple instances:** each user may run a `serve` of their own on other ports; only one per host can register, as a portmapper holds one port per program, so the others run with `--no-portmap`, and Windows clients, which can't name ports, reach only the registered one (inferred)
-* **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0; `--run-as USER` drops root once bound, giving USER nothing
+* **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0
+* **`portmap --run-as USER`:** as root, once bound, takes USER's UID, primary GID, and supplementary groups for good, keeping no capability and giving USER nothing more; a USER whose UID is 0 keeps root, as `portmap` serves no files; without root, as `serve`'s `--run-as` without root
 * **`portmap` exits 1:** if a portmapper answers at `127.0.0.1:PORT` (probed as `serve` probes), as two would split registrations, or if a port is taken
 * **`portmap` table:** in memory; at most 1024 mappings, the last 64 the superuser's, SET past them answering false, so DUMP fits a 64 KiB record; maps itself, as `rpcbind` does
 * **`portmap` calls:** SET and UNSET only from loopback; DUMP over UDP only to loopback, as a forged source would make it an amplifier (others ask over TCP); CALLIT answers PROC_UNAVAIL, relaying no calls; TCP limited as the daemon's (below)
@@ -139,8 +140,8 @@ ID       UID | user name
 * **Host NFS services** (macOS `nfsd`, Linux kernel `nfsd`): fail on any port or RPC registration collision
 * **Privilege:** none needed, as its ports are above 1024
 * **Not root:** `serve` never serves as root: started as root without `--run-as USER`, it exits 2 before binding anything, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or give `--run-as`; as root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; prior art: Linux's nfsd squashes root by default (`root_squash`)
-* **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument; `portmap --run-as` likewise, but takes a UID 0 USER, keeping root, as it serves no files
-* **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2; for `serve` and `portmap` alike
+* **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument
+* **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2
 * **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
 
 ## Status

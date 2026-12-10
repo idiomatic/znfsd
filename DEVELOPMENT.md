@@ -6,7 +6,7 @@ Everything [docs/reference.md](docs/reference.md) specifies is built. znfsd took
 
 ## Requirements
 
-* **Zig:** 0.17.1 or later, CI's pin, as [AGENTS.md](AGENTS.md) says; [build.zig.zon](build.zig.zon)'s `minimum_zig_version` still says 0.17.0
+* **Zig:** 0.17.1 or later, as [build.zig.zon](build.zig.zon)'s `minimum_zig_version` and CI's pin say ([AGENTS.md](AGENTS.md) gives why)
 * **Host:** Linux or macOS
 * **Dependencies:** none outside the project
 

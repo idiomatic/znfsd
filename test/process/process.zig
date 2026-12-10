@@ -1281,9 +1281,9 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
     try d.stop();
 }
 
-// docs/reference.md, Portmapper, `portmap`: "`--run-as USER` drops
-// root once bound, giving USER nothing"; and serve, `--run-as USER`:
-// "keeping no capability", "`portmap --run-as` likewise".
+// docs/reference.md, Portmapper, `portmap --run-as USER`: "as root,
+// once bound, takes USER's UID, primary GID, and supplementary groups
+// for good, keeping no capability and giving USER nothing more".
 test "root: portmap --run-as drops root once bound, and still serves" {
     const r = try Run.init();
     defer r.deinit();
