@@ -18,7 +18,7 @@ Each routine covers only what changed since the commit it last looked at; update
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-08 | `8072f78` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-08 | `f9ff801` |
-| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [docs/reference.md](docs/reference.md), and that file's own style | 2026-12-08 | `69c66ed` |
+| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [docs/reference.md](docs/reference.md), and that file's own style | 2026-12-10 | `a911884` |
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers) | 2026-12-08 | `0f1ba9f` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
@@ -329,7 +329,7 @@ From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read who
 Raised by the review, inferred, and not yet assessed:
 
 * **`CAP_DAC_READ_SEARCH` bypasses read and search permission:** granted as the README's systemd unit does for handles, it lets READ, READDIR, LOOKUP, and READLINK reach files whose modes deny the daemon's user, while ACCESS still answers by mode, against [ARCHITECTURE.md](ARCHITECTURE.md) §8's "readers get only what modes allow"
-* **LOOKUP and READDIRPLUS reveal a nested export root's attributes** to hosts its rule doesn't admit ([nfs.zig:476](src/libnfsd/nfs.zig:476), [nfs.zig:620](src/libnfsd/nfs.zig:620)); the handle answers ACCES, but fileid, owner, mode, and times leak
+* **LOOKUP and READDIRPLUS reveal a nested export root's attributes** to hosts its rule doesn't admit ([nfs.zig:477](src/libnfsd/nfs.zig:477), [nfs.zig:621](src/libnfsd/nfs.zig:621)); the handle answers ACCES, but fileid, owner, mode, and times leak
 
 ## Traceability findings
 
@@ -337,6 +337,14 @@ Found by the Spec traceability routine ([Routine](#routine)) at `9ce5d1f`; each 
 
 * **Untested, worth a test:** znfst's `--target` without `--profile` and an XPASS failing the run; GIDs ignored by the UID lists; `serve` writing no file; two `serve`s at one portmapper, the second refused registration; `portmap`'s TCP limits
 * **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10), as the Interoperability routine ran the newest, and macOS and Windows not since `60fb088`; Linux's kernel resolution under an ambient `CAP_DAC_READ_SEARCH` (at `9ce5d1f`, in a Fedora 45 VM); release tags and archives, which run only on a tag; and nothing rejects an action or image pinned by tag rather than digest in [ci.yml](.github/workflows/ci.yml)
+
+## Documentation audit findings
+
+From the documentation audit at `a911884` (2026-12-10); no doc disagrees with the code over intended behavior. Each leaves this list when settled.
+
+* **Low: unchecked copies:** [README.md](README.md)'s usage block repeats [docs/reference.md](docs/reference.md)'s, and [ARCHITECTURE.md](ARCHITECTURE.md) §14 lists the build's entry points and CI's steps, but no test checks either against [usage.txt](src/znfsd/usage.txt), `zig build -l`, or [ci.yml](.github/workflows/ci.yml), as [layering.zig](src/layering.zig) checks the reference's. Fix: extend [layering.zig](src/layering.zig) to the README's block, and to §14's entry points
+* **Low: `znfsd` with no arguments prints help** ([cli.zig:62](src/znfsd/cli.zig:62)), which [docs/reference.md](docs/reference.md)'s Usage doesn't say
+* **Low: a docs reorganization in the first release's notes:** [CHANGELOG.md](CHANGELOG.md)'s Changed line about moving the spec into [docs/reference.md](docs/reference.md) isn't a change users notice; drop it
 
 ## API review findings
 
