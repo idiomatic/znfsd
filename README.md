@@ -121,7 +121,7 @@ znfsd never acts as its clients' users. The host's permissions apply as they do 
 
 **`--run-as USER`:** started as root, znfsd binds its ports and registers as root, then gives root up for good, taking USER's UID, group, and supplementary groups and keeping no capability, before serving anything; a USER whose UID is 0 (root, or another name for it) exits 2. Without root, `--run-as` naming yourself changes nothing, and naming anyone else exits 2, as switching users needs root.
 
-**Never as root:** started as root without `--run-as`, `serve` exits 2, saying to run it as the exports' owner or give `--run-as`. Serving as root, it would let writers make set-ID root programs and device nodes and read files whatever their modes, so a client could take over the server; Linux's server likewise squashes root by default (`root_squash`).
+**Never as root:** started as root without `--run-as`, `serve` exits 2, saying to run it as the exports' owner or give `--run-as`. Started as another user, it exits 2 too if it keeps a way back to root: a real or saved UID of 0, or on Linux any capability but `CAP_DAC_READ_SEARCH`, so grant that one alone. Serving as root, it would let writers make set-ID root programs and device nodes and read files whatever their modes, so a client could take over the server; Linux's server likewise squashes root by default (`root_squash`).
 
 Each export rule says what a client may do, by the UID the client sends (AUTH_SYS):
 

@@ -162,14 +162,22 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, db: users.Datab
 
 /// Whom `serve` runs as: itself, or, started as root, `--run-as`'s user;
 /// null, reported to `stderr`, for root without `--run-as`, a user whose
-/// UID is 0, or as `users.runAs` refuses. Every file access is the
+/// UID is 0, root kept otherwise (`users.retained`), or as `users.runAs`
+/// refuses. Every file access is the
 /// daemon's own, so as root writers could make set-ID root programs and
 /// device nodes and read past file modes, taking the server over.
 fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *Io.Writer) !?struct { user: ?users.User } {
     switch (try users.runAs(arena, name, stderr)) {
         .stay => {
-            if (!libnfsd.sys.isRoot()) return .{ .user = null };
-            try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n");
+            if (libnfsd.sys.isRoot()) {
+                try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n");
+                return null;
+            }
+            switch (users.retained()) {
+                .none => return .{ .user = null },
+                .root_uid => try stderr.writeAll("znfsd: serve won't run with a real or saved UID of 0, from which root could be taken back; start it as the user who owns the exports alone, or as root with --run-as USER\n"),
+                .capabilities => try stderr.writeAll("znfsd: serve won't run with capabilities but CAP_DAC_READ_SEARCH, as writers could use them; grant that one alone (systemd's AmbientCapabilities=), or none\n"),
+            }
             return null;
         },
         .become => |user| {

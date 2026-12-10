@@ -122,6 +122,13 @@ extern "c" fn initgroups(user: [*:0]const u8, group: c_int) c_int;
 /// root clears them unless a securebit says otherwise, there should be
 /// none.
 fn hasCapabilities() bool {
+    const caps = capabilities() orelse return true;
+    return caps.effective | caps.permitted != 0;
+}
+
+/// The calling thread's effective and permitted capabilities, a bit for
+/// each (`CAP_CHOWN` bit 0); null if `capget` fails.
+fn capabilities() ?struct { effective: u64, permitted: u64 } {
     const linux = std.os.linux;
     // `capget`'s version 3 header and two words of each set: std's
     // `cap_user_header_t` has the wrong pid width, and one word.
@@ -129,9 +136,46 @@ fn hasCapabilities() bool {
     const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
     var header: Header = .{ .version = 0x20080522, .pid = 0 };
     var data: [2]Data = @splat(.{ .effective = 0, .permitted = 0, .inheritable = 0 });
-    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&data))) != .SUCCESS) return true;
-    for (data) |d| if (d.effective | d.permitted != 0) return true;
-    return false;
+    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&data))) != .SUCCESS) return null;
+    return .{
+        .effective = @as(u64, data[1].effective) << 32 | data[0].effective,
+        .permitted = @as(u64, data[1].permitted) << 32 | data[0].permitted,
+    };
+}
+
+/// `CAP_DAC_READ_SEARCH`'s bit, the one capability `serve` may hold, for
+/// finding files by the kernel's handle.
+const cap_dac_read_search: u64 = 1 << 2;
+
+/// What, besides an effective UID of 0, would let `serve`'s writers do
+/// as root could.
+pub const Retained = enum {
+    none,
+    /// A real or saved UID of 0, from which root could be taken back.
+    root_uid,
+    /// A permitted capability but `CAP_DAC_READ_SEARCH`.
+    capabilities,
+};
+
+/// What this process, not running as root, keeps of root: on Linux, its
+/// real and saved UIDs and its permitted capabilities; elsewhere, its
+/// real UID, as macOS can't tell its saved one. Ambient capabilities are
+/// permitted too. A failed `capget` counts as capabilities held.
+pub fn retained() Retained {
+    if (builtin.os.tag != .linux) return judge(.{ std.c.getuid(), std.c.geteuid(), std.c.geteuid() }, 0);
+    const linux = std.os.linux;
+    var ids: [3]linux.uid_t = undefined;
+    if (linux.errno(linux.getresuid(&ids[0], &ids[1], &ids[2])) != .SUCCESS) return .root_uid;
+    const caps = capabilities() orelse return .capabilities;
+    return judge(ids, caps.permitted);
+}
+
+/// `retained`'s verdict on real, effective, and saved UIDs and permitted
+/// capabilities.
+fn judge(ids: [3]u32, permitted: u64) Retained {
+    for (ids) |id| if (id == 0) return .root_uid;
+    if (permitted & ~cap_dac_read_search != 0) return .capabilities;
+    return .none;
 }
 
 const testing = std.testing;
@@ -171,4 +215,19 @@ test "the system's database: root by name, and back" {
     try testing.expectEqual(@as(?u32, null), db.uidOf(db.ptr, &@as([300]u8, @splat('a'))));
     try testing.expectEqual(0, (try lookup(arena_state.allocator(), "root")).?.uid);
     try testing.expectEqual(null, try lookup(arena_state.allocator(), "znfsd-no-such-user"));
+}
+
+// docs/reference.md, serve, Root kept otherwise
+test "root kept by a real or saved UID, or a capability but CAP_DAC_READ_SEARCH, is retained" {
+    try testing.expectEqual(Retained.none, judge(.{ 501, 501, 501 }, 0));
+    try testing.expectEqual(Retained.none, judge(.{ 501, 501, 501 }, cap_dac_read_search));
+    try testing.expectEqual(Retained.root_uid, judge(.{ 0, 501, 501 }, 0));
+    try testing.expectEqual(Retained.root_uid, judge(.{ 501, 501, 0 }, 0));
+    // CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID, CAP_MKNOD,
+    // CAP_SETUID, and one in the second word (CAP_SYSLOG).
+    for ([_]u6{ 0, 1, 3, 4, 27, 7, 34 }) |bit| {
+        try testing.expectEqual(Retained.capabilities, judge(.{ 501, 501, 501 }, cap_dac_read_search | @as(u64, 1) << bit));
+    }
+    // As this process runs: unprivileged, none (tests as root skip).
+    if (!libnfsd.sys.isRoot()) try testing.expectEqual(Retained.none, retained());
 }

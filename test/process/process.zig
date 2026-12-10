@@ -169,6 +169,8 @@ const StartOptions = struct {
     ignore_sigint: bool = false,
     /// Its NFS port, else a spare one.
     nfs_port: ?u16 = null,
+    /// As root, run as `nobody` keeping these, as `Child` says.
+    keep: Keep = .{},
 };
 
 /// A `znfsd serve` started by `start` (or a `znfsd portmap`) and ended by
@@ -223,7 +225,7 @@ const Daemon = struct {
         });
         try argv.appendSlice(a, o.args);
         const user: ?User = if (isRoot() and !o.as_root) try serveUser() else null;
-        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user, .ignore_sigint = o.ignore_sigint });
+        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user, .keep = o.keep, .ignore_sigint = o.ignore_sigint });
         return d;
     }
 
@@ -377,9 +379,21 @@ const Child = struct {
     nofile: ?u64 = null,
     /// Runs it as this user, with only their group (Linux, as root).
     user: ?User = null,
+    /// What of root `user` keeps.
+    keep: Keep = .{},
     /// Starts it with SIGINT ignored, as a non-interactive shell starts a
     /// `&` job; else SIGINT is reset to its default.
     ignore_sigint: bool = false,
+};
+
+/// What of root a child run as a `user` keeps, as a service manager or
+/// a set-UID wrapper might leave it.
+const Keep = struct {
+    /// Its real UID stays 0 (`setresuid(0, uid, uid)`), so the exec gives
+    /// it every permitted capability too.
+    real_root: bool = false,
+    /// Ambient capabilities, a bit for each, permitted after the exec.
+    ambient: u64 = 0,
 };
 
 /// Starts `argv` with its output to `log`, as `Child` says, which
@@ -413,9 +427,24 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
             if (builtin.os.tag != .linux) std.c._exit(126);
             const linux = std.os.linux;
             const groups = [_]std.os.linux.gid_t{u.gid};
+            if (o.keep.ambient != 0 and linux.errno(linux.prctl(@backingInt(linux.PR.SET_KEEPCAPS), 1, 0, 0, 0)) != .SUCCESS) std.c._exit(126);
             if (linux.errno(linux.setgroups(1, &groups)) != .SUCCESS or
                 linux.errno(linux.setgid(u.gid)) != .SUCCESS or
-                linux.errno(linux.setuid(u.uid)) != .SUCCESS) std.c._exit(126);
+                linux.errno(linux.setresuid(if (o.keep.real_root) 0 else u.uid, u.uid, u.uid)) != .SUCCESS) std.c._exit(126);
+            if (o.keep.ambient != 0) {
+                // An ambient capability must be permitted and inheritable.
+                const Header = extern struct { version: u32, pid: c_int };
+                const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+                var header: Header = .{ .version = 0x20080522, .pid = 0 };
+                const lo: u32 = @truncate(o.keep.ambient);
+                const hi: u32 = @truncate(o.keep.ambient >> 32);
+                const data = [2]Data{ .{ .effective = 0, .permitted = lo, .inheritable = lo }, .{ .effective = 0, .permitted = hi, .inheritable = hi } };
+                if (linux.errno(linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&data))) != .SUCCESS) std.c._exit(126);
+                for (0..64) |bit| {
+                    if (o.keep.ambient >> @intCast(bit) & 1 == 0) continue;
+                    if (linux.errno(linux.prctl(@backingInt(linux.PR.CAP_AMBIENT), linux.PR.CAP_AMBIENT_RAISE, bit, 0, 0)) != .SUCCESS) std.c._exit(126);
+                }
+            }
         }
         if (builtin.os.tag == .linux) _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_PDEATHSIG), @backingInt(std.os.linux.SIG.KILL), 0, 0, 0);
         if (std.c.dup2(null_file.handle, 0) < 0 or std.c.dup2(log_file.handle, 1) < 0 or std.c.dup2(log_file.handle, 2) < 0) std.c._exit(126);
@@ -1170,6 +1199,37 @@ test "root: serve refuses root, without --run-as and with --run-as root, exiting
         // Refused before any rule is logged or any port bound.
         try testing.expectEqualStrings(c[1], try d.logText());
     }
+}
+
+// docs/reference.md, serve, Root kept otherwise: "started as another
+// user, `serve` exits 2 likewise, before binding anything, if its real
+// UID is 0 ... or if on Linux it holds any permitted capability but
+// `CAP_DAC_READ_SEARCH`".
+test "root: serve refuses a real UID of 0 and capabilities but CAP_DAC_READ_SEARCH, and serves with that one" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    const share = try std.fmt.allocPrint(r.arena.allocator(), "{s}::127.0.0.1", .{r.share});
+    const cap_chown = 1 << 0;
+    const cap_dac_read_search = 1 << 2;
+    const cases = [_]struct { Keep, []const u8 }{
+        .{ .{ .real_root = true }, "znfsd: serve won't run with a real or saved UID of 0, from which root could be taken back; start it as the user who owns the exports alone, or as root with --run-as USER\n" },
+        .{ .{ .ambient = cap_chown }, "znfsd: serve won't run with capabilities but CAP_DAC_READ_SEARCH, as writers could use them; grant that one alone (systemd's AmbientCapabilities=), or none\n" },
+        .{ .{ .ambient = cap_chown | cap_dac_read_search }, "znfsd: serve won't run with capabilities but CAP_DAC_READ_SEARCH, as writers could use them; grant that one alone (systemd's AmbientCapabilities=), or none\n" },
+    };
+    for (cases) |c| {
+        var d = try Daemon.spawnOnly(r, .{ .keep = c[0], .args = &.{share} });
+        defer d.deinit();
+        try testing.expectEqual(@as(?u8, 2), (try d.wait(10_000)).code);
+        // Refused before any rule is logged or any port bound.
+        try testing.expectEqualStrings(c[1], try d.logText());
+    }
+    // CAP_DAC_READ_SEARCH alone, as README's systemd unit grants it.
+    var d = try Daemon.start(r, .{ .keep = .{ .ambient = cap_dac_read_search }, .args = &.{share} });
+    defer d.deinit();
+    errdefer d.showLog();
+    try testing.expectEqual(cap_dac_read_search, (try Ids.of(r, d.pid)).cap_prm);
+    try d.stop();
 }
 
 // docs/reference.md, Portmapper, Registration: "`serve` registers NFS
