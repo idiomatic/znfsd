@@ -12,7 +12,7 @@ The first release.
 * One user: `serve` runs as whoever starts it, reading and writing every file as that user, so it needs no privilege, and new files are that user's; it never serves as root, as writers could make set-ID root programs and device nodes and read past file modes: it exits 2 started as root without `--run-as`, or as another user keeping a real or saved UID of 0 or, on Linux, any capability but `CAP_DAC_READ_SEARCH`
 * `--run-as USER`: `serve` binds and registers as root, from a reserved port on loopback that skips those host services are assigned (`/etc/bindresvport.blacklist`, as `bindresvport` does), then takes USER's UID, GID (0 included), and groups for good, keeping no capability, before serving, refusing a USER whose UID is 0; without root, naming oneself changes nothing
 * Exports on `serve`'s command line, `PATH[:OPTIONS[:CLIENTS]]`, with clients as CIDRs, addresses, or `*` (every address but loopback, which a rule must name), the most specific winning whole; nothing is stored, and a bad export exits 2, naming it; with no exports, `serve` runs, refusing every mount
-* Reserved ports: NFS and MOUNT take calls only from source ports below 1024, as Linux's server does by default, so a client's unprivileged users can't claim other UIDs; the `insecure` export option takes calls from any port; macOS clients mount with `resvport`, or their rules give `insecure`
+* Reserved ports: NFS and MNT take calls only from source ports below 1024, as Linux's server does by default, so a client's unprivileged users can't claim other UIDs; the `insecure` export option takes calls from any port; macOS clients mount with `resvport`, or their rules give `insecure`
 * UID lists: each rule's `writers=` and `readers=` name the AUTH_SYS UIDs, or user names, looked up once at start, that may change and read files, `*` for all (among other IDs too), or nothing for none, a list given twice adding to the first; by default the daemon's user writes and no one else reads, so an export is private until shared; other admitted callers get attributes and mounts only, and ACCESS answers by the lists, within the daemon's own access
 * AUTH_NONE calls count as UID 65534 (`nobody`), as with Linux's server; other credential flavors are refused as too weak
 * `serve` logs each rule at start as resolved: path, client, writers, readers, `setid`, and `insecure`, names beside UIDs, and warns of each that lets every host (`*`) write
@@ -44,7 +44,7 @@ For those who ran an earlier, untagged build:
 * `serve` registers NFS and MOUNT alone
 * File handles are format version 2, so earlier builds' handles go stale once and clients remount
 * NFS and MOUNT are served over TCP alone, not UDP
-* NFS and MOUNT take calls only from reserved source ports unless the rule is `insecure` (Reserved ports, above)
+* NFS and MNT take calls only from reserved source ports unless the rule is `insecure` (Reserved ports, above)
 * `*` no longer covers loopback: name `127.0.0.1` or `::1` to mount from the server itself
 * Modes clients set lose set-UID and set-GID unless the rule gives `setid`
 

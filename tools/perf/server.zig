@@ -113,7 +113,8 @@ fn storage(g: Guest, gib: u32) !void {
 
 /// znfsd as the test user, the export's owner, with only
 /// CAP_DAC_READ_SEARCH (to find files by handle), on its fixed ports,
-/// registered with the VM's rpcbind; the test user writes, all read.
+/// registered with the VM's rpcbind; the test user writes, all read;
+/// `insecure`, as the Mac's mount as a user can't take `resvport`.
 fn znfsd(g: Guest, bin: []const u8, clients: []const u8) !void {
     _ = try g.succeeds(60, &.{ "systemctl", "stop", "nfs-server", "rpc-statd", "nfs-mountd" });
     _ = try g.succeeds(30, &.{ "exportfs", "-ua" });
@@ -123,7 +124,7 @@ fn znfsd(g: Guest, bin: []const u8, clients: []const u8) !void {
     // Installed where SELinux lets systemd run it, as znfsd for pidof.
     try g.run(30, &.{ "install", "-m", "755", bin, "/usr/local/bin/znfsd" });
     _ = try g.succeeds(30, &.{ "restorecon", "/usr/local/bin/znfsd" });
-    const spec = try std.fmt.allocPrint(g.arena, "{s}:writers={d},readers=*:{s}", .{ export_path, guest.uid, clients });
+    const spec = try std.fmt.allocPrint(g.arena, "{s}:writers={d},readers=*,insecure:{s}", .{ export_path, guest.uid, clients });
     try g.run(30, &.{
         "systemd-run",                             "--unit=znfsd-perf",    "--collect",
         "-p",                                      "User=" ++ guest.user,  "-p",
