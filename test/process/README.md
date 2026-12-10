@@ -3,9 +3,12 @@
 [process.zig](process.zig) runs the built `znfsd` as processes of its own, unprivileged, and checks what only a real `serve` shows: its signals, its starts and stops, its UID lists as a client sees them, and its descriptor limit; its root cases, only in a throwaway Linux container, check what needs root and a portmapper on port 111. Each test names the [docs/reference.md](../../docs/reference.md) line it checks, as `docs/reference.md, Section, Term`. `zig build test` runs them; `zig build process` runs them alone.
 
 ```sh
-zig build process                               # these tests only
-zig build process -Dtest-filter=SIGHUP          # one of them
-zig build process-build                         # zig-out/bin/process-test
+# these tests only
+zig build process
+# one of them
+zig build process -Dtest-filter=SIGHUP
+# zig-out/bin/process-test
+zig build process-build
 ```
 
 | Test | Checks |

@@ -4,7 +4,7 @@
 
 ```sh
 zig build && zig build torture && zig build interop
-zig-out/bin/interop               # or: ... PATH/TO/znfsd [PATH/TO/znfst]
+zig-out/bin/interop     # or: interop ZNFSD [ZNFST]
 ```
 
 ```
@@ -29,10 +29,12 @@ Kernel tests need root, the host's `nfs` module, and a privileged container (`--
 Apple's `container` kernel has no NFS client (6.18, `CONFIG_NFS_FS` unset, no modules), so there the kernel group skips and the others run; the kernel group runs only in CI's VMs, or in a Linux VM (terrarium). On a Mac, build static Linux binaries on the host:
 
 ```sh
-zig build -Dtarget=aarch64-linux-musl --prefix var/linux install torture interop
+zig build install torture interop \
+  -Dtarget=aarch64-linux-musl --prefix var/linux
 container run --rm --memory 1g --cap-add ALL \
   -v "$PWD/var/linux/bin:/b" alpine:latest sh -c \
-  'apk add iproute2 util-linux git rsync coreutils rpcbind &&
+  'apk add iproute2 util-linux git rsync \
+     coreutils rpcbind &&
    /b/interop /b/znfsd /b/znfst'
 ```
 

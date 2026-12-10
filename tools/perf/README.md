@@ -3,11 +3,17 @@
 [`perf-server`](server.zig) and [`perf-client`](client.zig) run the [Performance](../../DEVELOPMENT.md#performance) baseline: znfsd (as the user `perf`, the export's owner, with only `CAP_DAC_READ_SEARCH`, `writers=501,readers=*`) and Linux's kernel nfsd in one Fedora VM, a Linux client in another, on terrarium's `znfsd` named network ([Test tiers](../../DEVELOPMENT.md#test-tiers)). They're guest tools, static Zig binaries built on the host, sharing [guest.zig](../guest.zig); each command runs system commands (`dnf`, `mount`, `dd`, `fio`, `strace`, `perf`) with a timeout of its own and kills a command's whole process group past it, as coreutils' `timeout` does. Give each `exec` a timeout too. Exit status 0, 1 on a failure (said on stderr), and 2 on a usage error, which prints the synopsis.
 
 ```
-perf-server prep | user | storage [GIB] | znfsd BIN | kernel | stop | drop | trim | cpu
-            | syncs SECONDS | profile SECONDS OUT [znfsd|all] | report OUT
-perf-client prep | user | mount SERVER [OPTIONS] | umount | drop | seqwrite MIB | seqread
-            | untar TAR | gitcommit | gitstatus | find | rm | dirops COUNT
-            | fio RW DEPTH JOBS [SECONDS] | stat COUNT | lookup COUNT
+perf-server prep | user | storage [GIB]
+          | znfsd BIN | kernel | stop | drop | trim
+          | cpu | syncs SECONDS
+          | profile SECONDS OUT [znfsd|all]
+          | report OUT
+perf-client prep | user | mount SERVER [OPTIONS]
+          | umount | drop | seqwrite MIB | seqread
+          | untar TAR | gitcommit | gitstatus | find
+          | rm | dirops COUNT
+          | fio RW DEPTH JOBS [SECONDS]
+          | stat COUNT | lookup COUNT
 ```
 
 `perf-server` takes `CLIENTS` (default `192.168.213.0/24`) and `KERNEL_BLOCK` (`kernel`'s `max_block_size`, default 1 MiB) from the environment. `perf-client`'s workloads run as the user `perf` (UID and GID 501): commands through `runuser -u perf`, and `dirops`, `stat`, and `lookup` in the tool itself, which drops to that user and group alone first. Each prints `NAME VALUE UNIT` lines.
@@ -17,20 +23,24 @@ perf-client prep | user | mount SERVER [OPTIONS] | umount | drop | seqwrite MIB 
 Start them one at a time: two started at once both failed the `linux/network-dhcp` tweak terrarium runs on named networks. On 2026-12-08 even one at a time, the second (the client) failed it three times while the server ran; started first, the client came up, then the server, but the named network gave both dynamic addresses (.6 and .5), not their reserved ones, and the client's NAT interface had no carrier, so it couldn't reach the internet (copy the tree in with `terrarium put`). Check `ip -br addr` before using the addresses below.
 
 ```sh
-terrarium start Fedora-Cloud-Base-Generic-45-1.4.aarch64 --provision cloud-init \
-  --ephemeral --memory 4096 --network znfsd:server     # 192.168.213.10
-terrarium start Fedora-Cloud-Base-Generic-45-1.4.aarch64 --provision cloud-init \
-  --ephemeral --memory 4096 --network znfsd:fedora     # 192.168.213.20
+fedora=Fedora-Cloud-Base-Generic-45-1.4.aarch64
+# server: 192.168.213.10
+terrarium start $fedora --provision cloud-init \
+  --ephemeral --memory 4096 --network znfsd:server
+# client: 192.168.213.20
+terrarium start $fedora --provision cloud-init \
+  --ephemeral --memory 4096 --network znfsd:fedora
 ```
 
 The prepared layers `znfsd-fedora45-server` and `znfsd-fedora45-client` ([Test tiers](../../DEVELOPMENT.md#test-tiers)) skip `prep`'s install and the client's reboot. Build znfsd and the tools on the Mac and copy them in:
 
 ```sh
-zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd-linux
-zig build perf -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe --prefix /tmp/znfsd-linux
-terrarium put SERVER /tmp/znfsd-linux/bin/znfsd /root/znfsd
-terrarium put SERVER /tmp/znfsd-linux/bin/perf-server /root/perf-server
-terrarium put CLIENT /tmp/znfsd-linux/bin/perf-client /root/perf-client
+zig build install perf -Dtarget=aarch64-linux-musl \
+  -Doptimize=ReleaseSafe --prefix var/linux
+b=var/linux/bin
+terrarium put SERVER $b/znfsd /root/znfsd
+terrarium put SERVER $b/perf-server /root/perf-server
+terrarium put CLIENT $b/perf-client /root/perf-client
 ```
 
 ## Setup
@@ -57,4 +67,4 @@ Then `perf-server report OUT` prints the profile's top costs by self time and in
 
 ## macOS
 
-On the `macos-27.2-quiet` layer with `--memory 4096 --network znfsd:mac` (take the `vm-memory` lock first): `mount_nfs -o vers=3,tcp,rsize=1048576,wsize=65536 192.168.213.10:/srv/perf ~/m` as the user, then `nfsstat -m`; `wsize` past 128 KiB measures macOS's client [limit](../../docs/reference.md) instead of the server. The first access from `exec` raises a "terrarium-helper would like to access files on a network volume" prompt; click Allow in a screenshot. Don't switch servers under a mounted Mac: its `hard` mount hangs the helper, and every later `exec` with it; `umount` first. Time writes through `umount`, as `sync` returns at once on macOS NFS. `sudo -n` works in the VM, so `sudo spindump PID 3 -stdout` shows where a process waits, and `netstat -m` the 16 KiB mbuf clusters the client's WRITEs use.
+On the `macos-27.2-quiet` layer with `--memory 4096 --network znfsd:mac` (take the `vm-memory` lock first): `mount_nfs -o vers=3,tcp,rsize=1048576,wsize=65536 192.168.213.10:/srv/perf ~/m` as the user, then `nfsstat -m` (unrun since reserved ports: `perf-server znfsd`'s export isn't `insecure`, and a user's mount can't take `resvport`, so it's refused until one changes); `wsize` past 128 KiB measures macOS's client [limit](../../docs/reference.md) instead of the server. The first access from `exec` raises a "terrarium-helper would like to access files on a network volume" prompt; click Allow in a screenshot. Don't switch servers under a mounted Mac: its `hard` mount hangs the helper, and every later `exec` with it; `umount` first. Time writes through `umount`, as `sync` returns at once on macOS NFS. `sudo -n` works in the VM, so `sudo spindump PID 3 -stdout` shows where a process waits, and `netstat -m` the 16 KiB mbuf clusters the client's WRITEs use.

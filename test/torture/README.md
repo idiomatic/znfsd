@@ -6,8 +6,9 @@
 zig build torture
 zig build
 zig-out/bin/znfst --server zig-out/bin/znfsd
-zig-out/bin/znfst --target 192.168.213.10 --profile linux \
-  --nfs-port 2049 --mount-port 20048 --rw /srv/rw --ro /srv/ro
+zig-out/bin/znfst --target 192.168.213.10 \
+  --profile linux --nfs-port 2049 --mount-port 20048 \
+  --rw /srv/rw --ro /srv/ro
 ```
 
 * `--server PATH` starts that znfsd as the user running `znfst`, which mustn't be root, as znfsd won't serve as root, bound to `127.0.0.1`, and `::1` where the host has IPv6, on two consecutive ports from one picked at random in 20000–49999 (tried again, up to four times, on a collision), with `--no-portmap`, its exports and log in `var/torture/ID/` (removed afterward unless `--keep`), and judges it as profile `znfsd`, printing its log's tail after a failure. It's ready once NULL answers on its NFS and MOUNT ports and MNT mounts its own `rw`, so no other server can stand in for it.

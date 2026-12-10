@@ -113,7 +113,7 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 
 1. **`zig build test`**, no root: unit tests; loopback tests running libnfsd in-process on ephemeral ports against an in-project RPC client; the fuzz targets' fixed inputs; [znfst](test/torture/README.md)'s self-tests (every case against libnfsd in-process); and the [process tests](test/process/README.md).
 2. **Protocol tests:** [znfst](test/torture/README.md) against a znfsd of its own, unprivileged on loopback (`zig-out/bin/znfst --server zig-out/bin/znfsd`, adding `--slow` for the record timeout), sending what a kernel client wouldn't; `--target` with `--profile linux` judges Linux's kernel nfsd for comparison.
-3. **Unprivileged daemon with kernel clients:** `znfsd serve` on the host as yourself, under the `nfs-ports` lock (`.coordination/README.md`). Every `rpcbind` tried (macOS 27.2; Alpine, Ubuntu, and Fedora) accepts registrations from non-root over loopback, and macOS's on-demand `rpcbind` starts when any user connects to `/var/run/portmap.socket`. Without a portmapper, use `--no-portmap` and mount with explicit ports ([README.md](README.md)). Clients mount with local locks (`local_lock=all`, `locallocks`, `-o nolock`).
+3. **Unprivileged daemon with kernel clients:** `znfsd serve` on the host as yourself, under the `nfs-ports` lock (`.coordination/README.md`). Every `rpcbind` tried (macOS 27.2; Alpine, Ubuntu, and Fedora) accepts registrations from non-root over loopback, and macOS's on-demand `rpcbind` starts when any user connects to `/var/run/portmap.socket`. Without a portmapper, use `--no-portmap` and mount with explicit ports ([README.md](README.md)). Clients mount with local locks (`local_lock=all`, `locallocks`, `-o nolock`); macOS clients also with `resvport`, or their rules `insecure`.
 4. **Full stack, isolated:** znfsd in a VM or container, kernel clients in terrarium VMs ([below](#vms-and-containers)): Connectathon from Linux and macOS clients, handles across a restart, and a Windows smoke test.
 
 **CI** ([ci.yml](.github/workflows/ci.yml)) runs tiers 1 and 2 on Fedora and Alpine, x86_64 and aarch64, as root in privileged containers (the process tests' root cases included), and on macOS unprivileged; then [`interop`](test/interop/README.md) on Linux: the kernel's NFS client, with `local_lock=all`, against an unprivileged znfsd with UID lists in a network namespace of its own with `znfsd portmap`, and znfst against both a znfsd of its own and the running server. That's the share of tier 4 one Linux machine can do; macOS and Windows clients and Connectathon stay manual.
@@ -144,7 +144,7 @@ Apple's `container` (after `container system start`) runs static `aarch64-linux-
 * **As a user:** run each suite as one, to cover a caller who isn't root: `cd SUITE && NFSTESTDIR=MOUNTPOINT/DIR ./runtests -t`. Copy the tree for the user with `cp -a`, as newer timestamps make a suite rebuild, which fails under `dash`.
 * **Reading results:** on 2026-12-08 the script's own `bash` (Fedora 45's 5.3.15) crashed with SIGSEGV after "All tests completed" (`procsub_clear` in `termsig_handler`), exiting 139 and leaving the mount, though every suite passed; read the log's summaries, not the exit status. General's summary reads 0.0 s throughout, as its compiles take 0.1–0.4 s; its `.time` files on the mount show them.
 * **Images:** Fedora's Cloud Base Generic image (`terrarium start --provision cloud-init`) serves as client and server; Ubuntu's desktop ISO as a client with `--provision cloud-init --tweak ubuntu-no-welcome` (its live session needs `pkg-config` too).
-* **macOS client:** it lacks developer tools, so build on the host: in `tests.init.sh`'s MacOSX case, add `-DSTDARG` and `-std=gnu89` with clang's newer errors downgraded (`-Wno-error=` for `implicit-function-declaration`, `implicit-int`, `int-conversion`, `incompatible-function-pointer-types`, `incompatible-pointer-types`, and `return-type`), then `make FSTYPE=nfs OS=MacOSX` (`tools/` fails to build and isn't needed), and send the built tree to the VM as a tarball. In the VM, mount as the user with `mount_nfs -o vers=3,tcp,locallocks`, run basic with `runtests -t`, and special by copying its built directory into its test directory and running `sh runtests` there. General compiles code on the mount, so it needs the developer tools in the VM.
+* **macOS client:** it lacks developer tools, so build on the host: in `tests.init.sh`'s MacOSX case, add `-DSTDARG` and `-std=gnu89` with clang's newer errors downgraded (`-Wno-error=` for `implicit-function-declaration`, `implicit-int`, `int-conversion`, `incompatible-function-pointer-types`, `incompatible-pointer-types`, and `return-type`), then `make FSTYPE=nfs OS=MacOSX` (`tools/` fails to build and isn't needed), and send the built tree to the VM as a tarball. In the VM, mount as the user with `mount_nfs -o vers=3,tcp,locallocks`, the export `insecure`, as `resvport` needs root, run basic with `runtests -t`, and special by copying its built directory into its test directory and running `sh runtests` there. General compiles code on the mount, so it needs the developer tools in the VM.
 * **Long names:** Linux and macOS clients refuse names past 255 bytes themselves, from PATHCONF, so they never send znfsd one; the loopback tests and znfst cover NAMETOOLONG.
 
 ### macOS clients
@@ -190,7 +190,7 @@ A routine's open findings go in a section of their own here, named for the routi
 
 ### Review findings
 
-From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line. None open; the two it raised for the security audit (M4 and L1 there) are fixed.
+From the code review of `f9ff801..8072f78` (2026-12-08), in three parts read whole; proven by a scratch test unless marked inferred; each leaves this list when fixed or accepted as a `Limit:` line. None open.
 
 ### Security audit findings
 
@@ -205,8 +205,8 @@ Checked and found sound: link-free opens in every component (`openat2` with `RES
 #### Not covered
 
 * **Spoofed loopback sources:** whether macOS drops a datagram from another host claiming `127.0.0.1` to `znfsd portmap`, which would let it SET and UNSET (`isLocal`); Linux drops such martians
-* **Clients' reserved ports:** whether Windows' client calls from one, which H1's fix (a) needs (inferred yes, by its `UseReservedPorts`)
-* **Not run:** L3's automount trigger, any fuzzing (the Fuzzing campaign routine is due); the kernel's handling of forged kernel handles, which `open_by_handle_at` decodes with `CAP_DAC_READ_SEARCH`
+* **Clients' reserved ports:** whether Windows' client calls from one, as rules without `insecure` need (inferred yes, by its `UseReservedPorts`)
+* **Not run:** an MNT path triggering an automount (MNT now refuses a path outside the caller's exports before any lookup), any fuzzing (the Fuzzing campaign routine is due); the kernel's handling of forged kernel handles, which `open_by_handle_at` decodes with `CAP_DAC_READ_SEARCH`
 * **Read lightly:** [cli.zig](src/znfsd/cli.zig) and [arguments.zig](src/znfsd/arguments.zig) (trusted input), [uncancelable.zig](src/libnfsd/uncancelable.zig), znfst, and the perf tools beyond [guest.zig](tools/guest.zig)
 
 ### Documentation audit findings
@@ -215,7 +215,6 @@ From the documentation audit at `a911884` (2026-12-10); no doc disagrees with th
 
 * **Low: unchecked copies:** [ARCHITECTURE.md](ARCHITECTURE.md) §14 lists the build's entry points and CI's steps, but no test checks it against `zig build -l` or [ci.yml](.github/workflows/ci.yml), as [layering.zig](src/layering.zig) checks the reference's Usage block against [usage.txt](src/znfsd/usage.txt); [README.md](README.md) no longer repeats that block, linking to it instead. Fix: extend [layering.zig](src/layering.zig) to §14's entry points
 * **Low: `znfsd` with no arguments prints help** ([cli.zig:62](src/znfsd/cli.zig:62)), which [docs/reference.md](docs/reference.md)'s Usage doesn't say
-* **Low: a docs reorganization in the first release's notes:** [CHANGELOG.md](CHANGELOG.md)'s Changed line about moving the spec into [docs/reference.md](docs/reference.md) isn't a change users notice; drop it
 
 ### Traceability findings
 
