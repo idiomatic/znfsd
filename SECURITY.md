@@ -1,6 +1,6 @@
 # Security
 
-Who and what znfsd trusts, and every parser of input from outside that trust, with its bounds and fuzz target. [docs/reference.md](docs/reference.md) specifies the guards and records the accepted weaknesses as `Limit:` lines; [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
+Who and what znfsd trusts, every parser of input from outside that trust, with its bounds and fuzz target, and the secrets it holds. [docs/reference.md](docs/reference.md) specifies the guards and records the accepted weaknesses as `Limit:` lines; [ARCHITECTURE.md](ARCHITECTURE.md) describes the design.
 
 ## Reporting a vulnerability
 
@@ -39,3 +39,7 @@ Each one bounds-checks every read and refuses rather than traps; [xdr.zig](src/l
 Trusted, so not fuzzed: CLI arguments and export specs ([cli.zig](src/znfsd/cli.zig), [arguments.zig](src/znfsd/arguments.zig), and `exports.Client.parse`, `exports.Uids.parse`, and `exports.Options.apply` in [exports.zig](src/libnfsd/exports.zig)).
 
 A new parser of untrusted input gets a fuzz target and a row here. [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run the targets.
+
+## Secrets
+
+znfsd holds none: AUTH_SYS and AUTH_NONE carry no password or key, only claimed IDs ([Trust](#trust)), and znfsd stores nothing, reading no config, password, or key file. Kerberos (RPCSEC_GSS), which would bring keys, is a non-goal ([ARCHITECTURE.md](ARCHITECTURE.md) §1).
