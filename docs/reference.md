@@ -71,7 +71,7 @@ ID       UID | user name
 * **`*`:** every address but loopback (127.0.0.0/8, `::1`, and IPv4-mapped), so a rule admits the server's own processes only by naming `127.0.0.1` or `::1`, or a CIDR holding them
 * **Reserved ports:** NFS and MOUNT take calls, but NULL, only from a reserved source port (below 1024), which on Linux only root binds, so a host's unprivileged users can't claim UIDs; a call from another port is refused as a stranger's, unless its rule is `insecure`; prior art: Linux's `secure` default ([exports(5)](https://man7.org/linux/man-pages/man5/exports.5.html))
 * **`insecure`:** a rule option taking calls from any source port, for hosts whose users are trusted as their root is, or whose clients call from unreserved ones
-* **Limit:** `insecure` lets any process on the rule's hosts claim any UID, writers' included, as before this check
+* **Limit:** `insecure` lets any process on the rule's hosts claim any UID, writers' included
 * **Limit:** on macOS, any user can bind a reserved port on a wildcard address, so the check holds only for Linux clients, and not for calls from loopback on a macOS server
 * **Clients' ports:** Linux's client calls from a reserved port by default (`resvport`); Windows' does too (inferred: its `UseReservedPorts` default, not run); macOS's only with `resvport` (inferred from `mount_nfs`(8), macOS 27.2, which names it an option needing root), so mount with it, or give macOS clients' rules `insecure`, which loses nothing there, as above
 * **Checks:** PATH must exist and is made canonical; a CLIENT that isn't a CIDR, an address, or `*`, and a second rule for one path and canonical CLIENT key, exit 2, naming the argument (and the earlier one, for a repeat)

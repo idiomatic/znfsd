@@ -105,8 +105,8 @@ The pieces:
 An `exports.Table` holds `rules`. Each `Rule` is a canonical path, a `Client`, and `Options`.
 
 * **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`, which covers every address but loopback; an IPv4-mapped address matches as IPv4.
-* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`. It then takes the call only from a reserved source port (below 1024), unless its `insecure` is set.
-* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`), the default ([Contract](#contract)), and `insecure`, false by default, to take calls from any source port. A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID. `setid`, false by default, keeps set-UID and set-GID in modes clients set (`Options.clientMode`), which are otherwise cleared.
+* **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`. It then takes the call only from a reserved source port (below 1024), unless its `insecure` is set, so on Linux clients, only root can claim UIDs.
+* **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`), the default ([Contract](#contract)), and `insecure`, false by default (Matching, above). A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID. `setid`, false by default, keeps set-UID and set-GID in modes clients set (`Options.clientMode`), which are otherwise cleared.
 * **Parsing:** `Options.apply` parses one `writers=…`, `readers=…`, `setid`, or `insecure` word, the lists each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass; a word repeating a list adds to the first given (`Options.given`), which replaces any default you set. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
 
 Who may call what, as `nfs.classOf` sorts procedures into an `nfs.Class`:
@@ -229,7 +229,7 @@ The table takes SET and UNSET only from loopback, holds at most `portmap.Server.
 #### Other transports and programs
 
 * **One message:** `server.dispatch(programs, ctx, message, out)` answers one RPC message into `out`, or returns null when no reply is due. `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need. `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets.
-* **One socket:** `server.serveUdp` and `server.serveTcp` serve one bound socket or listener without a portmapper, as `service.run` does for each.
+* **One socket:** `server.serveUdp` and `server.serveTcp` serve one bound socket or listener without a portmapper, as `service.run` does each of its TCP listeners.
 * **Programs of your own:** a `server.Program` is its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`. Give it a `failure`, naming the failing status of its own that a successful reply carries, so observers count it as an error.
 
 ### Mount records
@@ -270,7 +270,7 @@ File handles are 64 bytes, a `Handle`: format version, export ID (`exports.expor
 ## Limits
 
 * **Transfers:** reads and writes up to 1 MiB. UNSTABLE writes reach storage at COMMIT, others before the reply.
-* **UDP:** `service.run` serves NFS and MOUNT over TCP alone, as over UDP a forged source would make their large replies a flood's amplifier; `server.serveUdp` serves any program over a socket of yours, replies up to 65,535 bytes, one call at a time per socket.
+* **UDP:** `service.run` serves NFS and MOUNT over TCP alone, as over UDP a forged source would make their large replies a flood's amplifier; `server.serveUdp` serves any program over a socket of yours, replies up to 65535 bytes, one call at a time per socket.
 * **Calls per connection:** a TCP connection, accepted or adopted, answers up to `max_calls` calls at once, each in a task of its own, replying as each finishes, matched by XID. Without a task to spare, a call is answered before the next is read.
 * **Buffers:** each call in flight holds a buffer for its record, grown as its bytes arrive, and then one for its reply: as large as its program's `Program.reply_bound` allows (NFS: 1 KiB, plus READ's, READDIR's, and READDIRPLUS's counts and READLINK's path; MOUNT: a few bytes, plus DUMP's records and EXPORT's rules), else `max_record`.
 * **The pool:** buffers come from a `server.Pool`, by default `Pool.process`, whose `max_bytes` (256 MiB) and `max_bytes_per_address` (64 MiB) calls wait on while some call that isn't waiting holds bytes, so calls can't all wait on each other.

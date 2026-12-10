@@ -38,13 +38,16 @@ sudo install znfsd-VERSION-PLATFORM/bin/znfsd \
 znfsd serve ~/media
 ```
 
-At start, znfsd logs each rule as it understood it:
+At start, znfsd logs each rule as it understood it, by its canonical path, which is the one clients mount. A rule that lets every host write is followed by a warning:
 
 ```
 znfsd: /Users/art/media *: writers 501 (art); readers none
+znfsd: warning: /Users/art/media: every host may write
+  as a writer's UID; give its clients as CIDRs or
+  addresses
 ```
 
-By default, an export is yours alone: your UID writes, and no one else reads. A client's user gets in by sending your UID, so this works across machines where you have the same UID. macOS numbers users from 501 and Linux from 1000, so a Mac user and a Linux user are usually different UIDs, and the other must be listed.
+(The warning is one line, wrapped here.) By default, an export is yours alone: your UID writes, and no one else reads. A client's user gets in by sending your UID, so this works across machines where you have the same UID. macOS numbers users from 501 and Linux from 1000, so a Mac user and a Linux user are usually different UIDs, and the other must be listed.
 
 To let the users `art` and `hal` write, let everyone on `10.0.0.0/8` read, and keep everyone else out:
 
@@ -91,6 +94,8 @@ sudo mount -t nfs \
   -o vers=3,locallocks,resvport,rsize=1048576,wsize=65536 \
   hal:/Users/art/projects /Volumes/projects
 ```
+
+`resvport` is needed: without it, macOS calls from ports znfsd refuses, unless the export's rule is `insecure` ([Reserved ports](#reserved-ports)).
 
 **Mount from Linux,** with `hal` sharing `/home/art/projects`:
 
@@ -143,7 +148,13 @@ This is the model of Samba's `force user` with `write list` and `read list`, and
 
 UID lists trust what the client says. Any host a rule admits can claim any UID, so the host rule is the real boundary, as for every NFS v3 server using AUTH_SYS. The UID lists keep honest clients' users apart.
 
-**Reserved ports:** as Linux's server does by default (`secure`), znfsd takes calls only from source ports below 1024, which on Linux only root can use, so a client's ordinary users can't claim other UIDs; only its root can. Linux's client calls from them by default, and Windows' too (inferred). macOS's client does only when mounted with `resvport`, as above (or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`). The `insecure` option takes calls from any port, for a rule whose clients can't, letting any process on them claim any UID; it loses nothing for macOS clients, where any user can use those ports anyway.
+### Reserved ports
+
+As Linux's server does by default (`secure`), znfsd takes calls only from reserved source ports, those below 1024, which on Linux only root can use, so a client's ordinary users can't claim other UIDs; only its root can.
+
+* **Linux and Windows clients:** call from reserved ports by default (Windows inferred).
+* **macOS clients:** only when mounted with `resvport`, as in [Everyday tasks](#everyday-tasks), or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`.
+* **`insecure`:** a rule option taking calls from any port, for clients that can't use reserved ones; it lets any process on them claim any UID. For macOS clients it loses nothing, as any macOS user can use reserved ports anyway.
 
 ## Exports
 
@@ -156,9 +167,9 @@ znfsd serve \
   ~/media
 ```
 
-* **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. A rule of `*`, the default, with writers logs a warning at start, as any host reaching znfsd can claim a writer's UID; give such an export its clients. To give several exports the same clients, repeat the list in each.
+* **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. A rule of `*`, the default, with writers logs a warning at start, as any host reaching znfsd can claim a writer's UID ([Quick start](#quick-start)); give such an export its clients. To give several exports the same clients, repeat the list in each.
 * **Loopback:** `*` admits every host but the server itself, so its own users reach an export over loopback only through a rule naming `127.0.0.1` or `::1`.
-* **`insecure`:** takes calls from any source port, not only reserved ones ([Access](#access)).
+* **`insecure`:** takes calls from any source port, not only reserved ones ([Reserved ports](#reserved-ports)).
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.
 * **Fixed options:** every export is synchronous, stays on the file system its root is on, and skips subtree checking; clients authenticate with AUTH_SYS, or AUTH_NONE as UID 65534, from reserved ports unless `insecure`.
