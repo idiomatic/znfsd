@@ -1,12 +1,15 @@
 # znfsd reference
 
-What znfsd does, completely: its scope, command line, and behavior, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) is the guide, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
+What znfsd does, completely: its scope, protocol, identity and access, exports, file handles, portmapper, limits, files, command line, and status, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) is the guide, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
 
 ## Scope
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
 * **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
+* **Release floors:** release archives run on glibc 2.34 or later, musl, and macOS 13 or later
 
 ## Usage
+
+`znfsd help` prints this, and `--help` too ([src/znfsd/usage.txt](../src/znfsd/usage.txt), which a test holds identical to this block).
 
 ```
 znfsd --version | --help
@@ -23,35 +26,29 @@ OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
 ID       UID | user name
 ```
 
-## Network and portmapper
-* **Ports:** fixed, not portmapper-assigned: nfs 2049, mount 20048, each on TCP and UDP at every `--bind` (repeatable; default `0.0.0.0` and `::`, which together bind one dual-stack `::` socket) (§4)
-* **Host NFS services** (macOS `nfsd`, Linux kernel `nfsd`): fail on any port or RPC registration collision
-* **Registration:** `serve` registers NFS and MOUNT with a portmapper found at `127.0.0.1:111` (waking macOS's on-demand `rpcbind` first, §4); it never serves a portmapper
-* **No portmapper:** finding none, `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`, and serves unregistered, as with `--no-portmap`, which neither registers nor warns; clients of an unregistered `serve` must name ports
-* **Multiple instances:** each user may run a `serve` of their own on other ports; only one per host can register, as a portmapper holds one port per program, so the others run with `--no-portmap`, and Windows clients, which can't name ports, reach only the registered one (inferred)
-* **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0; `--run-as USER` drops root once bound, giving USER nothing
-* **`portmap` exits 1:** if a portmapper answers at `127.0.0.1:PORT` (probed as `serve` probes), as two would split registrations, or if a port is taken
-* **`portmap` table:** in memory; at most 1024 mappings, the last 64 the superuser's, SET past them answering false, so DUMP fits a 64 KiB record; maps itself, as `rpcbind` does
-* **`portmap` calls:** SET and UNSET only from loopback; DUMP over UDP only to loopback, as a forged source would make it an amplifier (others ask over TCP); CALLIT answers PROC_UNAVAIL, relaying no calls; TCP limited as the daemon's (below)
-* **`portmap` owners:** as Linux's `rpcbind` (`is_localroot`): a loopback call from a reserved port (below 1024) is the superuser's, others `unknown`'s; SET over any mapping answers false, and UNSET of one another owns answers false unless from the superuser
-* **`portmap` on macOS:** every call is `unknown`'s, as any user there can bind a reserved port on a wildcard address and call loopback from it
-* **Registering as root:** `serve` started as root registers from a reserved port (before dropping root, with `--run-as`), so on Linux its registrations are the superuser's and can't be undone; the port is on loopback, from 512 to 1023, skipping those `/etc/bindresvport.blacklist` lists, as libtirpc's `bindresvport` does, or without it 514, 520, 546, 547, 623, 631, 636, 664, 749, 750, 873, 993, and 995, lest it hold one a host service binds later
-* **Limit:** `serve` started as its user registers as `unknown`, as under `rpcbind`, where non-root registrations are `unknown`'s too (FreeBSD's takes none over loopback IP without `-L`), so it's only as safe as the host's local users: any can undo its registrations, or register NFS's programs before it starts, which then exits finding them registered; peer credentials over a Unix socket would fix this ([DEVELOPMENT.md](../DEVELOPMENT.md#portmapper-peer-credentials))
-* **Limit:** a restarted `znfsd portmap` has forgotten `serve`'s registrations, so restart `serve` after it; `rpcbind` keeps them only with `-w`
-* **Outgoing calls** (to the portmapper): from loopback when the portmapper is on it, as `serve`'s always is, so no other host's datagrams reach the client; random XIDs; replies count only from the address called; each attempt waits until one deadline (1 s for registrations, 300 ms for probes), however many stray datagrams arrive, and is sent twice
+## Protocol
+* **READDIR and READDIRPLUS:** `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` a hint the first entry may exceed; a cookie verifier taken as sent or byte-reversed, as Windows returns it
+* **FSINFO:** `rtmax`, `rtpref`, and `wtmax` 1 MiB, `wtpref` 64 KiB, `rtmult` and `wtmult` 4096, `dtpref` 64 KiB, `maxfilesize` 2^63−1, `time_delta` 1 ns; LINK, SYMLINK, HOMOGENEOUS, and CANSETTIME
+* **Limit:** macOS clients write slowly with WRITEs past 128 KiB, against any server (their mbuf clusters run short, §6); `wtpref` keeps them at 64 KiB, and [README.md](../README.md) says to mount with `rsize=1048576,wsize=65536`
+* **CREATE UNCHECKED of an existing file:** applies only the size, as Linux does, for writers
+* **Link targets:** up to the host's `PATH_MAX`, READLINK and SYMLINK answering NAMETOOLONG past it
+* **Names:** decoded at any length; NAMETOOLONG past `NAME_MAX` (255); MOUNT dirpaths past MNTPATHLEN (1024) GARBAGE_ARGS
+* **Writes:** UNSTABLE ones reach storage by COMMIT, others before the reply; WRITE's wcc has no pre-op attributes, as Linux's has none
+* **Write verifier:** the start time, so it changes at each start and clients resend UNSTABLE writes a restart may have lost (§6)
+* **Directory changes:** CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME (both directories), and LINK sync their directory before the reply ([RFC 1813](specifications/rfc1813.txt) §1.6); a failed sync answers IO
+* **New files:** a new file or directory is synced before the reply, a retransmitted EXCLUSIVE CREATE syncing its directory again (§6)
+* **Attribute changes** (RFC 1813 §4.7): SETATTR is synced before the reply, as Linux's `commit_metadata` does; a failed sync answers IO, with wcc data (§6)
+* **Limit:** a new symbolic link, device, or FIFO, and LINK's file, reach storage only with their directory's sync, as none opens safely; journaling file systems carry them (inferred; unverified on APFS)
+* **Limit:** on Linux, a change in a directory the daemon may not read (0300) is synced by `syncfs` of the whole file system, flushing every process's dirty data on it (the host's root file system, if the export is on it), as `fsync` refuses a directory opened for lookups only; a writer can make each CREATE or REMOVE there cost that (inferred)
+* **Limit:** on macOS, which has no `syncfs`, a link's, device's, or FIFO's changed attributes reach storage with their directory's sync only if APFS commits the volume with it (inferred; unverified)
 
 ## Identity and access
 * **One user:** `serve` runs as the user who starts it, or as `--run-as`'s USER, and every file access is that user's; it never acts as a caller; prior art: Samba's `force user` with `write list` and `read list`, and macOS File Sharing's "Ignore ownership"
-* **Not root:** `serve` never serves as root: started as root without `--run-as USER`, it exits 2 before binding anything, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or give `--run-as`; as root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; prior art: Linux's nfsd squashes root by default (`root_squash`)
-* **Privilege:** none needed, as its ports are above 1024
-* **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument; `portmap --run-as` likewise, but takes a UID 0 USER, keeping root, as it serves no files
-* **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2; for `serve` and `portmap` alike
 * **UID lists:** each rule's `writers` and `readers` list client UIDs (AUTH_SYS) or user names, joined by `+`, `*` for all (alone or among IDs: `*+501` is all), or nothing (`readers=`) for none, as a keyword could be a user's name; a list repeated in a rule adds to the first (`writers=501,writers=502` is both; `*` in either makes it all; nothing adds nothing), as a repeat is harmless; a writer is a reader too; UID 0 is an ordinary UID; GIDs are ignored
 * **Default lists:** `writers` the daemon's user's UID (after `--run-as`) and `readers` empty, so an export is its user's alone
 * **User names:** an ID of digits only is a UID, any other a name, looked up once, at start, in the server's user database (`getpwnam`: macOS's Directory Services, Linux's NSS), and taken as that UID; a name no user has exits 2, naming it
 * **Limit:** a name stands for its UID on the server, matched against the UID the client sends, so it means the same user only where hosts share UIDs (one directory, or accounts made alike); macOS numbers users from 501 and Linux from 1000
 * **Limit:** Linux's static musl builds look names up in `/etc/passwd` alone, without NSS, so directory users (LDAP, `sssd`) are found only by the glibc builds
-* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
 * **Procedures:** NULL, GETATTR, ACCESS, FSINFO, FSSTAT, and PATHCONF answer any caller the host rule admits, as clients mount as root; LOOKUP, READ, READLINK, READDIR, and READDIRPLUS need a reader; SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME, LINK, and COMMIT need a writer; else ACCES
 * **ACCESS:** READ, LOOKUP, and EXECUTE for readers, and MODIFY, EXTEND, and DELETE too for writers, each only as the daemon's own access to the file allows; nothing for other callers
 * **Owners:** shown as stored; new files and directories belong to the daemon's user, with the mode the client sent
@@ -85,24 +82,6 @@ ID       UID | user name
 * **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
 * **Paths from clients or handles:** reached through descriptors following no symbolic link in any component, so none reaches outside its export (§5)
 
-## NFS procedures
-* **READDIR and READDIRPLUS:** `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` a hint the first entry may exceed; a cookie verifier taken as sent or byte-reversed, as Windows returns it
-* **FSINFO:** `rtmax`, `rtpref`, and `wtmax` 1 MiB, `wtpref` 64 KiB, `rtmult` and `wtmult` 4096, `dtpref` 64 KiB, `maxfilesize` 2^63−1, `time_delta` 1 ns; LINK, SYMLINK, HOMOGENEOUS, and CANSETTIME
-* **Limit:** macOS clients write slowly with WRITEs past 128 KiB, against any server (their mbuf clusters run short, §6); `wtpref` keeps them at 64 KiB, and [README.md](../README.md) says to mount with `rsize=1048576,wsize=65536`
-* **CREATE UNCHECKED of an existing file:** applies only the size, as Linux does, for writers
-* **Link targets:** up to the host's `PATH_MAX`, READLINK and SYMLINK answering NAMETOOLONG past it
-* **Names:** decoded at any length; NAMETOOLONG past `NAME_MAX` (255); MOUNT dirpaths past MNTPATHLEN (1024) GARBAGE_ARGS
-
-## Writes and sync
-* **Writes:** UNSTABLE ones reach storage by COMMIT, others before the reply; WRITE's wcc has no pre-op attributes, as Linux's has none
-* **Write verifier:** the start time, so it changes at each start and clients resend UNSTABLE writes a restart may have lost (§6)
-* **Directory changes:** CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME (both directories), and LINK sync their directory before the reply ([RFC 1813](specifications/rfc1813.txt) §1.6); a failed sync answers IO
-* **New files:** a new file or directory is synced before the reply, a retransmitted EXCLUSIVE CREATE syncing its directory again (§6)
-* **Attribute changes** (RFC 1813 §4.7): SETATTR is synced before the reply, as Linux's `commit_metadata` does; a failed sync answers IO, with wcc data (§6)
-* **Limit:** a new symbolic link, device, or FIFO, and LINK's file, reach storage only with their directory's sync, as none opens safely; journaling file systems carry them (inferred; unverified on APFS)
-* **Limit:** on Linux, a change in a directory the daemon may not read (0300) is synced by `syncfs` of the whole file system, flushing every process's dirty data on it (the host's root file system, if the export is on it), as `fsync` refuses a directory opened for lookups only; a writer can make each CREATE or REMOVE there cost that (inferred)
-* **Limit:** on macOS, which has no `syncfs`, a link's, device's, or FIFO's changed attributes reach storage with their directory's sync only if APFS commits the volume with it (inferred; unverified)
-
 ## File handles
 * **File handles:** 64 bytes, format version 2 (other versions answer BADHANDLE); they name a file without its path, so survive renames and restarts; fileids are inode numbers (§7)
 * **Generation:** a file removed and remade with its inode number reused is a different file, its old handle stale (§7)
@@ -118,7 +97,22 @@ ID       UID | user name
 * **Remounts on macOS:** macOS keys file systems by device number alone, so those of devices no longer mounted are forgotten when a handle is made, at most once a second, and a volume reusing one is learned afresh
 * **Limit:** on macOS, a volume mounted under a device number another's unmount freed takes that one's ID if no handle was made between, or within the second, as telling them apart would mean reading every volume's UUID; a restart corrects it
 
-## Limits on clients
+## Portmapper
+* **Registration:** `serve` registers NFS and MOUNT with a portmapper found at `127.0.0.1:111` (waking macOS's on-demand `rpcbind` first, §4); it never serves a portmapper
+* **No portmapper:** finding none, `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and `--no-portmap`, and serves unregistered, as with `--no-portmap`, which neither registers nor warns; clients of an unregistered `serve` must name ports
+* **Multiple instances:** each user may run a `serve` of their own on other ports; only one per host can register, as a portmapper holds one port per program, so the others run with `--no-portmap`, and Windows clients, which can't name ports, reach only the registered one (inferred)
+* **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0; `--run-as USER` drops root once bound, giving USER nothing
+* **`portmap` exits 1:** if a portmapper answers at `127.0.0.1:PORT` (probed as `serve` probes), as two would split registrations, or if a port is taken
+* **`portmap` table:** in memory; at most 1024 mappings, the last 64 the superuser's, SET past them answering false, so DUMP fits a 64 KiB record; maps itself, as `rpcbind` does
+* **`portmap` calls:** SET and UNSET only from loopback; DUMP over UDP only to loopback, as a forged source would make it an amplifier (others ask over TCP); CALLIT answers PROC_UNAVAIL, relaying no calls; TCP limited as the daemon's (below)
+* **`portmap` owners:** as Linux's `rpcbind` (`is_localroot`): a loopback call from a reserved port (below 1024) is the superuser's, others `unknown`'s; SET over any mapping answers false, and UNSET of one another owns answers false unless from the superuser
+* **`portmap` on macOS:** every call is `unknown`'s, as any user there can bind a reserved port on a wildcard address and call loopback from it
+* **Registering as root:** `serve` started as root registers from a reserved port (before dropping root, with `--run-as`), so on Linux its registrations are the superuser's and can't be undone; the port is on loopback, from 512 to 1023, skipping those `/etc/bindresvport.blacklist` lists, as libtirpc's `bindresvport` does, or without it 514, 520, 546, 547, 623, 631, 636, 664, 749, 750, 873, 993, and 995, lest it hold one a host service binds later
+* **Limit:** `serve` started as its user registers as `unknown`, as under `rpcbind`, where non-root registrations are `unknown`'s too (FreeBSD's takes none over loopback IP without `-L`), so it's only as safe as the host's local users: any can undo its registrations, or register NFS's programs before it starts, which then exits finding them registered; peer credentials over a Unix socket would fix this ([DEVELOPMENT.md](../DEVELOPMENT.md#portmapper-peer-credentials))
+* **Limit:** a restarted `znfsd portmap` has forgotten `serve`'s registrations, so restart `serve` after it; `rpcbind` keeps them only with `-w`
+* **Outgoing calls** (to the portmapper): from loopback when the portmapper is on it, as `serve`'s always is, so no other host's datagrams reach the client; random XIDs; replies count only from the address called; each attempt waits until one deadline (1 s for registrations, 300 ms for probes), however many stray datagrams arrive, and is sent twice
+
+## Resource limits
 * **Per address:** IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's) counts in none
 * **Per IPv6 /48:** mount records of a /48's /64s together hold at most four addresses' limits, and take from the reserve only while holding under four addresses' share of it, as one subscriber may hold a /48 (RIPE's largest end-site assignment; Hurricane Electric's free tunnels)
 * **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths canonical, but a stranger's UMNT, or one whose path no longer resolves, only trims trailing slashes, touching no file system
@@ -131,12 +125,23 @@ ID       UID | user name
 * **Limit:** many addresses can still fill the connection caps (8 at 128 each, or 8 IPv6 /64s), each idling 6 minutes, and bytes trickled under 30 s apart hold the budget, as the server layer, serving any program, can't tell admitted hosts from strangers
 * **Limit:** over UDP, a source address can be forged, so what's keyed by address (mount records, quotas) holds only as far as the network stops spoofing, as for any NFS v3 server
 
-## Daemon
-* **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0, `serve` once it has unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
-* **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
+## Files
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
+
+## CLI
 * **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; `serve` refusing root exits 2 too, without the synopsis
 * **Bad values:** a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` naming no user, or another user without root, or, for `serve`, a user whose UID is 0, or a user name no user has exits 2 naming it, without the synopsis
+* **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0, `serve` once it has unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
+* **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
+
+## serve
+* **Ports:** fixed, not portmapper-assigned: nfs 2049, mount 20048, each on TCP and UDP at every `--bind` (repeatable; default `0.0.0.0` and `::`, which together bind one dual-stack `::` socket) (§4)
+* **Host NFS services** (macOS `nfsd`, Linux kernel `nfsd`): fail on any port or RPC registration collision
+* **Privilege:** none needed, as its ports are above 1024
+* **Not root:** `serve` never serves as root: started as root without `--run-as USER`, it exits 2 before binding anything, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or give `--run-as`; as root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; prior art: Linux's nfsd squashes root by default (`root_squash`)
+* **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument; `portmap --run-as` likewise, but takes a UID 0 USER, keeping root, as it serves no files
+* **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2; for `serve` and `portmap` alike
+* **Start:** `serve` logs each rule as resolved, its path, client, writers, and readers, names beside their UIDs, so a default or a name is never a surprise
 
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15

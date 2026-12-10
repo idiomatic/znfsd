@@ -206,7 +206,7 @@ So every file an export hands out shares its root's file system, and fileids are
 
 ### Sizes
 
-FSINFO's values are in [docs/reference.md](docs/reference.md#nfs-procedures). `wtpref` 64 KiB steers macOS past a stall, as macOS lowers any larger `wsize` to it; Linux takes it when `wsize` is unset, and gets `wsize=1048576` if it asks; Windows keeps 1 MiB. macOS clients write slowly with WRITEs past 128 KiB against any server, as their client holds each WRITE's 16 KiB mbuf clusters until the reply and sleeps seconds when its pool runs short; without `wsize`, macOS writes 32 KiB.
+FSINFO's values are in [docs/reference.md](docs/reference.md#protocol). `wtpref` 64 KiB steers macOS past a stall, as macOS lowers any larger `wsize` to it; Linux takes it when `wsize` is unset, and gets `wsize=1048576` if it asks; Windows keeps 1 MiB. macOS clients write slowly with WRITEs past 128 KiB against any server, as their client holds each WRITE's 16 KiB mbuf clusters until the reply and sleeps seconds when its pool runs short; without `wsize`, macOS writes 32 KiB.
 
 ### Writes
 

@@ -22,7 +22,7 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.by-address", .spec = "docs/reference.md, Exports, Rule matching (by address)", .run = byAddress },
     .{ .name = "mount.export-list", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
-    .{ .name = "mount.umnt", .spec = "docs/reference.md, Limits on clients, Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
+    .{ .name = "mount.umnt", .spec = "docs/reference.md, Resource limits, Mount records (UMNT canonicalizes, else trims trailing slashes)", .run = umnt },
     .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
 };
 

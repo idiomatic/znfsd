@@ -467,7 +467,7 @@ fn listening(io: Io, port: u16) bool {
 
 // ---------------------------------------------------------------- tests
 
-// docs/reference.md, Daemon, Stopping: "SIGHUP is ignored, rather than ending the
+// docs/reference.md, CLI, Stopping: "SIGHUP is ignored, rather than ending the
 // daemon as by default".
 test "SIGHUP is ignored" {
     const r = try Run.init();
@@ -485,7 +485,7 @@ test "SIGHUP is ignored" {
     try d.stop();
 }
 
-// docs/reference.md, Daemon, Stopping: "SIGINT or SIGTERM ends `serve` and
+// docs/reference.md, CLI, Stopping: "SIGINT or SIGTERM ends `serve` and
 // `portmap`, exiting 0".
 test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
     const r = try Run.init();
@@ -500,7 +500,7 @@ test "SIGINT and SIGTERM each end serve with exit 0, start after start" {
     };
 }
 
-// docs/reference.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// docs/reference.md, CLI, Limit: "`serve` and `portmap` started with SIGINT
 // ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
 // does".
 test "serve started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
@@ -650,7 +650,7 @@ test "a writer writes a file made read-only, a reader can't, and a user's daemon
     try testing.expectEqualStrings("still", try r.read("share/locked"));
 }
 
-// docs/reference.md, Writes and sync, Write verifier: "the start time, so it
+// docs/reference.md, Protocol, Write verifier: "the start time, so it
 // changes at each start and clients resend UNSTABLE writes a restart may
 // have lost"; and File handles: "they name a file without its path, so
 // survive renames and restarts" (an export root's, everywhere).
@@ -697,7 +697,7 @@ test "the write verifier is constant within a run and changes at each start, and
     try testing.expectEqualStrings("onetwothree", try r.read("share/f"));
 }
 
-// docs/reference.md, Daemon, Bad values: "... an export that doesn't parse or
+// docs/reference.md, CLI, Bad values: "... an export that doesn't parse or
 // whose path doesn't resolve ... exits 2 naming it, without the
 // synopsis"; and Exports, Checks.
 test "a bad export exits 2, naming it, without the synopsis or binding a port" {
@@ -724,8 +724,8 @@ test "a bad export exits 2, naming it, without the synopsis or binding a port" {
 
 // docs/reference.md, Identity and access, Default lists: "`writers` the
 // daemon's user's UID (after `--run-as`) and `readers` empty, so an
-// export is its user's alone"; and Start: "`serve` logs each rule as
-// resolved".
+// export is its user's alone"; and serve, Start: "`serve` logs each
+// rule as resolved".
 test "by default, an export is the daemon's own UID's alone, as its log says" {
     const r = try Run.init();
     defer r.deinit();
@@ -765,7 +765,7 @@ test "by default, an export is the daemon's own UID's alone, as its log says" {
 
 // docs/reference.md, Identity and access, User names: "an ID of digits only is a
 // UID, any other a name, looked up once, at start, ... and taken as that
-// UID"; and Start: "names beside their UIDs".
+// UID"; and serve, Start: "names beside their UIDs".
 test "a user name in writers stands for its UID" {
     const r = try Run.init();
     defer r.deinit();
@@ -820,8 +820,8 @@ test "empty lists admit no one, not even the daemon's own UID" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none\n") != null);
 }
 
-// docs/reference.md, Network and portmapper, `portmap`: "until SIGINT or SIGTERM,
-// exiting 0"; Daemon, Stopping: "SIGHUP is ignored".
+// docs/reference.md, Portmapper, `portmap`: "until SIGINT or SIGTERM,
+// exiting 0"; CLI, Stopping: "SIGHUP is ignored".
 test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
     const r = try Run.init();
     defer r.deinit();
@@ -853,7 +853,7 @@ test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
     }
 }
 
-// docs/reference.md, Daemon, Limit: "`serve` and `portmap` started with SIGINT
+// docs/reference.md, CLI, Limit: "`serve` and `portmap` started with SIGINT
 // ignored ... keep it ignored ..., so SIGINT doesn't stop them; SIGTERM
 // does".
 test "portmap started with SIGINT ignored keeps serving on SIGINT, and SIGTERM ends it with exit 0" {
@@ -885,7 +885,7 @@ test "portmap started with SIGINT ignored keeps serving on SIGINT, and SIGTERM e
     }
 }
 
-// docs/reference.md, Limits on clients, TCP connections: "up to 1024 in all, half
+// docs/reference.md, Resource limits, TCP connections: "up to 1024 in all, half
 // the descriptor limit (raised to its hard limit at start)".
 test "connections are capped at half the descriptor limit, and serving resumes once they close" {
     const r = try Run.init();
@@ -918,7 +918,7 @@ test "connections are capped at half the descriptor limit, and serving resumes o
     try d.stop();
 }
 
-// docs/reference.md, Limits on clients, TCP connections: "accepting backs off
+// docs/reference.md, Resource limits, TCP connections: "accepting backs off
 // while descriptors run out".
 test "accepting backs off while descriptors run out, and resumes once they free" {
     const r = try Run.init();
@@ -978,7 +978,7 @@ test "accepting backs off while descriptors run out, and resumes once they free"
     try testing.expect(d.exit.?.cpu_us < 1_000_000);
 }
 
-// docs/reference.md, Network and portmapper, No portmapper: "finding none,
+// docs/reference.md, Portmapper, No portmapper: "finding none,
 // `serve` warns, naming the system's `rpcbind`, `znfsd portmap`, and
 // `--no-portmap`, and serves unregistered".
 test "serve with no portmapper warns, naming rpcbind, znfsd portmap, and --no-portmap, and serves" {
@@ -1044,7 +1044,7 @@ test "AUTH_NONE is 65534: a writer where writers list it, a stranger elsewhere" 
     try d.stop();
 }
 
-// docs/reference.md, Daemon, Exit status: "1 on failure (a port taken, ...)".
+// docs/reference.md, CLI, Exit status: "1 on failure (a port taken, ...)".
 test "serve exits 1 on a taken port, naming it" {
     const r = try Run.init();
     defer r.deinit();
@@ -1060,7 +1060,7 @@ test "serve exits 1 on a taken port, naming it" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), want) != null);
 }
 
-// docs/reference.md, Network and portmapper, `portmap` exits 1: "if a port is
+// docs/reference.md, Portmapper, `portmap` exits 1: "if a port is
 // taken".
 test "portmap exits 1 on a taken port, naming it" {
     const r = try Run.init();
@@ -1149,7 +1149,7 @@ fn unset(r: *Run, prog: u32, vers: u32) !bool {
     return try dec.u32_() != 0;
 }
 
-// docs/reference.md, Identity and access, Not root: "started as root without
+// docs/reference.md, serve, Not root: "started as root without
 // `--run-as USER`, it exits 2 before binding anything, saying to run it as
 // the exports' owner ... or give `--run-as`"; and `--run-as USER`: "a USER
 // whose UID is 0 (root, or another name for it) exits 2, naming the
@@ -1172,8 +1172,8 @@ test "root: serve refuses root, without --run-as and with --run-as root, exiting
     }
 }
 
-// docs/reference.md, Network and portmapper, Registration: "`serve` registers NFS
-// and MOUNT"; and Daemon, Stopping: "exiting 0 once they've
+// docs/reference.md, Portmapper, Registration: "`serve` registers NFS
+// and MOUNT"; and CLI, Stopping: "exiting 0 once they've
 // unregistered".
 test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     const r = try Run.init();
@@ -1196,11 +1196,11 @@ test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     try pm.stop();
 }
 
-// docs/reference.md, Identity and access, `--run-as USER`: "as root, `serve` binds
+// docs/reference.md, serve, `--run-as USER`: "as root, `serve` binds
 // every port, then takes USER's UID, primary GID, and supplementary groups
-// for good, before serving anything, keeping no capability"; UID lists:
-// "default `writers` the daemon's user's UID (after `--run-as`)"; and
-// Network and portmapper, Registration.
+// for good, before serving anything, keeping no capability"; Identity and
+// access, Default lists: "`writers` the daemon's user's UID (after
+// `--run-as`)"; and Portmapper, Registration.
 test "root: serve --run-as drops root once bound, serves as its user, and unregisters" {
     const r = try Run.init();
     defer r.deinit();
@@ -1254,7 +1254,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     try pm.stop();
 }
 
-// docs/reference.md, Identity and access, `--run-as USER`: "takes USER's UID,
+// docs/reference.md, serve, `--run-as USER`: "takes USER's UID,
 // primary GID, and supplementary groups for good", GID 0 included.
 test "root: serve --run-as a user whose group is root's drops root and serves" {
     const r = try Run.init();
@@ -1281,10 +1281,9 @@ test "root: serve --run-as a user whose group is root's drops root and serves" {
     try d.stop();
 }
 
-// docs/reference.md, Network and portmapper, `portmap`: "`--run-as USER` drops
-// root once bound, giving USER nothing"; and Identity and access,
-// `--run-as USER`: "keeping no capability", "`portmap --run-as`
-// likewise".
+// docs/reference.md, Portmapper, `portmap`: "`--run-as USER` drops
+// root once bound, giving USER nothing"; and serve, `--run-as USER`:
+// "keeping no capability", "`portmap --run-as` likewise".
 test "root: portmap --run-as drops root once bound, and still serves" {
     const r = try Run.init();
     defer r.deinit();

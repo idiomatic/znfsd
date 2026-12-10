@@ -41,6 +41,7 @@ For those who ran an earlier, untagged build:
 * `serve` registers NFS and MOUNT alone
 * File handles are format version 2, so earlier builds' handles go stale once and clients remount
 * The reference moved from AGENTS.md to [docs/reference.md](docs/reference.md): scope, usage, and every decision and `Limit:` line; [AGENTS.md](AGENTS.md) is now a map of the docs for agents, and `help`'s text is checked against the new page
+* [docs/reference.md](docs/reference.md)'s sections are regrouped: Scope (with the release floors), Usage, Protocol, Identity and access, Exports, File handles, Portmapper, Resource limits, Files, CLI, serve, and Status; tests cite the new sections
 
 ### Removed
 

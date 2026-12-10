@@ -4,7 +4,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 
 ## Where each part is specified
 
-* **Behavior** (scope, the command line, the portmapper, identity and access, exports, NFS procedures, writes and sync, file handles, limits on clients, the daemon, and status): [docs/reference.md](docs/reference.md); its Usage block is `help`'s text, which [layering.zig](src/layering.zig) checks against [usage.txt](src/znfsd/usage.txt).
+* **Behavior** (scope, usage, the protocol, identity and access, exports, file handles, the portmapper, resource limits, files, the CLI, `serve`, and status): [docs/reference.md](docs/reference.md); its Usage block is `help`'s text, which [layering.zig](src/layering.zig) checks against [usage.txt](src/znfsd/usage.txt).
 * **Mechanisms:** [ARCHITECTURE.md](ARCHITECTURE.md), which the reference cites by section (§); its module list is what [layering.zig](src/layering.zig) holds imports to.
 * **Build and test** (language, runtime, entry points, test suites, CI, supply chain, releases): [ARCHITECTURE.md](ARCHITECTURE.md) §11 and §14; commands and test tiers in [DEVELOPMENT.md](DEVELOPMENT.md).
 * **Trust and parsers of untrusted input:** [SECURITY.md](SECURITY.md).
