@@ -200,10 +200,15 @@ const Dispatch = struct {
 const Fixture = struct {
     tmp: testing.TmpDir,
     root: []const u8,
-    rules: [1]exports.Rule,
-    /// The rule's UID lists.
+    /// `root`'s `dir`, at times an export of its own, nested.
+    nested: []const u8,
+    rules: [2]exports.Rule,
+    /// The rules' UID lists.
     uids: [3]u32,
     table: exports.Table,
+    /// Admits the setup's calls, which find the handles.
+    setup_rules: [2]exports.Rule,
+    setup_table: exports.Table,
     files: Files,
     nfs: nfs.Nfs,
     mount: mount.Mount,
@@ -218,6 +223,9 @@ const Fixture = struct {
     /// inode and generation, and on Linux its kernel handle.
     forged: [2][fh.size]u8,
     forged_count: usize,
+    /// Whether the export's root was made set-GID, as its parent is, so
+    /// that directories made in it are too.
+    inherits_setgid: bool,
 
     /// Exports with UID lists from `smith`: no writers, all, or the
     /// caller's UID or another's, and readers likewise.
@@ -226,6 +234,9 @@ const Fixture = struct {
         f.tmp = testing.tmpDir(.{});
         errdefer f.tmp.cleanup();
         try f.tmp.dir.createDirPath(io, "share/dir");
+        var share: sys.Attr = undefined;
+        if (sys.statAt(f.tmp.dir.handle, "share", &share) != .SUCCESS) return error.Stat;
+        f.inherits_setgid = share.mode & std.posix.S.ISGID != 0;
         try f.tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
         try f.tmp.dir.symLink(io, "hal", "share/link", .{});
         // Beside the export, what no reply may show.
@@ -235,22 +246,55 @@ const Fixture = struct {
         var buf: [sys.max_path]u8 = undefined;
         const n = try f.tmp.dir.realPath(io, &buf);
         f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
+        errdefer gpa.free(f.root);
+        f.nested = try std.fmt.allocPrint(gpa, "{s}/dir", .{f.root});
+        errdefer gpa.free(f.nested);
         // AUTH_NONE's nobody among them.
         f.uids = .{ std.c.getuid(), 1000, nfs.anonymous_id };
-        // The caller's loopback address named, as `*` leaves it out.
-        f.rules = .{.{ .path = f.root, .client = try .parse("127.0.0.1"), .options = .{
-            .writers = pickUids(f, smith, .{ .list = &.{} }),
-            .readers = pickUids(f, smith, .all),
-        } }};
-        f.table = .{ .rules = &f.rules };
+        // Mostly the caller's loopback address named, as `*` leaves it
+        // out; at times a second rule, for `dir` nested or for the export
+        // again with another client.
+        const first = pickClient(smith);
+        f.rules[0] = .{ .path = f.root, .client = try .parse(clients[first]), .options = pickOptions(f, smith) };
+        var count: usize = 1;
+        switch (pick(smith, 4)) {
+            0, 1 => {},
+            2 => {
+                f.rules[1] = .{ .path = f.nested, .client = try .parse(clients[pickClient(smith)]), .options = pickOptions(f, smith) };
+                count = 2;
+            },
+            else => {
+                const second = pick(smith, clients.len);
+                if (second != first) {
+                    f.rules[1] = .{ .path = f.root, .client = try .parse(clients[second]), .options = pickOptions(f, smith) };
+                    count = 2;
+                }
+            },
+        }
+        f.table = .{ .rules = f.rules[0..count] };
+        for (f.setup_rules[0..count], f.rules[0..count]) |*s, r| {
+            s.* = .{ .path = r.path, .client = try .parse("127.0.0.1"), .options = .{ .writers = .all, .readers = .all } };
+        }
+        f.setup_table = .{ .rules = f.setup_rules[0..count] };
         f.files = .init(gpa);
-        f.nfs = .init(gpa, &f.table, &f.files, "znfsd-f\x00".*);
-        f.mount = .init(gpa, &f.table, &f.files);
+        f.nfs = .init(gpa, &f.setup_table, &f.files, "znfsd-f\x00".*);
+        f.mount = .init(gpa, &f.setup_table, &f.files);
         f.portmap = .init(gpa);
         f.programs = .{ f.nfs.program(), f.mount.program(), f.portmap.program() };
         f.io = io;
         f.handle_count = 0;
         f.forged_count = 0;
+    }
+
+    /// Options with UID lists from `smith`, at times `setid` or
+    /// `insecure`.
+    fn pickOptions(f: *const Fixture, smith: *Smith) exports.Options {
+        return .{
+            .writers = pickUids(f, smith, .{ .list = &.{} }),
+            .readers = pickUids(f, smith, .all),
+            .setid = rarely(smith, 4),
+            .insecure = rarely(smith, 4),
+        };
     }
 
     /// A UID list: mostly `usual`, else all, none, or one of `uids`.
@@ -295,8 +339,83 @@ const Fixture = struct {
         f.portmap.deinit();
         f.mount.deinit();
         f.files.deinit();
+        testing.allocator.free(f.nested);
         testing.allocator.free(f.root);
         f.tmp.cleanup();
+    }
+
+    /// Serves the table under test, once the setup has its handles.
+    fn useTable(f: *Fixture) void {
+        f.nfs.setTable(&f.table);
+        f.mount.setTable(&f.table);
+    }
+
+    /// Panics unless an `OK` reply was the caller's to get: MNT's handle
+    /// only for an export whose rule admits `peer`, by address and source
+    /// port; an NFS procedure only on a handle whose export's rule admits
+    /// `peer` and the caller's UID for its class; and each handle a reply
+    /// holds only in an export admitting `peer` and the UID as a reader.
+    fn checkAdmission(f: *const Fixture, peer: net.IpAddress, message: []const u8, reply: []const u8) void {
+        const call = switch (rpc.decodeCall(message)) {
+            .call => |call| call,
+            else => return,
+        };
+        const results = switch (rpc.decodeReply(reply, call.xid)) {
+            .results => |results| results,
+            else => return,
+        };
+        if (results.len < 4 or std.mem.readInt(u32, results[0..4], .big) != 0) return;
+        // The table being served: the setup's, then the one under test.
+        const table = f.nfs.table;
+        if (call.prog == mount.prog and call.proc == @backingInt(mount.Proc.mnt)) {
+            var d: xdr.Decoder = .init(results[4..]);
+            const h = fh.Handle.decode(d.opaque_(fh.size) catch &.{}) catch
+                std.debug.panic("MNT answered OK without a handle: {x}", .{reply});
+            const path = table.exportWithId(h.export_id) orelse
+                std.debug.panic("MNT's handle names no export: {x}", .{reply});
+            if (admitting(table, path, peer) == null) std.debug.panic("MNT of {s} answered OK to {f}, which its rules refuse: {x}", .{ path, peer, message });
+            return;
+        }
+        if (call.prog != nfs.prog or call.vers != nfs.vers or call.proc == 0) return;
+        const proc = std.enums.fromInt(nfs.Proc, call.proc) orelse return;
+        const uid = switch (call.cred.flavor) {
+            .sys => (rpc.AuthSys.decode(call.cred.body) catch return).uid,
+            .none => nfs.anonymous_id,
+            else => std.debug.panic("NFS answered OK under flavor {d}: {x}", .{ @backingInt(call.cred.flavor), message }),
+        };
+        var d: xdr.Decoder = .init(call.args);
+        const h = fh.Handle.decode(d.opaque_(fh.size) catch &.{}) catch
+            std.debug.panic("NFS answered OK without a handle: {x}", .{message});
+        const path = table.exportWithId(h.export_id) orelse
+            std.debug.panic("NFS answered OK on a handle of no export: {x}", .{message});
+        const rule = (admitting(table, path, peer) orelse
+            std.debug.panic("NFS answered OK in {s} to {f}, which its rules refuse: {x}", .{ path, peer, message }));
+        const allowed = switch (nfs.classOf(proc)) {
+            .any => true,
+            .reader => rule.options.mayRead(uid),
+            .writer => rule.options.mayWrite(uid),
+        };
+        if (!allowed) std.debug.panic("NFS {t} answered OK in {s} to UID {d}, which its rule refuses: {x}", .{ proc, path, uid, message });
+        // READ's and READLINK's data are the client's to choose.
+        if (proc == .read or proc == .readlink) return;
+        var handles: Handles = .{ .reply = results };
+        while (handles.next()) |held| {
+            const found = fh.Handle.decode(held) catch continue;
+            // An unknown export's ID is bytes that look like a handle.
+            const other = table.exportWithId(found.export_id) orelse continue;
+            const m = admitting(table, other, peer) orelse
+                std.debug.panic("NFS {t} gave {f} a handle in {s}, which its rules refuse: {x}", .{ proc, peer, other, reply });
+            if (!m.options.mayRead(uid)) std.debug.panic("NFS {t} gave UID {d} a handle in {s}, which its rule refuses: {x}", .{ proc, uid, other, reply });
+        }
+    }
+
+    /// Panics if a file in the export has set-UID or set-GID when no rule
+    /// gives `setid`, as each mode clients set has them cleared.
+    fn checkSetId(f: *Fixture) !void {
+        for (f.table.rules) |r| if (r.options.setid) return;
+        // A directory that hands its set-GID down gives it to new ones.
+        if (f.inherits_setgid) return;
+        try noSetId(f.io, f.tmp.dir, "share", 0);
     }
 
     /// Whether `message` is an NFS call whose first argument is a forged
@@ -316,18 +435,151 @@ const Fixture = struct {
     /// Keeps the file handles in a reply: opaques of handle size whose
     /// first byte is the format version.
     fn harvest(f: *Fixture, reply: []const u8) void {
-        const marker = [_]u8{ 0, 0, 0, fh.size, fh.format_version };
-        var i: usize = 0;
-        while (std.mem.findPos(u8, reply, i, &marker)) |at| {
-            if (at + 4 + fh.size > reply.len) break;
-            if (f.handle_count < f.handles.len) {
-                f.handles[f.handle_count] = reply[at + 4 ..][0..fh.size].*;
-                f.handle_count += 1;
-            }
-            i = at + 4 + fh.size;
+        var handles: Handles = .{ .reply = reply };
+        while (handles.next()) |h| {
+            if (f.handle_count == f.handles.len) break;
+            f.handles[f.handle_count] = h.*;
+            f.handle_count += 1;
         }
     }
 };
+
+/// The rule admitting `peer` to the export at `path`, if one does: of
+/// the rules for `path` covering `peer`'s address, the most specific (a
+/// longer prefix, any CIDR before `*`, which leaves loopback out), if it
+/// takes `peer`'s source port. Worked out apart from `exports.Table`, so
+/// an error there can't hide one in the server.
+fn admitting(table: *const exports.Table, path: []const u8, peer: net.IpAddress) ?*const exports.Rule {
+    // IPv4-mapped addresses as IPv4.
+    var address: [16]u8 = undefined;
+    const plain: []const u8 = switch (peer) {
+        .ip4 => |a| a.bytes[0..],
+        .ip6 => |a| if (std.mem.eql(u8, a.bytes[0..12], &(@as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff }))) a.bytes[12..] else a.bytes[0..],
+    };
+    @memcpy(address[0..plain.len], plain);
+    const ip = address[0..plain.len];
+    const loopback = if (ip.len == 4) ip[0] == 127 else std.mem.eql(u8, ip, &(@as([15]u8, @splat(0)) ++ [_]u8{1}));
+    var best: ?*const exports.Rule = null;
+    var best_rank: u32 = 0;
+    rules: for (table.rules) |*r| {
+        if (!std.mem.eql(u8, r.path, path)) continue;
+        const rank: u32 = switch (r.client) {
+            .any => if (loopback) continue :rules else 0,
+            .cidr => |c| rank: {
+                const want: []const u8 = switch (c.address) {
+                    .ip4 => c.address.ip4.bytes[0..],
+                    .ip6 => c.address.ip6.bytes[0..],
+                };
+                if (want.len != ip.len) continue :rules;
+                for (0..c.prefix) |bit| {
+                    const mask = @as(u8, 0x80) >> @intCast(bit % 8);
+                    if (want[bit / 8] & mask != ip[bit / 8] & mask) continue :rules;
+                }
+                break :rank 1 + @as(u32, c.prefix);
+            },
+        };
+        if (best == null or rank > best_rank) {
+            best = r;
+            best_rank = rank;
+        }
+    }
+    const rule = best orelse return null;
+    return if (rule.options.insecure or peer.getPort() < 1024) rule else null;
+}
+
+/// The file handles in a reply: opaques of handle size whose first byte
+/// is the format version.
+const Handles = struct {
+    reply: []const u8,
+    at: usize = 0,
+
+    fn next(hs: *Handles) ?*const [fh.size]u8 {
+        const marker = [_]u8{ 0, 0, 0, fh.size, fh.format_version };
+        const at = std.mem.findPos(u8, hs.reply, hs.at, &marker) orelse return null;
+        if (at + 4 + fh.size > hs.reply.len) return null;
+        hs.at = at + 4 + fh.size;
+        return hs.reply[at + 4 ..][0..fh.size];
+    }
+};
+
+/// Panics if `name` in `dir`, or anything under it, has set-UID or
+/// set-GID, following no link (`sys.statAt`). Directories a client made
+/// unreadable are made readable to search them.
+fn noSetId(io: Io, dir: Io.Dir, name: [:0]const u8, depth: usize) !void {
+    var attr: sys.Attr = undefined;
+    if (sys.statAt(dir.handle, name, &attr) != .SUCCESS) return;
+    if (attr.mode & (std.posix.S.ISUID | std.posix.S.ISGID) != 0) std.debug.panic("{s} has mode {o}, though no rule gives setid", .{ name, attr.mode });
+    if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR or depth == 8) return;
+    if (sys.chmodIn(dir.handle, name, attr.mode | 0o700) != .SUCCESS) return error.Chmod;
+    var sub = try dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
+    defer sub.close(io);
+    var it = sub.iterate();
+    while (try it.next(io)) |entry| {
+        var name_buf: [256]u8 = undefined;
+        const entry_name = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{entry.name}, 0) catch continue;
+        try noSetId(io, sub, entry_name, depth + 1);
+    }
+}
+
+/// Clients rules name: the caller's address mostly, else ranges that do
+/// or don't hold it, `*` (which leaves loopback out), and IPv6 ones.
+const clients = [_][]const u8{
+    "127.0.0.1",
+    "127.0.0.0/8",
+    "::ffff:127.0.0.1",
+    "*",
+    "10.0.0.0/8",
+    "::1",
+    "0.0.0.0/0",
+    "2001:db8::/32",
+};
+
+fn pickClient(smith: *Smith) usize {
+    return if (rarely(smith, 2)) pick(smith, clients.len) else 0;
+}
+
+/// Where calls come from: mostly `from`, else the same address from an
+/// unreserved port or IPv4-mapped, another host's, IPv6 loopback, or an
+/// adopted connection's unspecified address.
+const peers = [_]net.IpAddress{
+    from,
+    .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } },
+    .{ .ip6 = .fromIp4(.{ .bytes = .{ 127, 0, 0, 1 }, .port = 700 }) },
+    .{ .ip6 = .fromIp4(.{ .bytes = .{ 127, 0, 0, 1 }, .port = 1024 }) },
+    .{ .ip4 = .{ .bytes = .{ 10, 1, 2, 3 }, .port = 1023 } },
+    .{ .ip4 = .{ .bytes = .{ 10, 1, 2, 3 }, .port = 2049 } },
+    .{ .ip6 = .loopback(9) },
+    .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([12]u8, @splat(1)), .port = 9 } },
+    .{ .ip4 = .unspecified(0) },
+};
+
+fn pickPeer(smith: *Smith) net.IpAddress {
+    return if (rarely(smith, 2)) peers[pick(smith, peers.len)] else from;
+}
+
+/// A path MNT or UMNT may name: the export, inside it, through its links,
+/// outside it, or spelled otherwise.
+fn mntPath(f: *const Fixture, smith: *Smith, buf: []u8) ![]const u8 {
+    const parent = std.fs.path.dirname(f.root).?;
+    return switch (pick(smith, 16)) {
+        0 => f.root,
+        1 => f.nested,
+        2 => std.fmt.bufPrint(buf, "{s}/link", .{f.root}),
+        3 => std.fmt.bufPrint(buf, "{s}/escape", .{f.root}),
+        4 => std.fmt.bufPrint(buf, "{s}/escape/" ++ secret_name, .{f.root}),
+        5 => std.fmt.bufPrint(buf, "{s}/..", .{f.root}),
+        6 => std.fmt.bufPrint(buf, "{s}/../outside", .{f.root}),
+        7 => std.fmt.bufPrint(buf, "{s}//", .{f.root}),
+        8 => std.fmt.bufPrint(buf, "/{s}/./dir", .{f.root}),
+        9 => std.fmt.bufPrint(buf, "{s}/dir/../..", .{f.root}),
+        10 => std.fmt.bufPrint(buf, "{s}/hal", .{f.root}),
+        11 => std.fmt.bufPrint(buf, "{s}/SHARE/DIR", .{parent}),
+        12 => std.fmt.bufPrint(buf, "{s}/outside", .{parent}),
+        13 => "/",
+        14 => parent,
+        else => std.fmt.bufPrint(buf, "{s}/dir/../../outside/" ++ secret_name, .{f.root}),
+    };
+}
 
 /// A file outside the export, whose name and contents no reply may hold.
 const secret_name = "skynet-plans-for-judgment-day";
@@ -360,13 +612,16 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
         try e.string(name);
         send(&f, .tcp, out, nfs.prog, nfs.vers, 3, cred, w.buffered());
     };
+    f.useTable();
 
     for (0..pick(smith, 8) + 1) |_| {
         const protocol: net.Protocol = if (rarely(smith, 2)) .udp else .tcp;
+        const peer = pickPeer(smith);
         var message: [2048]u8 = undefined;
         const n = if (rarely(smith, 4)) bytes(smith, message[0..512]).len else try build(&f, smith, &message);
-        sendRaw(&f, protocol, out, message[0..n]);
+        sendFrom(&f, protocol, peer, out, message[0..n]);
     }
+    try f.checkSetId();
 }
 
 /// Builds a call from parts: a program and version it serves (mostly), a
@@ -378,7 +633,8 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
         word(smith)
     else
         program.low + @as(u32, @intCast(pick(smith, program.high - program.low + 1)));
-    const proc: u32 = @intCast(pick(smith, 32));
+    // MOUNT's few procedures mostly, MNT and UMNT taking paths.
+    const proc: u32 = @intCast(pick(smith, if (program.prog == mount.prog and !rarely(smith, 4)) 6 else 32));
     var cred_buf: [rpc.max_auth_bytes]u8 = undefined;
     const cred: rpc.OpaqueAuth = switch (pick(smith, 4)) {
         0 => .none,
@@ -408,15 +664,24 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
     var args_buf: [1536]u8 = undefined;
     var aw: Io.Writer = .fixed(&args_buf);
     const e: xdr.Encoder = .init(&aw);
-    // Most NFS arguments start with a file handle.
-    if (!rarely(smith, 4)) try handle(f, smith, e);
-    for (0..pick(smith, 9)) |_| {
+    const takes_path = program.prog == mount.prog and (proc == @backingInt(mount.Proc.mnt) or proc == @backingInt(mount.Proc.umnt));
+    // Arguments shaped as the procedure takes them mostly, then at times
+    // parts of any kind after.
+    var shaped = true;
+    if (takes_path and !rarely(smith, 4)) {
+        var path_buf: [sys.max_path]u8 = undefined;
+        try e.string(try mntPath(f, smith, &path_buf));
+    } else if (program.prog == nfs.prog and !rarely(smith, 4)) {
+        try nfsArgs(f, smith, e, proc);
+    } else {
+        shaped = false;
+        // Most NFS arguments start with a file handle.
+        if (!rarely(smith, 4)) try handle(f, smith, e);
+    }
+    for (0..if (shaped and !rarely(smith, 4)) 0 else pick(smith, 9)) |_| {
         switch (pick(smith, 5)) {
             0 => try handle(f, smith, e),
-            1 => {
-                const names = [_][]const u8{ "hal", "dir", "link", "escape", "art", ".", "..", "", "dir/hal", "../outside", "perihelion" };
-                try e.string(names[pick(smith, names.len)]);
-            },
+            1 => try entryName(smith, e),
             2 => try e.u32_(word(smith)),
             3 => try e.u64_(smith.value(u64)),
             else => {
@@ -438,6 +703,117 @@ fn build(f: *Fixture, smith: *Smith, buf: []u8) !usize {
     };
     try call.encode(.init(&mw));
     return mw.end;
+}
+
+/// NFS arguments as `proc` takes them, from handles, names, attributes
+/// to set, and numbers mostly small.
+fn nfsArgs(f: *Fixture, smith: *Smith, e: xdr.Encoder, proc: u32) !void {
+    try handle(f, smith, e);
+    switch (std.enums.fromInt(nfs.Proc, proc) orelse return) {
+        .null, .getattr, .readlink, .fsstat, .fsinfo, .pathconf => {},
+        .access => try e.u32_(word(smith) & 0x3f),
+        .setattr => {
+            try sattr(smith, e);
+            // The guard: mostly none.
+            try e.boolean(rarely(smith, 4));
+            if (rarely(smith, 4)) for (0..2) |_| try e.u32_(word(smith));
+        },
+        .lookup, .remove, .rmdir => try entryName(smith, e),
+        .read, .commit => {
+            try e.u64_(small(smith));
+            try e.u32_(@truncate(small(smith)));
+        },
+        .write => {
+            try e.u64_(small(smith));
+            var data: [64]u8 = undefined;
+            const n = bytes(smith, &data);
+            try e.u32_(@intCast(n.len));
+            try e.u32_(@intCast(pick(smith, 3))); // stable_how
+            try e.opaque_(n);
+        },
+        .create => {
+            try entryName(smith, e);
+            const how = pick(smith, 3); // UNCHECKED, GUARDED, EXCLUSIVE
+            try e.u32_(@intCast(how));
+            if (how == 2) try e.u64_(smith.value(u64)) else try sattr(smith, e);
+        },
+        .mkdir => {
+            try entryName(smith, e);
+            try sattr(smith, e);
+        },
+        .symlink => {
+            try entryName(smith, e);
+            try sattr(smith, e);
+            const targets = [_][]const u8{ "hal", "../outside", "/", "dir/hal", "escape/" ++ secret_name };
+            try e.string(targets[pick(smith, targets.len)]);
+        },
+        .mknod => {
+            try entryName(smith, e);
+            const kind: u32 = @intCast(pick(smith, 8)); // ftype3, 0 none
+            try e.u32_(kind);
+            switch (kind) {
+                3, 4 => {
+                    try sattr(smith, e);
+                    try e.u32_(word(smith));
+                    try e.u32_(word(smith));
+                },
+                6, 7 => try sattr(smith, e),
+                else => {},
+            }
+        },
+        .rename => {
+            try entryName(smith, e);
+            try handle(f, smith, e);
+            try entryName(smith, e);
+        },
+        .link => {
+            try handle(f, smith, e);
+            try entryName(smith, e);
+        },
+        .readdir, .readdirplus => {
+            try e.u64_(small(smith)); // cookie
+            try e.fixedOpaque(&(if (rarely(smith, 4)) @as([8]u8, @bitCast(smith.value(u64))) else @as([8]u8, @splat(0))));
+            if (std.enums.fromInt(nfs.Proc, proc).? == .readdirplus) try e.u32_(@truncate(small(smith)));
+            try e.u32_(@truncate(small(smith)));
+        },
+    }
+}
+
+/// Attributes to set (`sattr3`): mostly a mode, set-ID bits among them,
+/// at times an owner, size, or times.
+fn sattr(smith: *Smith, e: xdr.Encoder) !void {
+    const modes = [_]u32{ 0o644, 0o4755, 0o2755, 0o6777, 0o1777, 0o7777, 0o755, 0 };
+    try e.boolean(!rarely(smith, 4));
+    try e.u32_(modes[pick(smith, modes.len)]);
+    for (0..2) |_| {
+        const owner = rarely(smith, 8);
+        try e.boolean(owner);
+        if (owner) try e.u32_(switch (pick(smith, 3)) {
+            0 => std.c.getuid(),
+            1 => 0,
+            else => word(smith),
+        });
+    }
+    const size = rarely(smith, 4);
+    try e.boolean(size);
+    if (size) try e.u64_(small(smith));
+    for (0..2) |_| {
+        const how: u32 = @intCast(pick(smith, 3)); // don't change, server's time, client's
+        try e.u32_(how);
+        if (how == 2) for (0..2) |_| try e.u32_(word(smith));
+    }
+}
+
+/// A name likely to mean something in the export, or not.
+fn entryName(smith: *Smith, e: xdr.Encoder) !void {
+    const names = [_][]const u8{ "hal", "dir", "link", "escape", "art", ".", "..", "", "dir/hal", "../outside", "perihelion", "DIR", "Dir" };
+    try e.string(names[pick(smith, names.len)]);
+}
+
+/// Mostly a small number (an offset, a count), at times any.
+fn small(smith: *Smith) u64 {
+    const v = smith.value(u64);
+    return if (rarely(smith, 8)) v else v % 70000;
 }
 
 /// A handle from a reply, at times with bytes changed, or a forged one.
@@ -493,8 +869,12 @@ fn send(f: *Fixture, protocol: net.Protocol, out: []u8, prog: u32, vers: u32, pr
 }
 
 fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) void {
+    sendFrom(f, protocol, from, out, message);
+}
+
+fn sendFrom(f: *Fixture, protocol: net.Protocol, peer: net.IpAddress, out: []u8, message: []const u8) void {
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
-    const ctx: server.Context = .{ .io = f.io, .from = from, .protocol = protocol };
+    const ctx: server.Context = .{ .io = f.io, .from = peer, .protocol = protocol };
     const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;
     for ([_][]const u8{ secret, secret_name }) |s| if (std.mem.find(u8, reply, s) != null) {
         std.debug.panic("a reply holds {s}, from outside the export: {x}", .{ s, reply });
@@ -502,5 +882,6 @@ fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) 
     if (f.isForged(message) and nfsOk(message, reply)) {
         std.debug.panic("a handle to outside the export was answered OK: {x}", .{reply});
     }
+    f.checkAdmission(peer, message, reply);
     f.harvest(reply);
 }
