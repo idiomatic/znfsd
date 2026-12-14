@@ -1,6 +1,9 @@
 //! MOUNT version 3 (RFC 1813, appendix I): root file handles for exports,
-//! the export list, and records of who has mounted what. Other versions
-//! answer PROG_MISMATCH.
+//! the export list, and records of who has mounted what. Versions 1 and 2
+//! (RFC 1094, appendix A) serve NULL, EXPORT, and DUMP alone, whose
+//! replies have version 3's layout, so `showmount` and macOS's `/net`
+//! list exports; their MNT, which can't carry NFS v3's handles, and the
+//! rest answer PROC_UNAVAIL.
 
 const std = @import("std");
 const Io = std.Io;
@@ -16,7 +19,10 @@ const files_ = @import("files.zig");
 const Files = files_.Files;
 
 pub const prog: u32 = 100005;
+/// The version that mounts: MNT, UMNT, and UMNTALL are served in it alone.
 pub const vers: u32 = 3;
+/// The lowest version served (and registered): 1 and 2 list, not mount.
+pub const low_vers: u32 = 1;
 /// MNTPATHLEN: the protocol's own bound on dirpath, so a longer one is
 /// garbage, unlike NFS names, which are unbounded.
 pub const max_path = 1024;
@@ -150,7 +156,7 @@ pub const Mount = struct {
     }
 
     pub fn program(m: *Mount) server.Program {
-        return .{ .prog = prog, .low = vers, .high = vers, .ptr = m, .handle = handle, .reply_bound = replyBound, .failure = failure };
+        return .{ .prog = prog, .low = low_vers, .high = vers, .ptr = m, .handle = handle, .reply_bound = replyBound, .failure = failure };
     }
 
     /// The most bytes of results a call can produce: a few, but for DUMP
@@ -181,7 +187,9 @@ pub const Mount = struct {
         var d: xdr.Decoder = .init(call.args);
         var host_buf: [64]u8 = undefined;
         const host = hostName(ctx.from, &host_buf);
-        switch (@as(Proc, @fromBackingInt(@intCast(call.proc)))) {
+        const proc: Proc = @fromBackingInt(@intCast(call.proc));
+        if (call.vers != vers and !listing(proc)) return .proc_unavail;
+        switch (proc) {
             .null => {},
             .mnt => {
                 const path = try d.string(max_path);
@@ -253,6 +261,15 @@ pub const Mount = struct {
             _ => return .proc_unavail,
         }
         return .success;
+    }
+
+    /// Whether `proc` is served in versions 1 and 2 too: those that list,
+    /// whose replies have version 3's layout (RFC 1094, appendix A).
+    fn listing(proc: Proc) bool {
+        return switch (proc) {
+            .null, .dump, .@"export" => true,
+            .mnt, .umnt, .umntall, _ => false,
+        };
     }
 
     /// Checks access to `path` and makes its handle.
@@ -440,15 +457,20 @@ fn hostName(address: net.IpAddress, buf: []u8) []const u8 {
 const testing = std.testing;
 
 fn callMount(m: *Mount, proc: Proc, args: []const u8, from: net.IpAddress, out: []u8) ![]const u8 {
+    const reply = try callMountIn(m, vers, proc, args, from, out);
+    try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+    return reply[24..];
+}
+
+/// The whole reply to `proc` in MOUNT version `version`.
+fn callMountIn(m: *Mount, version: u32, proc: Proc, args: []const u8, from: net.IpAddress, out: []u8) ![]const u8 {
     const programs = [_]server.Program{m.program()};
     var buf: [max_path + 256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = vers, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args };
+    const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = version, .proc = @backingInt(proc), .cred = .none, .verf = .none, .args = args };
     try call.encode(.init(&w));
     const ctx: server.Context = .{ .io = testing.io, .from = from, .protocol = .udp };
-    const reply = server.dispatch(&programs, ctx, w.buffered(), out).?;
-    try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
-    return reply[24..];
+    return server.dispatch(&programs, ctx, w.buffered(), out).?;
 }
 
 fn pathArg(buf: []u8, path: []const u8) []const u8 {
@@ -512,19 +534,29 @@ test "mount, list, and unmount" {
     r = try callMount(&m, .mnt, pathArg(&args_buf, escape), lab, &out);
     try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
 
-    // Versions 1 and 2, and any other, are refused whole: PROG_MISMATCH,
-    // naming version 3 alone.
-    for ([_]u32{ 1, 2, 4 }) |v| {
-        const programs = [_]server.Program{m.program()};
-        var buf: [max_path + 256]u8 = undefined;
-        var w: Io.Writer = .fixed(&buf);
-        const call: rpc.Call = .{ .xid = 1, .prog = prog, .vers = v, .proc = @backingInt(Proc.mnt), .cred = .none, .verf = .none, .args = pathArg(&args_buf, share) };
-        try call.encode(.init(&w));
-        const reply = server.dispatch(&programs, .{ .io = testing.io, .from = lab, .protocol = .udp }, w.buffered(), &out).?;
-        try testing.expectEqual(@backingInt(rpc.AcceptStat.prog_mismatch), std.mem.readInt(u32, reply[20..24], .big));
-        try testing.expectEqual(3, std.mem.readInt(u32, reply[24..28], .big));
-        try testing.expectEqual(3, std.mem.readInt(u32, reply[28..32], .big));
+    // docs/reference.md, Exports, MOUNT versions: versions 1 and 2 serve
+    // NULL, EXPORT, and DUMP, as version 3 does; MNT, UMNT, UMNTALL, and
+    // the rest answer PROC_UNAVAIL, changing no record. Version 4 is
+    // refused whole, naming 1 to 3.
+    var v3_out: [512]u8 = undefined;
+    for ([_]u32{ 1, 2 }) |v| {
+        for ([_]Proc{ .null, .dump, .@"export" }) |p| {
+            const v3 = try callMountIn(&m, vers, p, "", lab, &v3_out);
+            const reply = try callMountIn(&m, v, p, "", lab, &out);
+            try testing.expectEqualSlices(u8, v3, reply);
+        }
+        for ([_]Proc{ .mnt, .umnt, .umntall, @fromBackingInt(6) }) |p| {
+            const args = if (p == .mnt or p == .umnt) pathArg(&args_buf, share) else "";
+            const reply = try callMountIn(&m, v, p, args, lab, &out);
+            try testing.expectEqual(@backingInt(rpc.AcceptStat.proc_unavail), std.mem.readInt(u32, reply[20..24], .big));
+            try testing.expectEqual(24, reply.len);
+            try testing.expectEqual(2, m.records.items.len);
+        }
     }
+    const v4 = try callMountIn(&m, 4, .mnt, pathArg(&args_buf, share), lab, &out);
+    try testing.expectEqual(@backingInt(rpc.AcceptStat.prog_mismatch), std.mem.readInt(u32, v4[20..24], .big));
+    try testing.expectEqual(1, std.mem.readInt(u32, v4[24..28], .big));
+    try testing.expectEqual(3, std.mem.readInt(u32, v4[28..32], .big));
 
     // What's missing inside is missing; through a link out, nothing is
     // told, whether or not it exists.

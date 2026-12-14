@@ -179,7 +179,7 @@ Clients learn nothing about what they can't mount:
 
 * **Strangers:** a host no rule covers, or a call from a port its rule refuses, is refused by mountd, and for any file handle, before znfsd looks anything up.
 * **Mounting:** mountd refuses any path that isn't inside an export admitting the client, before looking any of it up, so its errors don't reveal what exists elsewhere. It follows no symbolic link, so mount an export by the path `serve` logs for it (on macOS, `/private/tmp/…`, not `/tmp/…`), and a link inside by its target's path. UID lists don't apply to mounting, as clients mount as root.
-* **`showmount`:** shows a client only the exports it may mount, and its own mounts, whichever of its users asks. znfsd speaks MOUNT version 3 alone, so on macOS, whose `showmount` asks version 1 by default, give `-3` (`showmount -3 -e SERVER`).
+* **`showmount`:** shows a client only the exports it may mount, and its own mounts, whichever of its users asks. It answers MOUNT version 1's and 2's export and mount lists, as macOS's `showmount` and `/net` ask, but mounts only by version 3.
 * **Above the root:** `..` at an export's root leads back to the root.
 * **Symbolic links:** clients' paths never follow a link out of an export.
 

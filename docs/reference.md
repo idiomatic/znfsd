@@ -86,8 +86,9 @@ ID       UID | user name
 * **Handles refused:** a handle whose export's rule doesn't admit the caller's host, or its UID for the procedure, answers ACCES before it's resolved, so whether its file exists is told only to callers the rule admits; one naming no export answers STALE
 * **MNT:** a path not inside an export admitting the caller's host, by its components as named (`.` and `..` taken by name, and names compared as a case-insensitive file system may take them), answers ACCES before anything of it is looked up, so it tells nothing of other paths and triggers no automount; inside, it's reached following no link, a link answering ACCES, so a link mounts only by its target's own path; UID lists don't apply, as clients mount as root (§5)
 * **MNT paths:** as the export's is spelled in its rule, canonical (as `serve` logs it), so on macOS `/private/tmp/x`, not `/tmp/x`
-* **MOUNT versions:** 3 only, the only one registered with the portmapper; calls in any other version answer PROG_MISMATCH (low 3, high 3), as NFS v3 clients mount with version 3 ([RFC 1813](specifications/rfc1813.txt) Appendix I)
-* **Limit:** macOS's `showmount` asks version 1 unless given `-3` (its manual, macOS 27.2), so there it's `showmount -3 -e`; whether macOS's automounter (`/net`) asks version 1 is unknown
+* **MOUNT versions:** 1 to 3, each registered with the portmapper; NFS v3 clients mount with version 3 ([RFC 1813](specifications/rfc1813.txt) Appendix I), so MNT, UMNT, and UMNTALL are served in it alone, and other versions answer PROG_MISMATCH (low 1, high 3)
+* **Versions 1 and 2:** NULL, EXPORT, and DUMP alone, answering as version 3's, whose replies share their layout ([RFC 1094](specifications/rfc1094.txt) Appendix A), so `showmount`, which on macOS asks version 1 (its manual, macOS 27.2), and macOS's `/net` automounter, which asks version 1's EXPORT (seen at the server, macOS 27.2), list exports; their other procedures, MNT included, whose handles can't carry NFS v3's, answer PROC_UNAVAIL
+* **Unresolved:** whether macOS's `/net` then mounts, by MNT version 3; no macOS client has been run against versions 1 and 2
 * **`..` at an export root:** LOOKUP answers the root itself, so no name leads above an export
 * **MOUNT EXPORT and DUMP:** only the caller's: exports admitting it, each with its rule's client, and its own mount records; EXPORT by address alone, whatever the source port, as Linux's `rpc.mountd`, so any user's `showmount -e` lists them
 * **Rule matching:** the most specific CLIENT wins, whole, without merging: the longest CIDR (an address being a /32 or /128), then `*`; its port check too, so a call from an unreserved port that rule refuses is refused, whatever other rules take
@@ -168,5 +169,5 @@ ID       UID | user name
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15
 * **Deferred, supported by design:** NFS v4.0, v4.1, and v4.2 (whose locking is in the protocol); pluggable file-system backends in libnfsd, the local file system being one
-* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, `--group` and `@GROUP` clients, host and `*.domain` clients, MOUNT versions 1 and 2, and crossmnt; see [CHANGELOG.md](../CHANGELOG.md)
+* **Removed** (2026-12-08): NLM and NSM, the config and state files, the control socket and its commands (`export`, `group`, `map`, `mount`, `lock`, `stop`, `activity`), acting as callers, squash, maps, `ro` and `rw`, `--group` and `@GROUP` clients, host and `*.domain` clients, MNT in MOUNT versions 1 and 2, and crossmnt; see [CHANGELOG.md](../CHANGELOG.md)
 * **Unresolved:** none

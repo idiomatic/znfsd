@@ -54,7 +54,7 @@ For those who ran an earlier, untagged build:
 * The config file, the state file, and the control socket (`--config`, `--state`, `--socket`), and with them the `export`, `group`, `map`, `mount`, `lock`, `stop`, and `activity` commands
 * `rw`, `ro`, `squash=`, and maps (`map=`, `--map`)
 * Groups (`--group`, `@GROUP` clients), and host and `*.domain` clients: list CIDRs or addresses in each export
-* MOUNT versions 1 and 2, which answer PROG_MISMATCH; on macOS, `showmount -3`
+* MNT, UMNT, and UMNTALL in MOUNT versions 1 and 2, which answer PROC_UNAVAIL; their NULL, EXPORT, and DUMP remain, answering as version 3's, so `showmount -e` and macOS's `/net` list exports
 * Crossing mount points: an export covers the file system its root is on, as Linux's server does without `crossmnt`, listing a file system mounted inside it (a bind mount or Btrfs subvolume included) but refusing it, ACCES, unless it's exported too; fileids are plain inode numbers
 * libnfsd's `nlm`, `nsm`, `locks`, and `callback` modules; `exports.Map`, `MapEntry`, `Maps`, `Squash`, `Ids`, and `Groups`, `Table.maps`, `Table.groups`, `Client.needsName`, `Options.read_only`, and `Problem.Place` (`Problem.at` and `Problem.first` are rule indexes); `Mount.snapshot`; `Files.pathOf`; `quota.Tally` and `Limits.admits` (`Limits.admitsHeld` remains); `Volumes.idOfDev`, `Volumes.candidates`, `sys.mountPoints`, and `sys.unescapeMountPoint`; and the helpers in `sys`, `nfs`, and `files` for acting as callers, which the guide never named; `Table.match` and `Table.admits` take no caller's name
 
@@ -77,5 +77,5 @@ znfsd now reads no config or state file and has no control socket: each export i
 | `mount list` and `mount del` | `showmount -a` lists this run's mounts; a restart forgets them |
 | `stop` | SIGINT or SIGTERM |
 | `activity` | Nothing; `serve` logs to stderr |
-| MOUNT versions 1 and 2 | Version 3; on macOS, `showmount -3` |
+| MNT in MOUNT versions 1 and 2 | Version 3 |
 | crossmnt | Each file system inside an export, exported too |

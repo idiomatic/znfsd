@@ -1,6 +1,6 @@
 //! MOUNT v3 (RFC 1813, appendix I): MNT inside and outside exports and
 //! through links, EXPORT and DUMP visibility, UMNT, and versions 1 and 2
-//! refused.
+//! listing but not mounting.
 
 const std = @import("std");
 const cl = @import("../client.zig");
@@ -23,7 +23,7 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.export-list", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
     .{ .name = "mount.umnt", .spec = "docs/reference.md, Resource limits, Mount records (UMNT's path by name, else trimmed of trailing slashes)", .run = umnt },
-    .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, MOUNT versions (3 only); RFC 5531 §9 (PROG_MISMATCH)", .run = versions12 },
+    .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, MOUNT versions (1 and 2 list); RFC 1094 Appendix A; RFC 5531 §9 (PROC_UNAVAIL, PROG_MISMATCH)", .run = versions12 },
 };
 
 fn exportRoot(t: *T) !void {
@@ -173,21 +173,37 @@ fn umnt(t: *T) !void {
 
 fn versions12(t: *T) !void {
     try t.only(.znfsd);
-    const c = try t.conn(.mount);
+    const m = try t.mount();
+    try t.expectMount(.ok, (try m.mnt(t.env.exports.rw)).status);
+    const c = m.c;
     var a: cl.Args = .init(t.a());
     try a.string(t.env.exports.rw);
-    // MNT and EXPORT alike: the whole version is refused, naming 3 alone.
-    for ([_]struct { u32, cl.MountProc, []const u8 }{
-        .{ 1, .mnt, a.bytes() },
-        .{ 2, .mnt, a.bytes() },
-        .{ 1, .@"export", "" },
-        .{ 2, .@"export", "" },
-    }) |v| {
-        const r = try c.callAs(.mount, v[0], @backingInt(v[1]), t.env.cred, v[2]);
-        defer r.deinit();
-        switch (r.outcome) {
-            .prog_mismatch => |range| try t.expect(range.low == 3 and range.high == 3, "MOUNT v{d} {t}: range {d}..{d}, not 3..3", .{ v[0], v[1], range.low, range.high }),
-            else => return t.fail("MOUNT v{d} {t}: {any}, not PROG_MISMATCH", .{ v[0], v[1], r.outcome }),
+    for ([_]u32{ 1, 2 }) |v| {
+        // NULL, EXPORT, and DUMP: as version 3's, byte for byte.
+        for ([_]cl.MountProc{ .null, .@"export", .dump }) |p| {
+            const want = try m.call(p, "");
+            const r = try c.callAs(.mount, v, @backingInt(p), t.env.cred, "");
+            defer r.deinit();
+            if (r.outcome != .success) return t.fail("MOUNT v{d} {t}: {any}, not SUCCESS", .{ v, p, r.outcome });
+            try t.expect(std.mem.eql(u8, r.results, want), "MOUNT v{d} {t}: results differ from version 3's", .{ v, p });
         }
+        // MNT, UMNT, and UMNTALL, and EXPORTALL (6): PROC_UNAVAIL.
+        for ([_]struct { u32, []const u8 }{
+            .{ @backingInt(cl.MountProc.mnt), a.bytes() },
+            .{ @backingInt(cl.MountProc.umnt), a.bytes() },
+            .{ @backingInt(cl.MountProc.umntall), "" },
+            .{ 6, "" },
+        }) |p| {
+            const r = try c.callAs(.mount, v, p[0], t.env.cred, p[1]);
+            defer r.deinit();
+            try t.expect(r.outcome == .proc_unavail, "MOUNT v{d} procedure {d}: {any}, not PROC_UNAVAIL", .{ v, p[0], r.outcome });
+        }
+    }
+    // Version 4: refused whole, naming 1 to 3.
+    const r = try c.callAs(.mount, 4, @backingInt(cl.MountProc.@"export"), t.env.cred, "");
+    defer r.deinit();
+    switch (r.outcome) {
+        .prog_mismatch => |range| try t.expect(range.low == 1 and range.high == 3, "MOUNT v4: range {d}..{d}, not 1..3", .{ range.low, range.high }),
+        else => return t.fail("MOUNT v4: {any}, not PROG_MISMATCH", .{r.outcome}),
     }
 }
