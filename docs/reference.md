@@ -64,6 +64,7 @@ ID       UID | user name
 * **Limit:** every access is one user's, so any writer can change or remove any file in the export, sticky directories included, and exports of trees owned by several users (home directories) aren't served as their owners would see them; per-user quotas and permissions between client users aren't enforced
 * **AUTH_NONE:** served as UID 65534 and GID 65534 (`nobody`), as Linux's nfsd maps it to its anonymous user, so admitted where a list holds 65534 or `*`; a non-empty body answers AUTH_BADCRED
 * **Other flavors:** MNT's reply lists AUTH_SYS alone; NFS answers other flavors (AUTH_DH, RPCSEC_GSS, unknown) AUTH_TOOWEAK, as none can be checked, and MOUNT reads no credentials
+* **Limit:** Windows' client judges access itself, from a file's owner and mode bits, and owners are shown as stored, so with its default anonymous UID (4294967294) every existing file looks read-only to it, whatever the UID lists say (seen with Windows 11); set its `AnonymousUid` and `AnonymousGid` registry values to the daemon user's UID and GID ([README.md](../README.md#mounting))
 * **Limit:** UID lists trust AUTH_SYS, so a host the rule admits can claim a writer's UID; the host rule is the boundary, with its reserved ports (below), as for every NFS v3 server with AUTH_SYS
 
 ## Exports
