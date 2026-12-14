@@ -379,10 +379,11 @@ Everything in sections 2 to 13 is built. Deferred work (NFS v4 and file-system b
 | --- | --- |
 | Unit tests, fuzz targets' fixed inputs, `znfst` self-tests, process tests | `zig build test`, in CI on Fedora, Alpine, and macOS |
 | `znfst` | Against znfsd in CI; open findings' cases in [known.zig](test/torture/known.zig) |
-| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `9ce5d1f` in a Fedora 45 VM, all 16 tests passed |
-| Connectathon, by hand | At `0f1ba9f`: Linux 7.2 (Fedora 45) passed basic, general, and special, as root and as a user; macOS 27.2 basic and special |
-| Handles across restarts, by hand | At `9ce5d1f`, in a Fedora 45 VM: a held file read after a restart and a rename on the host, with `AmbientCapabilities=CAP_DAC_READ_SEARCH` alone, and stale without it. At `e9c4ce7`: a remade file's old handle went stale |
-| Windows 11, by hand | At `0f1ba9f`: mounted, wrote, copied, renamed, shared, and deleted; at `e9c4ce7`, listed a 20,000-entry directory whole |
+| Linux interop | [interop](test/interop/interop.zig) in CI on Fedora and Alpine, kernel groups required; at `4e0a2f7` in a Fedora 45 VM, all 15 tests passed |
+| Connectathon, by hand | At `4e0a2f7`, against an unprivileged `serve` with UID lists: Linux 7.2 (Fedora 45) passed basic, general, special, and lock (local locks), as root and as a user; macOS 27.2 basic, special, and lock (local locks), as a user |
+| Handles across restarts, by hand | At `4e0a2f7`, from a Linux client: a held file and directory read after a restart with the file and its directory renamed on the host, under [README.md](README.md#systemd)'s unit with `AmbientCapabilities=CAP_DAC_READ_SEARCH`, and stale without it. At `e9c4ce7`: a remade file's old handle went stale |
+| Windows 11, by hand | At `4e0a2f7`: mounted from reserved ports, created, copied, renamed, and deleted; changed no existing file until its anonymous UID was the daemon's ([finding](DEVELOPMENT.md#interoperability-findings)); at `e9c4ce7`, listed a 20,000-entry directory whole |
+| macOS 27.2 and OpenRC, by hand | At `4e0a2f7`: macOS mounted with `resvport` as root and through an `insecure` rule as a user, refused without either; `/net` failed ([finding](DEVELOPMENT.md#interoperability-findings)). Alpine 3.24's OpenRC ran [README.md](README.md#openrc-alpine)'s script, both variants |
 | Crash consistency | Audited at `84486ca`, findings fixed; its tool is to be rebuilt ([DEVELOPMENT.md](DEVELOPMENT.md#crash-consistency)) |
 | Performance | Baseline at `a9f47b2`; findings open ([DEVELOPMENT.md](DEVELOPMENT.md#performance-findings)) |
 | Spec traceability | At `9ce5d1f`: each claim's code and checks reviewed; [findings](DEVELOPMENT.md#traceability-findings) open |
