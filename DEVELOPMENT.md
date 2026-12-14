@@ -22,11 +22,11 @@ Each routine covers only what changed since the commit it last looked at; update
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers); results in [Interoperability at `4e0a2f7`](#interoperability-at-4e0a2f7) | 2026-12-14 | `4e0a2f7` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
-| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-08 | `2569968` |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-14 | `5200786` |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
 
-Performance baseline, Crash consistency, Fuzzing campaign, and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
+Performance baseline, Crash consistency, and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
 
 ## Layout
 
@@ -79,7 +79,7 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 | --- | --- |
 | `fuzz record marking` | `rpc.record.read`: fragments of any length against a random record limit |
 | `fuzz connection` | `server.serveConnection`: records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing |
-| `fuzz dispatch` | `server.dispatch` over TCP and UDP, every program over a scratch export, its rule's client (mostly the caller's address; else a range, `*`, or IPv6) and options (`writers`, `readers`, `setid`, `insecure`) varying per input, at times with a second rule, for `dir` nested or for the export with another client; up to eight calls an input, from the caller's reserved port mostly, else an unreserved one, IPv4-mapped, another host, IPv6, or an adopted connection's unspecified address, raw or built from parts: NFS arguments mostly shaped as each procedure takes them (attributes to set with set-ID modes among them), MNT and UMNT paths in, through links in, and outside the export, handles from earlier replies (at times with bytes changed) or forged to name a file outside the export, likely names, numbers, and bytes. No reply may hold the outside file's name or contents, nor answer a forged handle `NFS3_OK`; an `OK` reply must be one the rules give, as the harness works them out apart from `exports.Table` (MNT's handle only in an export admitting the caller's address and source port, an NFS procedure only on a handle in one admitting the caller's UID for its class, each handle a reply holds only in one admitting the caller as a reader); and with no rule giving `setid`, no file in the export may end with set-UID or set-GID |
+| `fuzz dispatch` | `server.dispatch` over TCP and UDP, every program and version over a scratch export, its rule's client (mostly the caller's address; else a range, `*`, or IPv6) and options (`writers`, `readers`, `setid`, `insecure`) varying per input, at times with a second rule, for `dir` nested or for the export with another client; up to eight calls an input, from the caller's reserved port mostly, else an unreserved one, IPv4-mapped, another host, IPv6, or an adopted connection's unspecified address, raw or built from parts: NFS arguments mostly shaped as each procedure takes them (attributes to set with set-ID modes among them), MNT and UMNT paths in, through links in, and outside the export, handles from earlier replies (at times with bytes changed) or forged to name a file outside the export, likely names, numbers, and bytes. No reply may hold the outside file's name or contents, nor answer a forged handle `NFS3_OK`; an `OK` reply must be one the rules give, as the harness works them out apart from `exports.Table` (MNT's handle only in an export admitting the caller's address and source port, an NFS procedure only on a handle in one admitting the caller's UID for its class, each handle a reply holds only in one admitting the caller as a reader); and with no rule giving `setid`, no file in the export may end with set-UID or set-GID |
 | `fuzz replies` | `rpc.decodeReply`, as the portmapper client reads replies, at times with the awaited XID and a SUCCESS header, then GETPORT's and SET's results |
 
 * **Failure:** an input fails on a panic, a leak, or an error log.
@@ -92,8 +92,26 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 ### Campaigns
 
 * **Rounds:** run each target in rounds (`--fuzz=300K` for `fuzz dispatch` and `fuzz connection`, `5M` or `2M` for the rest) until its time is spent, each with a `--cache-dir` of its own under `var/`, so rounds grow one corpus and a failing round's `f/crash` (the failing input, as Smith's values) can be kept.
+* **Failures:** a failing input ends a `--fuzz` run early with exit status 0, printing `terminated with signal` or `exited with code` and `input saved`; so a round failed if its output says so or it ran fewer inputs than its chunk (the 2026-12-08 campaign's driver read only the status, but its rounds all ran in full).
 * **Linux VM:** `zig build --fuzz` can't compile in a 1 GB Linux container (killed out of memory, even with `-j1`), so on Linux run it as root in a Fedora VM of 4096 MB (`--provision cloud-init`, `setenforce 0`, Zig from [.github/zig.sh](.github/zig.sh)'s pinned tarball, and `HOME` set under `systemd-run`).
 * **Replaying:** a saved input replays through a scratch test feeding it to the target's function as `Smith{ .in = bytes }`; a failure that depends on timing between tasks may not replay. `testing.allocator`'s leak report then names the size, and an allocation of `std.Io`'s own (a task's closure) points at the harness rather than libnfsd.
+
+### Campaign of 2026-12-14
+
+At `5200786`'s fuzz targets (`fuzz dispatch` strengthened, [Fuzzing](#fuzzing)), libnfsd and znfsd as at `53b412e`, ReleaseSafe, each corpus seeded from the 2026-12-08 campaign's; `fuzz connection` and `fuzz replies` ran at the same targets before the rebase onto `53b412e`, which changed no code they reach. macOS 27.2 on the host (an M2, unprivileged, APFS, kept awake by `caffeinate -i`, beside other agents' work), and Linux 7.2.11 as root in a Fedora 45 VM (4 vCPUs, 4096 MB, btrfs), two targets at once on each. Times are wall-clock: the host's, and the guest's, which ran slow under load (64 minutes in 95 of the host's), so Linux's understate the time spent.
+
+| Target | macOS inputs | macOS time | macOS coverage | Linux inputs | Linux time | Linux coverage |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fuzz dispatch` | 0.91M | 1.2 h | 22.5% | 0.91M | 1.0 h | 21.5% |
+| `fuzz connection` | 17.8M | 1.0 h | 9.9% | 8.5M | 1.0 h | 9.7% |
+| `fuzz record marking` | 640M | 1.0 h | 2.4% | 535M | 1.0 h | 2.4% |
+| `fuzz replies` | 758M | 1.0 h | 0.7% | 722M | 1.0 h | 0.9% |
+
+* **Result:** nothing in libnfsd failed. One failure was the harness's own, fixed before the runs above: on macOS, `fuzz dispatch`'s set-ID check couldn't open an export root a client had set to mode 0 (as root, Linux's run read past the mode). Its last failing input replayed to that error, and passes since the fix; the four before it (the driver then kept only the last) are inferred to be the same, as the fixed target then ran 0.91M inputs from the same corpus without failing.
+* **Harness proven:** with bugs planted one at a time, `fuzz dispatch` failed: a rule's source-port check skipped, and writers' class admitting any UID, within its 300 fixed inputs; a nested export's rule skipped in LOOKUP and READDIRPLUS, and set-ID bits kept without `setid`, within 300K inputs each.
+* **Before the runs above:** `fuzz dispatch` ran 0.35M inputs on macOS and 0.91M on Linux at earlier versions of the strengthened target, failing only on the harness's own bug.
+* **Coverage:** every target's plateaued in its first round or two, but `fuzz replies`' on Linux, which grew from 57 to 80 blocks after 330 rounds.
+* **Unchecked:** `serveUdp`'s receive loop, and `portmap.Client.call`'s (its address and XID filter; `fuzz replies` covers `rpc.decodeReply` and the results), neither fuzzed; `fuzz dispatch` on Linux without `CAP_DAC_READ_SEARCH`; the owner override's and SETATTR's changes through the file itself, reached but without an oracle for which file changed; and the forged-handle proof (2026-12-08's) not repeated, its check unchanged.
 
 ### Campaign of 2026-12-08
 
@@ -225,7 +243,7 @@ Checked and found sound: link-free opens in every component (`openat2` with `RES
 
 * **Spoofed loopback sources:** whether macOS drops a datagram from another host claiming `127.0.0.1` to `znfsd portmap`, which would let it SET and UNSET (`isLocal`); Linux drops such martians
 * **Clients' reserved ports:** whether Windows' client calls from one, as rules without `insecure` need; since observed: it does ([Interoperability at `4e0a2f7`](#interoperability-at-4e0a2f7))
-* **Not run:** an MNT path triggering an automount (MNT now refuses a path outside the caller's exports before any lookup), any fuzzing (the Fuzzing campaign routine is due); the kernel's handling of forged kernel handles, which `open_by_handle_at` decodes with `CAP_DAC_READ_SEARCH`
+* **Not run:** an MNT path triggering an automount (MNT now refuses a path outside the caller's exports before any lookup); the kernel's handling of forged kernel handles, which `open_by_handle_at` decodes with `CAP_DAC_READ_SEARCH`
 * **Read lightly:** [cli.zig](src/znfsd/cli.zig) and [arguments.zig](src/znfsd/arguments.zig) (trusted input), [uncancelable.zig](src/libnfsd/uncancelable.zig), znfst, and the perf tools beyond [guest.zig](tools/guest.zig)
 
 ### Documentation audit findings
