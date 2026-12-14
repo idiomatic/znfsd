@@ -74,7 +74,7 @@ ID       UID | user name
 * **`insecure`:** a rule option taking calls from any source port, for hosts whose users are trusted as their root is, or whose clients call from unreserved ones
 * **Limit:** `insecure` lets any process on the rule's hosts claim any UID, writers' included
 * **Limit:** on macOS, any user can bind a reserved port on a wildcard address, so the check holds only for Linux clients, and not for calls from loopback on a macOS server
-* **Clients' ports:** Linux's client calls from a reserved port by default (`resvport`); Windows' does too (inferred: its `UseReservedPorts` default, not run); macOS's only with `resvport` (inferred from `mount_nfs`(8), macOS 27.2, which names it an option needing root), so mount with it, or give macOS clients' rules `insecure`, which loses nothing there, as above
+* **Clients' ports:** Linux's client calls from a reserved port by default (`resvport`); Windows 11's does too, over TCP; macOS 27.2's only with `resvport`, even as root (all observed at `4e0a2f7`), so mount with it, or give macOS clients' rules `insecure`, which loses nothing there, as above
 * **Checks:** PATH must exist and is made canonical; a CLIENT that isn't a CIDR, an address, or `*`, and a second rule for one path and canonical CLIENT key, exit 2, naming the argument (and the earlier one, for a repeat)
 * **No exports:** `serve` given none runs, logging that it exports nothing, and answers every MNT ACCES, as every host is a stranger
 * **Export options:** always sync, no crossmnt, no subtree check, `secure` unless `insecure`, AUTH_SYS (and AUTH_NONE, as `nobody`)
@@ -157,7 +157,7 @@ ID       UID | user name
 
 ## serve
 * **Ports:** fixed, not portmapper-assigned: nfs 2049, mount 20048, each over TCP alone at every `--bind` (repeatable; default `0.0.0.0` and `::`, which together bind one dual-stack `::` socket), and registered for TCP alone (§4)
-* **No UDP:** NFS and MOUNT aren't served over UDP, where a forged source would make large replies (READ, READDIRPLUS) a flood aimed at others; every supported client mounts over TCP by default (Windows' inferred), as Linux's `rpc.nfsd` serves none by default (`nfs.conf`'s `udp=n`; inferred); the portmapper keeps UDP
+* **No UDP:** NFS and MOUNT aren't served over UDP, where a forged source would make large replies (READ, READDIRPLUS) a flood aimed at others; every supported client mounts over TCP by default (observed at `4e0a2f7`, Windows 11 included), as Linux's `rpc.nfsd` serves none by default (`nfs.conf`'s `udp=n`; inferred); the portmapper keeps UDP
 * **Host NFS services** (macOS `nfsd`, Linux kernel `nfsd`): fail on any port or RPC registration collision
 * **Privilege:** none needed, as its ports are above 1024
 * **Not root:** `serve` never serves as root: started as root without `--run-as USER`, it exits 2 before binding anything, saying to run it as the exports' owner (systemd's `User=`, launchd's `UserName`) or give `--run-as`; as root, writers could make set-ID root programs and device nodes and read past file modes, so a client could take over the server; prior art: Linux's nfsd squashes root by default (`root_squash`)

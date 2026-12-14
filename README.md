@@ -152,7 +152,7 @@ UID lists trust what the client says. Any host a rule admits can claim any UID, 
 
 As Linux's server does by default (`secure`), znfsd takes calls only from reserved source ports, those below 1024, which on Linux only root can use, so a client's ordinary users can't claim other UIDs; only its root can.
 
-* **Linux and Windows clients:** call from reserved ports by default (Windows inferred).
+* **Linux and Windows clients:** call from reserved ports by default.
 * **macOS clients:** only when mounted with `resvport`, as in [Everyday tasks](#everyday-tasks), or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`.
 * **`insecure`:** a rule option taking calls from any port, for clients that can't use reserved ones; it lets any process on them claim any UID. For macOS clients it loses nothing, as any macOS user can use reserved ports anyway.
 
