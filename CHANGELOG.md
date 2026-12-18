@@ -40,7 +40,7 @@ For those who ran an earlier, untagged build:
 * `serve` runs as one user, whoever starts it or `--run-as USER`, and acts as no caller: list clients' UIDs in `writers=` and `readers=`, and run it as the exports' owner (systemd's `User=`, launchd's `UserName`, or `--run-as`), as it won't serve as root
 * Exports default to the daemon's user as their only writer and no readers, not every reader: give `readers=*` for the earlier default
 * Exports are given only on `serve`'s command line; changing them means a restart
-* Clients mount without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
+* Clients mount without network locks (`nolock`, `locallocks`, `-o nolock`)
 * `serve` registers NFS and MOUNT alone
 * File handles are format version 2, so earlier builds' handles go stale once and clients remount
 * NFS and MOUNT are served over TCP alone, not UDP
@@ -73,7 +73,7 @@ znfsd now reads no config or state file and has no control socket: each export i
 | `--group`, `@GROUP` clients, and `group` commands | The group's CIDRs, repeated in each export |
 | Host and `*.domain` clients | CIDRs or addresses |
 | `znfsd --run-as USER serve`, and `serve` as root | `znfsd serve --run-as USER`, or `serve` started as the exports' owner; it won't serve as root |
-| NLM and NSM, `--lock-port`, `--stat-port`, and `lock` commands | Mounts with local locks: `local_lock=all` or `nolock` (Linux), `locallocks` (macOS), `-o nolock` (Windows) |
+| NLM and NSM, `--lock-port`, `--stat-port`, and `lock` commands | Mounts with local locks: `nolock` (Linux), `locallocks` (macOS), `-o nolock` (Windows) |
 | `mount list` and `mount del` | `showmount -a` lists this run's mounts; a restart forgets them |
 | `stop` | SIGINT or SIGTERM |
 | `activity` | Nothing; `serve` logs to stderr |

@@ -151,7 +151,7 @@ fn run(g: Guest, args: []const []const u8) !void {
 fn mount(g: Guest, server: []const u8, options: []const u8) !void {
     if (try g.isMountpoint(mnt)) try g.run(120, &.{ "umount", mnt });
     // Locks stay on the client, as znfsd serves no NLM.
-    const opts = try std.fmt.allocPrint(g.arena, "vers=3,proto=tcp,local_lock=all{s}{s}", .{ if (options.len > 0) "," else "", options });
+    const opts = try std.fmt.allocPrint(g.arena, "vers=3,proto=tcp,nolock{s}{s}", .{ if (options.len > 0) "," else "", options });
     const source = try std.fmt.allocPrint(g.arena, "{s}:/srv/perf", .{server});
     try g.run(120, &.{ "mount", "-t", "nfs", "-o", opts, source, mnt });
     const flags = mountFlags(try g.output(30, &.{ "nfsstat", "-m" }), mnt) orelse return g.fail("nfsstat: no {s}", .{mnt});

@@ -717,7 +717,7 @@ const Ctx = struct {
             x.holds(try x.path("exp/listed"), "listed\n");
     }
 
-    /// Locks stay on the client (`local_lock=all`): flock and fcntl
+    /// Locks stay on the client (`nolock`): flock and fcntl
     /// work, and a second owner is refused, with no NLM.
     fn kernelLocalLocks(x: *Ctx) !bool {
         {
@@ -747,7 +747,7 @@ const Ctx = struct {
     }
 
     fn kernelUnexportedRefused(x: *Ctx) !bool {
-        return x.check(!(try x.nfsMount(try x.path("late"), x.m2, "local_lock=all")).ok(), "the unexported path mounted", .{});
+        return x.check(!(try x.nfsMount(try x.path("late"), x.m2, "nolock")).ok(), "the unexported path mounted", .{});
     }
 
     /// The mount rides out a restart: a file read and one written by
@@ -825,12 +825,12 @@ const Ctx = struct {
         try x.t("znfst-target", znfstTarget);
         x.sayLastLine();
 
-        x.say("== kernel NFS client, local_lock=all", .{});
+        x.say("== kernel NFS client, nolock", .{});
         _ = try x.run(&.{ "modprobe", "nfs" }, .{ .quiet = true });
         if (!x.haveNfsClient()) {
             x.skipKernel("no NFS client here (need root, the host's nfs module, a privileged container, and nfs-utils)");
         } else {
-            const r = try x.nfsMount(try x.path("exp"), x.m, "local_lock=all");
+            const r = try x.nfsMount(try x.path("exp"), x.m, "nolock");
             if (!r.ok()) {
                 x.skipKernel(try x.fmt("mount failed: {s}", .{std.mem.trimEnd(u8, r.output, "\n")}));
             } else {

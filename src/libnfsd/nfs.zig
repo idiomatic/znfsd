@@ -1645,6 +1645,7 @@ const Fixture = struct {
         f.from = try .parse("10.1.2.3", 800);
         f.uid = std.c.getuid();
         f.gid = std.c.getgid();
+        f.cred = null;
     }
 
     fn deinit(f: *Fixture) void {
@@ -2709,8 +2710,9 @@ test "SETATTR and LINK of an exported / reach the OS, as of any export root" {
     try testing.expectEqual(sys.E.SUCCESS, sys.lstat("/", &attr));
 
     // Its own mode, set again, so nothing changes: a user's server is
-    // refused by the OS; root's succeeds, unless `/` is read-only (macOS's
-    // sealed system volume).
+    // refused by the OS; root's succeeds; either is ROFS where `/` is
+    // read-only (macOS's sealed system volume), as the OS may check that
+    // first.
     var a: Args = .{};
     var e = a.start(root);
     try sattrMode(e, attr.mode & 0o7777);
@@ -2720,7 +2722,7 @@ test "SETATTR and LINK of an exported / reach the OS, as of any export root" {
     if (std.c.geteuid() == 0)
         try testing.expect(st == .ok or st == .rofs)
     else
-        try testing.expectEqual(Status.perm, st);
+        try testing.expect(st == .perm or st == .rofs);
 
     // LINK of `/`, a directory, is ISDIR, as of any.
     e = a.start(root);

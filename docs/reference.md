@@ -4,7 +4,7 @@ What znfsd does, completely: its scope, protocol, identity and access, exports, 
 
 ## Scope
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
-* **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock` or `local_lock=all`, `locallocks`, `-o nolock`)
+* **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock`, `locallocks`, `-o nolock`)
 * **Release floors:** release archives run on glibc 2.34 or later, musl, and macOS 13 or later
 
 ## Usage

@@ -100,7 +100,7 @@ sudo mount -t nfs \
 **Mount from Linux,** with `hal` sharing `/home/art/projects`:
 
 ```sh
-sudo mount -t nfs -o vers=3,local_lock=all \
+sudo mount -t nfs -o vers=3,nolock \
   hal:/home/art/projects /mnt/projects
 ```
 
@@ -116,7 +116,7 @@ mount -o anon,nolock \\hal\home\art\projects P:
 znfsd serve --no-portmap --nfs-port 12049 \
   --mount-port 12048 ~/scratch
 sudo mount -t nfs \
-  -o vers=3,port=12049,mountport=12048,local_lock=all \
+  -o vers=3,port=12049,mountport=12048,nolock \
   perihelion:/home/hal/scratch /mnt/scratch
 ```
 
@@ -191,7 +191,7 @@ Mount without network locks, as the commands in [Everyday tasks](#everyday-tasks
 
 * **macOS sizes:** without `rsize` and `wsize`, macOS reads and writes 32 KiB at a time. Reads go fastest at 1 MiB. Writes past 128 KiB stall in macOS's own client against any server, as it runs out of network buffers. At 64 KiB, which znfsd advertises as its preferred write size, writes run hundreds of MiB/s. `nfsstat -m` shows the sizes in use.
 * **Linux sizes:** Linux writes 64 KiB at a time unless told otherwise. `wsize=1048576` is as fast and uses about half the server's CPU.
-* **Linux locks:** `nolock` keeps locks local, as `local_lock=all` does.
+* **Linux locks:** `nolock` keeps locks local (the kernel's `local_lock=all`); `local_lock=all` without it still has `mount.nfs` require `rpc.statd` running.
 * **Windows UID:** `-o anon` sends the client's anonymous UID and GID, 4294967294 unless set. Windows decides from a file's owner and mode bits whether it may write, and files show znfsd's user as owner, so with that UID it takes every file for read-only and refuses to change it, even where the rule lists 4294967294 as a writer. Set the anonymous IDs to znfsd's user's UID and GID instead (DWORDs `AnonymousUid` and `AnonymousGid` under `HKLM\SOFTWARE\Microsoft\ClientForNFS\CurrentVersion\Default`, then `nfsadmin client stop` and `start`), so `-o anon` sends that UID, which the default `writers` holds. Windows writes 1 MiB at a time.
 
 ## Run it as a service
