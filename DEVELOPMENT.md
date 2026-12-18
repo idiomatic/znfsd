@@ -168,8 +168,9 @@ Apple's `container` (after `container system start`) runs static `aarch64-linux-
 ### macOS clients
 
 * **Network-volume prompt:** macOS asks before an app reads a network volume; the first `exec` reading one blocks on a "terrarium-helper would like to access files on a network volume" prompt, and clicking Allow in a screenshot lets every later `exec` through (2026-12-14, macOS 27.2). Where a process can't be asked, its reads block, then fail with "Operation not permitted"; then run tests from Terminal in the VM's GUI (`exec` of `open -a Terminal SCRIPT` runs one there), allowing its prompt once, and write results to a local file for `exec` to read.
-* **Admin prompt:** `sudo` editing a protected file (`/etc/auto_master`) from `exec` raises "terrarium-helper would like to administer your computer"; allow it the same way.
-* **`/net`:** commented out in macOS 27.2's `/etc/auto_master`; uncomment it and run `sudo automount -vc` to try it.
+* **Admin prompt:** `sudo` editing a protected file (`/etc/auto_master`, `/etc/nfs.conf`) from `exec` raises "terrarium-helper would like to administer your computer", once per `exec`, which blocks until it's answered; click Allow (at 698,346 on a 1280×800 screen) while the `exec` runs, from the same Code Mode script, as a later script finds the `exec` timed out and killed.
+* **`/net`:** commented out in macOS 27.2's `/etc/auto_master`; uncomment it, add `locallocks` (and `resvport`, unless the rule is `insecure`) to its options, and run `sudo automount -vc`. Its first read raises the network-volume prompt above.
+* **Capturing:** the Fedora server's SELinux keeps `tcpdump -w` from writing a file anywhere (`netutils_t`), so run `tcpdump -l -n -tt -x` under `systemd-run`, read it from `journalctl -o cat`, and decode the RPC headers (program, version, procedure, GETPORT's arguments, MNT's path, accept status) on the host.
 * **Tools:** the VM has no Python without developer tools, so build test programs on the host.
 
 ### Handles across a restart
@@ -200,6 +201,20 @@ On 2026-12-14, the first run of the whole routine since `60fb088`. Its findings 
 * **Server log:** nothing past the start lines but Windows' `ConnectionResetByPeer` warnings
 * **Not run:** general on macOS (no developer tools in the VM); macOS and Windows handles across a restart; the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10); an x86_64 server
 
+### macOS `/net` at `9c2d5b2`
+
+On 2026-12-18, checking that MOUNT versions 1 and 2 serving NULL, EXPORT, and DUMP alone lets `/net` mount; calls seen by `tcpdump` on the server, decoded as [macOS clients](#macos-clients)' Capturing says.
+
+* **Server:** `znfsd-fedora45-server` (4096 MB, SELinux enforcing, .10), znfsd `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `9c2d5b2` under `systemd-run` as `perf` (UID 501) with `AmbientCapabilities=CAP_DAC_READ_SEARCH`, Fedora's `rpcbind`; exports `/srv/macins:writers=perf,insecure:192.168.213.30` and `/srv/macres:writers=perf+0:192.168.213.30`
+* **Client:** `macos-27.2-quiet` (4096 MB, .30, user UID 501)
+* **`showmount`:** `-e` listed both exports, by version 1's EXPORT; `-a` listed this run's mounts, by version 1's DUMP
+* **Stock `/net`:** `ls /net/SERVER/srv/` listed the exports (version 1's EXPORT, AUTH_NONE, from reserved ports, over a hundred calls in a few seconds), but entering one failed with "RPC prog. not avail": `mount_nfs` asked the portmapper for NFS v3 and MOUNT v3, called NFS NULL, then asked for NSM (100024 version 1, TCP and UDP), got port 0, and gave up, sending no MNT
+* **With `locallocks`** (in `/etc/nfs.conf`'s `nfs.client.mount.options`, or in `/net`'s options in `/etc/auto_master`): `/net` mounted by MNT version 3 (AUTH_SYS, from a reserved port; `nfsstat -m`: `vers=3,tcp,noresvport,locallocks`), and the user listed, read, and wrote the `insecure` export; the other's MNT succeeded but its NFS calls, from unreserved ports, answered ACCES ("Permission denied")
+* **With `locallocks,resvport`:** both exports mounted, read, and written, by either file
+* **MOUNT calls:** version 1's EXPORT, DUMP, and UMNT, and version 3's MNT; no MNT in versions 1 or 2
+* **Unmounting:** `umount` (of `/net`'s mounts and of a plain `mount_nfs` one) asked the portmapper for MOUNT version 3, then sent UMNT in version 1, which answered PROC_UNAVAIL, so `showmount -a` kept the unmounted paths ([Interoperability findings](#interoperability-findings))
+* **Not run:** Finder's Go ▸ Network or Connect to Server; the oldest supported macOS (15.8)
+
 ## Releases
 
 * **Tagging:** bump the version in [build.zig.zon](build.zig.zon) and rename [CHANGELOG.md](CHANGELOG.md)'s Unreleased section to `## X.Y.Z - YYYY-MM-DD` in the release's commit, then push a `vX.Y.Z` tag, only when the user asks for that tag.
@@ -224,6 +239,10 @@ Findings not yet fixed or accepted, results that bear on them, and plans not yet
 ### Findings
 
 A routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line in [docs/reference.md](docs/reference.md) ([AGENTS.md](AGENTS.md)'s Docs line lists what else each change keeps current); a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
+
+### Interoperability findings
+
+* **UMNT in MOUNT version 1** (macOS 27.2, 2026-12-18, at `9c2d5b2`): macOS's `umount` sends UMNT in version 1 (on the port GETPORT gave for version 3), which znfsd answers PROC_UNAVAIL, as versions 1 and 2 serve NULL, EXPORT, and DUMP alone; `umount` succeeds anyway, but the record stays, so `showmount -a` lists the path until a restart, and each path a Mac has mounted counts against its 256 records. Seen for `/net`'s mounts and a plain `sudo mount_nfs`; [macOS `/net` at `9c2d5b2`](#macos-net-at-9c2d5b2). UMNT and UMNTALL take only a path or nothing, with no handle, so versions 1 and 2 could serve them as version 3 does (inferred); unchanged pending a decision.
 
 ### Review findings
 
@@ -477,7 +496,7 @@ As root, writers could make set-ID root programs and device nodes and read past 
 
 ### MOUNT versions 1 and 2
 
-NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I), so versions 1 and 2 serve only NULL, EXPORT, and DUMP: macOS's `showmount` asks version 1 by default, and at `4e0a2f7` its `/net` automounter asked version 1's EXPORT (seen at the server; `ls /net/HOST/` answered "Input/output error" to PROG_MISMATCH). Whether `/net` then mounts by MNT version 3 is to be checked at the next Interoperability routine.
+NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I), so versions 1 and 2 serve only NULL, EXPORT, and DUMP: macOS's `showmount` asks version 1 by default, and at `4e0a2f7` its `/net` automounter asked version 1's EXPORT (seen at the server; `ls /net/HOST/` answered "Input/output error" to PROG_MISMATCH). At `9c2d5b2`, `/net` mounted by MNT version 3, never asking MNT in versions 1 or 2, given `locallocks` ([macOS `/net` at `9c2d5b2`](#macos-net-at-9c2d5b2)); macOS's `umount` sends UMNT in version 1, an open finding ([Interoperability findings](#interoperability-findings)).
 
 ### Groups
 

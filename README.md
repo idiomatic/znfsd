@@ -97,6 +97,8 @@ sudo mount -t nfs \
 
 `resvport` is needed: without it, macOS calls from ports znfsd refuses, unless the export's rule is `insecure` ([Reserved ports](#reserved-ports)).
 
+**Or through `/net`,** macOS's automounter, which mounts `/net/hal/Users/art/projects` when it's first used: in `/etc/auto_master`, uncomment the `/net` line, add `,locallocks,resvport` to its options (`-nobrowse,hidefromfinder,nosuid`), and run `sudo automount -vc`. Without `locallocks`, it fails with "RPC prog. not avail", looking for a lock manager's status monitor, which znfsd doesn't have.
+
 **Mount from Linux,** with `hal` sharing `/home/art/projects`:
 
 ```sh
@@ -153,7 +155,7 @@ UID lists trust what the client says. Any host a rule admits can claim any UID, 
 As Linux's server does by default (`secure`), znfsd takes calls only from reserved source ports, those below 1024, which on Linux only root can use, so a client's ordinary users can't claim other UIDs; only its root can.
 
 * **Linux and Windows clients:** call from reserved ports by default.
-* **macOS clients:** only when mounted with `resvport`, as in [Everyday tasks](#everyday-tasks), or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`.
+* **macOS clients:** only when mounted with `resvport`, as in [Everyday tasks](#everyday-tasks), with it in `/net`'s options in `/etc/auto_master`, or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`.
 * **`insecure`:** a rule option taking calls from any port, for clients that can't use reserved ones; it lets any process on them claim any UID. For macOS clients it loses nothing, as any macOS user can use reserved ports anyway.
 
 ## Exports
@@ -384,7 +386,7 @@ Clients pause while znfsd is down and carry on once it's back, so restarting to 
 * **Nested file systems:** an export stays on the file system its root is on, as Linux's server does without `crossmnt`. A file system mounted inside it (a bind mount or, on Linux, a Btrfs subvolume included) is listed by name but refused, so `ls -l` shows an error for it; export it too, and clients reach it under its own rule.
 * **Writes:** writes reach storage before the reply, except those a client sends as unstable, which reach it at the client's next COMMIT (on `fsync` or close). If znfsd restarts in between, clients notice and send those writes again.
 * **Changes to names:** creating, removing, renaming, linking, and changing attributes reach storage before the reply, so a crash loses nothing a client was told of.
-* **Mount records:** `showmount -a` shows only mounts since znfsd started. No client relies on them.
+* **Mount records:** `showmount -a` shows only mounts since znfsd started, and macOS clients' stay listed after they unmount, until a restart. No client relies on them.
 
 ## Stopping
 
