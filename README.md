@@ -181,7 +181,7 @@ Clients learn nothing about what they can't mount:
 
 * **Strangers:** a host no rule covers, or a call from a port its rule refuses, is refused by mountd, and for any file handle, before znfsd looks anything up.
 * **Mounting:** mountd refuses any path that isn't inside an export admitting the client, before looking any of it up, so its errors don't reveal what exists elsewhere. It follows no symbolic link, so mount an export by the path `serve` logs for it (on macOS, `/private/tmp/…`, not `/tmp/…`), and a link inside by its target's path. UID lists don't apply to mounting, as clients mount as root.
-* **`showmount`:** shows a client only the exports it may mount, and its own mounts, whichever of its users asks. It answers MOUNT version 1's and 2's export and mount lists, as macOS's `showmount` and `/net` ask, but mounts only by version 3.
+* **`showmount`:** shows a client only the exports it may mount, and its own mounts, whichever of its users asks. It answers MOUNT versions 1 and 2's export and mount lists, as macOS's `showmount` and `/net` ask, and their unmounts, as macOS's `umount` sends, but mounts only by version 3.
 * **Above the root:** `..` at an export's root leads back to the root.
 * **Symbolic links:** clients' paths never follow a link out of an export.
 
@@ -386,7 +386,7 @@ Clients pause while znfsd is down and carry on once it's back, so restarting to 
 * **Nested file systems:** an export stays on the file system its root is on, as Linux's server does without `crossmnt`. A file system mounted inside it (a bind mount or, on Linux, a Btrfs subvolume included) is listed by name but refused, so `ls -l` shows an error for it; export it too, and clients reach it under its own rule.
 * **Writes:** writes reach storage before the reply, except those a client sends as unstable, which reach it at the client's next COMMIT (on `fsync` or close). If znfsd restarts in between, clients notice and send those writes again.
 * **Changes to names:** creating, removing, renaming, linking, and changing attributes reach storage before the reply, so a crash loses nothing a client was told of.
-* **Mount records:** `showmount -a` shows only mounts since znfsd started, and macOS clients' stay listed after they unmount, until a restart. No client relies on them.
+* **Mount records:** `showmount -a` shows only mounts since znfsd started. No client relies on them.
 
 ## Stopping
 

@@ -96,7 +96,7 @@ pub fn main(init: std.process.Init) !void {
 The pieces:
 
 * **`Files`:** the cache of files' last-known paths, shared by `Mount` and `Nfs`.
-* **`Mount`:** MOUNT version 3, and versions 1 and 2 for NULL, EXPORT, and DUMP alone, other versions answering PROG_MISMATCH; `mount.program` is its RPC program.
+* **`Mount`:** MOUNT version 3, and versions 1 and 2 for all but MNT, other versions answering PROG_MISMATCH; `mount.program` is its RPC program.
 * **`Nfs`:** NFS v3; `nfs.program` is its RPC program. Give `Nfs.init` a verifier that changes at each start, as `nfs.startVerifier` makes, so clients resend UNSTABLE writes a restart may have lost.
 * **`Registration`:** pairs a program with the port it's served on: `mount.program` with `.mount`, and `nfs.program` with `.nfs`.
 

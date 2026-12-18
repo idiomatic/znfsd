@@ -212,7 +212,7 @@ On 2026-12-18, checking that MOUNT versions 1 and 2 serving NULL, EXPORT, and DU
 * **With `locallocks`** (in `/etc/nfs.conf`'s `nfs.client.mount.options`, or in `/net`'s options in `/etc/auto_master`): `/net` mounted by MNT version 3 (AUTH_SYS, from a reserved port; `nfsstat -m`: `vers=3,tcp,noresvport,locallocks`), and the user listed, read, and wrote the `insecure` export; the other's MNT succeeded but its NFS calls, from unreserved ports, answered ACCES ("Permission denied")
 * **With `locallocks,resvport`:** both exports mounted, read, and written, by either file
 * **MOUNT calls:** version 1's EXPORT, DUMP, and UMNT, and version 3's MNT; no MNT in versions 1 or 2
-* **Unmounting:** `umount` (of `/net`'s mounts and of a plain `mount_nfs` one) asked the portmapper for MOUNT version 3, then sent UMNT in version 1, which answered PROC_UNAVAIL, so `showmount -a` kept the unmounted paths ([Interoperability findings](#interoperability-findings))
+* **Unmounting:** `umount` (of `/net`'s mounts and of a plain `mount_nfs` one) asked the portmapper for MOUNT version 3, then sent UMNT in version 1, which answered PROC_UNAVAIL, so `showmount -a` kept the unmounted paths (served since)
 * **Not run:** Finder's Go ▸ Network or Connect to Server; the oldest supported macOS (15.8)
 
 ## Releases
@@ -239,10 +239,6 @@ Findings not yet fixed or accepted, results that bear on them, and plans not yet
 ### Findings
 
 A routine's open findings go in a section of their own here, named for the routine, and leave it when fixed or accepted as a `Limit:` line in [docs/reference.md](docs/reference.md) ([AGENTS.md](AGENTS.md)'s Docs line lists what else each change keeps current); a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until it's fixed. Security findings stay out of issues, commit messages, and anything pushed until fixed or accepted.
-
-### Interoperability findings
-
-* **UMNT in MOUNT version 1** (macOS 27.2, 2026-12-18, at `9c2d5b2`): macOS's `umount` sends UMNT in version 1 (on the port GETPORT gave for version 3), which znfsd answers PROC_UNAVAIL, as versions 1 and 2 serve NULL, EXPORT, and DUMP alone; `umount` succeeds anyway, but the record stays, so `showmount -a` lists the path until a restart, and each path a Mac has mounted counts against its 256 records. Seen for `/net`'s mounts and a plain `sudo mount_nfs`; [macOS `/net` at `9c2d5b2`](#macos-net-at-9c2d5b2). UMNT and UMNTALL take only a path or nothing, with no handle, so versions 1 and 2 could serve them as version 3 does (inferred); unchanged pending a decision.
 
 ### Review findings
 
@@ -496,7 +492,7 @@ As root, writers could make set-ID root programs and device nodes and read past 
 
 ### MOUNT versions 1 and 2
 
-NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I), so versions 1 and 2 serve only NULL, EXPORT, and DUMP: macOS's `showmount` asks version 1 by default, and at `4e0a2f7` its `/net` automounter asked version 1's EXPORT (seen at the server; `ls /net/HOST/` answered "Input/output error" to PROG_MISMATCH). At `9c2d5b2`, `/net` mounted by MNT version 3, never asking MNT in versions 1 or 2, given `locallocks` ([macOS `/net` at `9c2d5b2`](#macos-net-at-9c2d5b2)); macOS's `umount` sends UMNT in version 1, an open finding ([Interoperability findings](#interoperability-findings)).
+NFS v3 clients mount with version 3 ([RFC 1813](docs/specifications/rfc1813.txt) Appendix I), so versions 1 and 2 serve all but MNT: macOS's `showmount` asks version 1 by default, and at `4e0a2f7` its `/net` automounter asked version 1's EXPORT (seen at the server; `ls /net/HOST/` answered "Input/output error" to PROG_MISMATCH). At `9c2d5b2`, `/net` mounted by MNT version 3, never asking MNT in versions 1 or 2, given `locallocks` ([macOS `/net` at `9c2d5b2`](#macos-net-at-9c2d5b2)); macOS's `umount` sends UMNT in version 1, so versions 1 and 2 serve all but MNT.
 
 ### Groups
 

@@ -23,7 +23,7 @@ pub const cases = [_]h.Case{
     .{ .name = "mount.export-list", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (only the caller's)", .run = exportList },
     .{ .name = "mount.dump-own", .spec = "docs/reference.md, Exports, MOUNT EXPORT and DUMP (its own mount records)", .run = dumpOwn },
     .{ .name = "mount.umnt", .spec = "docs/reference.md, Resource limits, Mount records (UMNT's path by name, else trimmed of trailing slashes)", .run = umnt },
-    .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, MOUNT versions (1 and 2 list); RFC 1094 Appendix A; RFC 5531 §9 (PROC_UNAVAIL, PROG_MISMATCH)", .run = versions12 },
+    .{ .name = "mount.versions-1-2", .spec = "docs/reference.md, Exports, Versions 1 and 2 (all but MNT); RFC 1094 Appendix A; RFC 5531 §9 (PROC_UNAVAIL, PROG_MISMATCH)", .run = versions12 },
 };
 
 fn exportRoot(t: *T) !void {
@@ -187,16 +187,23 @@ fn versions12(t: *T) !void {
             if (r.outcome != .success) return t.fail("MOUNT v{d} {t}: {any}, not SUCCESS", .{ v, p, r.outcome });
             try t.expect(std.mem.eql(u8, r.results, want), "MOUNT v{d} {t}: results differ from version 3's", .{ v, p });
         }
-        // MNT, UMNT, and UMNTALL, and EXPORTALL (6): PROC_UNAVAIL.
+        // MNT and EXPORTALL (6): PROC_UNAVAIL.
         for ([_]struct { u32, []const u8 }{
             .{ @backingInt(cl.MountProc.mnt), a.bytes() },
-            .{ @backingInt(cl.MountProc.umnt), a.bytes() },
-            .{ @backingInt(cl.MountProc.umntall), "" },
             .{ 6, "" },
         }) |p| {
             const r = try c.callAs(.mount, v, p[0], t.env.cred, p[1]);
             defer r.deinit();
             try t.expect(r.outcome == .proc_unavail, "MOUNT v{d} procedure {d}: {any}, not PROC_UNAVAIL", .{ v, p[0], r.outcome });
+        }
+        // UMNT (macOS's `umount` sends version 1's) and UMNTALL: as
+        // version 3's, dropping the record.
+        for ([_]struct { cl.MountProc, []const u8 }{ .{ .umnt, a.bytes() }, .{ .umntall, "" } }) |p| {
+            try t.expectMount(.ok, (try m.mnt(t.env.exports.rw)).status);
+            const r = try c.callAs(.mount, v, @backingInt(p[0]), t.env.cred, p[1]);
+            defer r.deinit();
+            if (r.outcome != .success) return t.fail("MOUNT v{d} {t}: {any}, not SUCCESS", .{ v, p[0], r.outcome });
+            for (try m.dump()) |e| try t.expect(!std.mem.eql(u8, e.dir, t.env.exports.rw), "DUMP still shows {s} after MOUNT v{d} {t}", .{ e.dir, v, p[0] });
         }
     }
     // Version 4: refused whole, naming 1 to 3.

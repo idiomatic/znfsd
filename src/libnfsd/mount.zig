@@ -1,9 +1,10 @@
 //! MOUNT version 3 (RFC 1813, appendix I): root file handles for exports,
 //! the export list, and records of who has mounted what. Versions 1 and 2
-//! (RFC 1094, appendix A) serve NULL, EXPORT, and DUMP alone, whose
-//! replies have version 3's layout, so `showmount` and macOS's `/net`
-//! list exports; their MNT, which can't carry NFS v3's handles, and the
-//! rest answer PROC_UNAVAIL.
+//! (RFC 1094, appendix A) serve all but MNT as version 3 does, as their
+//! arguments and replies share its layout, so `showmount` and macOS's
+//! `/net` list exports, and macOS's `umount`, which sends version 1's
+//! UMNT, drops its record; their MNT, which can't carry NFS v3's handles,
+//! and the rest answer PROC_UNAVAIL.
 
 const std = @import("std");
 const Io = std.Io;
@@ -188,7 +189,7 @@ pub const Mount = struct {
         var host_buf: [64]u8 = undefined;
         const host = hostName(ctx.from, &host_buf);
         const proc: Proc = @fromBackingInt(@intCast(call.proc));
-        if (call.vers != vers and !listing(proc)) return .proc_unavail;
+        if (call.vers != vers and !inVersions1And2(proc)) return .proc_unavail;
         switch (proc) {
             .null => {},
             .mnt => {
@@ -263,12 +264,13 @@ pub const Mount = struct {
         return .success;
     }
 
-    /// Whether `proc` is served in versions 1 and 2 too: those that list,
-    /// whose replies have version 3's layout (RFC 1094, appendix A).
-    fn listing(proc: Proc) bool {
+    /// Whether `proc` is served in versions 1 and 2 too: all but MNT, as
+    /// their arguments and replies have version 3's layout (RFC 1094,
+    /// appendix A).
+    fn inVersions1And2(proc: Proc) bool {
         return switch (proc) {
-            .null, .dump, .@"export" => true,
-            .mnt, .umnt, .umntall, _ => false,
+            .null, .dump, .@"export", .umnt, .umntall => true,
+            .mnt, _ => false,
         };
     }
 
@@ -534,10 +536,10 @@ test "mount, list, and unmount" {
     r = try callMount(&m, .mnt, pathArg(&args_buf, escape), lab, &out);
     try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
 
-    // docs/reference.md, Exports, MOUNT versions: versions 1 and 2 serve
-    // NULL, EXPORT, and DUMP, as version 3 does; MNT, UMNT, UMNTALL, and
-    // the rest answer PROC_UNAVAIL, changing no record. Version 4 is
-    // refused whole, naming 1 to 3.
+    // docs/reference.md, Exports, Versions 1 and 2: they serve NULL,
+    // EXPORT, and DUMP as version 3 does; MNT and the rest answer
+    // PROC_UNAVAIL, changing no record; UMNT and UMNTALL, below, drop
+    // records. Version 4 is refused whole, naming 1 to 3.
     var v3_out: [512]u8 = undefined;
     for ([_]u32{ 1, 2 }) |v| {
         for ([_]Proc{ .null, .dump, .@"export" }) |p| {
@@ -545,8 +547,8 @@ test "mount, list, and unmount" {
             const reply = try callMountIn(&m, v, p, "", lab, &out);
             try testing.expectEqualSlices(u8, v3, reply);
         }
-        for ([_]Proc{ .mnt, .umnt, .umntall, @fromBackingInt(6) }) |p| {
-            const args = if (p == .mnt or p == .umnt) pathArg(&args_buf, share) else "";
+        for ([_]Proc{ .mnt, @fromBackingInt(6) }) |p| {
+            const args = if (p == .mnt) pathArg(&args_buf, share) else "";
             const reply = try callMountIn(&m, v, p, args, lab, &out);
             try testing.expectEqual(@backingInt(rpc.AcceptStat.proc_unavail), std.mem.readInt(u32, reply[20..24], .big));
             try testing.expectEqual(24, reply.len);
@@ -608,6 +610,18 @@ test "mount, list, and unmount" {
     try testing.expectEqual(1, m.records.items.len);
     _ = try callMount(&m, .umntall, "", lab, &out);
     try testing.expectEqual(0, m.records.items.len);
+
+    // Versions 1 and 2's UMNT and UMNTALL drop records as version 3's do
+    // (macOS's `umount` sends version 1's UMNT), replying void.
+    for ([_]struct { u32, Proc }{ .{ 1, .umnt }, .{ 2, .umnt }, .{ 1, .umntall }, .{ 2, .umntall } }) |c| {
+        _ = try callMount(&m, .mnt, pathArg(&args_buf, share), lab, &out);
+        try testing.expectEqual(1, m.records.items.len);
+        const args = if (c[1] == .umnt) pathArg(&args_buf, share) else "";
+        const reply = try callMountIn(&m, c[0], c[1], args, lab, &out);
+        try testing.expectEqual(0, std.mem.readInt(u32, reply[20..24], .big));
+        try testing.expectEqual(24, reply.len);
+        try testing.expectEqual(0, m.records.items.len);
+    }
 
     // The export list names only what the caller may mount, with the
     // client of the rule it gets; outsiders get an empty one.
