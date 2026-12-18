@@ -1086,11 +1086,21 @@ const Request = struct {
         failed: struct { status: Status, attr: ?sys.Attr },
     };
 
-    /// Decodes diropargs3 and opens its directory for changing an entry.
-    fn where(r: *Request, w: *Where) Error!WhereResult {
+    /// A decoded diropargs3, its directory found but not yet opened.
+    const Dirop = struct { found: FindResult, name: []const u8 };
+
+    /// Decodes diropargs3 and finds its directory, into `w`'s buffer.
+    fn dirop(r: *Request, w: *Where) Error!Dirop {
         const found = try r.find(&w.path_buf);
-        const name = try r.d.string(any_length);
-        const dir = switch (found) {
+        return .{ .found = found, .name = try r.d.string(any_length) };
+    }
+
+    /// Opens a decoded diropargs3's directory for changing an entry. Called
+    /// only once a call's arguments are all decoded, so a malformed call
+    /// holds no descriptor when its decoding fails.
+    fn where(w: *Where, op: Dirop) WhereResult {
+        const name = op.name;
+        const dir = switch (op.found) {
             .found => |f| f,
             .failed => |st| return .{ .failed = .{ .status = st, .attr = null } },
         };
@@ -1151,8 +1161,9 @@ const Request = struct {
 
     fn create(r: *Request) Error!void {
         var w: Where = undefined;
-        const result = try r.where(&w);
+        const op = try r.dirop(&w);
         const how = try CreateHow.decode(&r.d);
+        const result = where(&w, op);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
@@ -1243,8 +1254,9 @@ const Request = struct {
 
     fn mkdir(r: *Request) Error!void {
         var w: Where = undefined;
-        const result = try r.where(&w);
+        const op = try r.dirop(&w);
         const s = try decodeSattr(&r.d);
+        const result = where(&w, op);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
@@ -1266,11 +1278,12 @@ const Request = struct {
 
     fn symlink(r: *Request) Error!void {
         var w: Where = undefined;
-        const result = try r.where(&w);
+        const op = try r.dirop(&w);
         const s = try decodeSattr(&r.d);
         // Any length decodes, so a target too long for the host is
         // NAMETOOLONG, not garbage.
         const t = try r.d.string(any_length);
+        const result = where(&w, op);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
@@ -1289,7 +1302,7 @@ const Request = struct {
     /// MKNOD, whose kind is in its arguments.
     fn mknod(r: *Request) Error!void {
         var w: Where = undefined;
-        const result = try r.where(&w);
+        const op = try r.dirop(&w);
         var s: Sattr = .{};
         var major: u32 = 0;
         var minor: u32 = 0;
@@ -1306,6 +1319,7 @@ const Request = struct {
             },
             else => null,
         };
+        const result = where(&w, op);
         switch (result) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
@@ -1346,7 +1360,7 @@ const Request = struct {
 
     fn remove(r: *Request) Error!void {
         var w: Where = undefined;
-        switch (try r.where(&w)) {
+        switch (where(&w, try r.dirop(&w))) {
             .failed => |failed| return r.whereFailed(failed),
             .ok => {},
         }
@@ -1365,7 +1379,7 @@ const Request = struct {
 
     fn rmdir(r: *Request) Error!void {
         var w: Where = undefined;
-        switch (try r.where(&w)) {
+        switch (where(&w, try r.dirop(&w))) {
             .failed => |failed| {
                 // RMDIR of `.` is invalid, not an existing entry.
                 if (failed.status == .exist) return r.whereFailed(.{ .status = Status.inval, .attr = failed.attr });
@@ -1390,9 +1404,11 @@ const Request = struct {
 
     fn rename(r: *Request) Error!void {
         var from: Where = undefined;
-        const from_result = try r.where(&from);
+        const from_op = try r.dirop(&from);
         var to: Where = undefined;
-        const to_result = try r.where(&to);
+        const to_op = try r.dirop(&to);
+        const from_result = where(&from, from_op);
+        const to_result = where(&to, to_op);
         if (from_result == .failed or to_result == .failed) {
             if (from_result == .ok) from.close();
             if (to_result == .ok) to.close();
@@ -1446,7 +1462,7 @@ const Request = struct {
     fn link(r: *Request) Error!void {
         const found = try r.find(&r.path_buf);
         var w: Where = undefined;
-        const result = try r.where(&w);
+        const result = where(&w, try r.dirop(&w));
         const f = switch (found) {
             .found => |f| f,
             .failed => |st| {
@@ -3834,4 +3850,37 @@ fn sendTestCall(w: *Io.Writer, xid: u32, program: u32, proc: u32, cred: []const 
     try call.encode(.init(&cw));
     try rpc.record.write(w, cw.buffered());
     try w.flush();
+}
+
+/// The lowest descriptor free now, as the next open gets it.
+fn lowestFreeFd() !sys.Fd {
+    var fd: sys.Fd = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.openDirSafe("/", &fd));
+    sys.closeFd(fd);
+    return fd;
+}
+
+test "calls cut off after their directory and name leave no descriptor open" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const nfs = f.nfs.program();
+    const root = try f.rootHandle();
+    const before = try lowestFreeFd();
+    var a: Args = .{};
+    for ([_]Proc{ .create, .mkdir, .symlink, .mknod, .rename }) |proc| {
+        // The directory and name alone; RENAME's source alone.
+        const e = a.start(root);
+        try e.string("cut");
+        const reply = try f.callWhole(nfs, @backingInt(proc), a.bytes());
+        // GARBAGE_ARGS, accept_stat 4.
+        try testing.expectEqual(4, std.mem.readInt(u32, reply[20..24], .big));
+        try testing.expectEqual(before, try lowestFreeFd());
+    }
+    // RENAME whose target's directory is cut off after its handle.
+    const e = a.start(root);
+    try e.string("hal");
+    try e.opaque_(&root);
+    _ = try f.callWhole(nfs, @backingInt(Proc.rename), a.bytes());
+    try testing.expectEqual(before, try lowestFreeFd());
 }

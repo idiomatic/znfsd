@@ -613,6 +613,7 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
         send(&f, .tcp, out, nfs.prog, nfs.vers, 3, cred, w.buffered());
     };
     f.useTable();
+    const free_fd = try lowestFreeFd();
 
     for (0..pick(smith, 8) + 1) |_| {
         const protocol: net.Protocol = if (rarely(smith, 2)) .udp else .tcp;
@@ -621,7 +622,17 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
         const n = if (rarely(smith, 4)) bytes(smith, message[0..512]).len else try build(&f, smith, &message);
         sendFrom(&f, protocol, peer, out, message[0..n]);
     }
+    // Every call closes what it opens, whatever its arguments.
+    if (try lowestFreeFd() != free_fd) @panic("a call left a descriptor open");
     try f.checkSetId();
+}
+
+/// The lowest descriptor free now, as the next open gets it.
+fn lowestFreeFd() !sys.Fd {
+    var fd: sys.Fd = undefined;
+    if (sys.openDirSafe("/", &fd) != .SUCCESS) return error.Open;
+    sys.closeFd(fd);
+    return fd;
 }
 
 /// Builds a call from parts: a program and version it serves (mostly), a
