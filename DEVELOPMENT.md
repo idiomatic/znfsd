@@ -22,7 +22,7 @@ Each routine covers only what changed since the commit it last looked at; update
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers); results in [Interoperability at `dcba740`](#interoperability-at-dcba740) | 2026-12-21 | `dcba740` |
 | Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-18 | `7783886` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
-| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-14 | `5200786` |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-21 | `dcba740` |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
 
@@ -95,6 +95,23 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 * **Failures:** a failing input ends a `--fuzz` run early with exit status 0, printing `terminated with signal` or `exited with code` and `input saved`; so a round failed if its output says so or it ran fewer inputs than its chunk (the 2026-12-08 campaign's driver read only the status, but its rounds all ran in full).
 * **Linux VM:** `zig build --fuzz` can't compile in a 1 GB Linux container (killed out of memory, even with `-j1`), so on Linux run it as root in a Fedora VM of 4096 MB (`--provision cloud-init`, `setenforce 0`, Zig from [.github/zig.sh](.github/zig.sh)'s pinned tarball, and `HOME` set under `systemd-run`).
 * **Replaying:** a saved input replays through a scratch test feeding it to the target's function as `Smith{ .in = bytes }`; a failure that depends on timing between tasks may not replay. `testing.allocator`'s leak report then names the size, and an allocation of `std.Io`'s own (a task's closure) points at the harness rather than libnfsd.
+
+### Campaign of 2026-12-21
+
+libnfsd and znfsd as at `dcba740`, with `fuzz dispatch` strengthened first ([Fuzzing](#fuzzing): missing nested roots, MNT and UMNT looking nothing up outside admitting exports, and paths past ASCII), ReleaseSafe, each corpus seeded from the 2026-12-14 campaign's. Old inputs still decode, as any bytes are Smith values, but `fuzz dispatch`'s choices shift after the draws added (the nested root's, and MNT's paths); its first round reached 22.9% coverage on macOS, past the last campaign's plateau. macOS 27.3 on the host (an M2, unprivileged, APFS, kept awake by `caffeinate -i`, beside another agent's interop VMs), and Linux 7.2.11 as root in a Fedora 45 VM (4 vCPUs, 4096 MB, btrfs, SELinux permissive), two targets at once on each. Times are wall-clock, the guest's running slow under load.
+
+| Target | macOS inputs | macOS time | macOS coverage | Linux inputs | Linux time | Linux coverage |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fuzz dispatch` | 1.82M | 1.2 h | 23.1% | 2.13M | 1.2 h | 22.9% |
+| `fuzz connection` | 26.6M | 1.0 h | 10.4% | 12.7M | 1.0 h | 10.1% |
+| `fuzz record marking` | 565M | 1.0 h | 2.4% | 515M | 1.0 h | 2.4% |
+| `fuzz replies` | 885M | 1.0 h | 0.7% | 815M | 1.0 h | 0.6% |
+
+* **Result:** nothing in libnfsd failed. Three failures were the harness's own, fixed before the macOS `fuzz dispatch` run above (which started again from the same corpus): its missing-root check looked through a directory a client had set to mode 0 (SETATTR of the export root, one call), so `lstat` answered EACCES rather than ENOENT; it now makes the tree searchable first. All three saved inputs replay to that panic without the fix and pass with it. As root, Linux's run read past the mode, so its run, at the harness before the fix, stands.
+* **Before the fix:** macOS `fuzz dispatch` ran 0.45M inputs, failing only as above.
+* **Harness proven:** with bugs planted one at a time, `fuzz dispatch` failed: RENAME checking only a missing root's own place (`takesRootsPlace` for `takesRootsPath`), within 300K inputs (at 231K); UMNT respelling every path, and export components past ASCII compared loosely (`mayNameSame` in `mayBegin`), within its 300 fixed inputs.
+* **Coverage:** `fuzz dispatch`'s grew slowly to the end on macOS (23.02% to 23.11% over six rounds, flat in the last); the others plateaued in their first round.
+* **Unchecked:** `serveUdp`'s receive loop and `portmap.Client.call`'s filter, neither fuzzed; `fuzz dispatch` on Linux without `CAP_DAC_READ_SEARCH`; the owner override's and SETATTR's changes through the file itself, without an oracle for which file changed; the forged-handle proof not repeated; `local.isLocal` against real addresses (`fuzz connection` reaches it over a socket pair, with no oracle; `fuzz dispatch` marks peers local itself); and whether a lookup outside admitting exports is refused by the most specific rule (the check, like `mayHold`, takes any rule covering the caller).
 
 ### Campaign of 2026-12-14
 
