@@ -231,26 +231,46 @@ const Fixture = struct {
     /// caller's UID or another's, and readers likewise.
     fn init(f: *Fixture, io: Io, smith: *Smith) !void {
         const gpa = testing.allocator;
-        f.tmp = testing.tmpDir(.{});
-        errdefer f.tmp.cleanup();
-        try f.tmp.dir.createDirPath(io, "share/dir");
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "share/dir");
         var share: sys.Attr = undefined;
-        if (sys.statAt(f.tmp.dir.handle, "share", &share) != .SUCCESS) return error.Stat;
-        f.inherits_setgid = share.mode & std.posix.S.ISGID != 0;
-        try f.tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
-        try f.tmp.dir.symLink(io, "hal", "share/link", .{});
+        if (sys.statAt(tmp.dir.handle, "share", &share) != .SUCCESS) return error.Stat;
+        try tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
+        try tmp.dir.symLink(io, "hal", "share/link", .{});
         // Beside the export, what no reply may show.
-        try f.tmp.dir.createDirPath(io, "outside");
-        try f.tmp.dir.writeFile(io, .{ .sub_path = "outside/" ++ secret_name, .data = secret });
-        try f.tmp.dir.symLink(io, "../outside", "share/escape", .{});
+        try tmp.dir.createDirPath(io, "outside");
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside/" ++ secret_name, .data = secret });
+        try tmp.dir.symLink(io, "../outside", "share/escape", .{});
         var buf: [sys.max_path]u8 = undefined;
-        const n = try f.tmp.dir.realPath(io, &buf);
-        f.root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
-        errdefer gpa.free(f.root);
-        f.nested = try std.fmt.allocPrint(gpa, "{s}/dir", .{f.root});
-        errdefer gpa.free(f.nested);
-        // AUTH_NONE's nobody among them.
-        f.uids = .{ std.c.getuid(), 1000, nfs.anonymous_id };
+        const n = try tmp.dir.realPath(io, &buf);
+        const root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
+        errdefer gpa.free(root);
+        const nested = try std.fmt.allocPrint(gpa, "{s}/dir", .{root});
+        errdefer gpa.free(nested);
+        f.* = .{
+            .tmp = tmp,
+            .root = root,
+            .nested = nested,
+            // These point into the fixture, so are set below.
+            .rules = undefined,
+            .table = undefined,
+            .setup_rules = undefined,
+            .setup_table = undefined,
+            .nfs = undefined,
+            .mount = undefined,
+            .programs = undefined,
+            // AUTH_NONE's nobody among them.
+            .uids = .{ std.c.getuid(), 1000, nfs.anonymous_id },
+            .files = .init(gpa),
+            .portmap = .init(gpa),
+            .io = io,
+            .handles = undefined,
+            .handle_count = 0,
+            .forged = undefined,
+            .forged_count = 0,
+            .inherits_setgid = share.mode & std.posix.S.ISGID != 0,
+        };
         // Mostly the caller's loopback address named, as `*` leaves it
         // out; at times a second rule, for `dir` nested or for the export
         // again with another client.
@@ -276,14 +296,9 @@ const Fixture = struct {
             s.* = .{ .path = r.path, .client = try .parse("127.0.0.1"), .options = .{ .writers = .all, .readers = .all } };
         }
         f.setup_table = .{ .rules = f.setup_rules[0..count] };
-        f.files = .init(gpa);
         f.nfs = .init(gpa, &f.setup_table, &f.files, "znfsd-f\x00".*);
         f.mount = .init(gpa, &f.setup_table, &f.files);
-        f.portmap = .init(gpa);
         f.programs = .{ f.nfs.program(), f.mount.program(), f.portmap.program() };
-        f.io = io;
-        f.handle_count = 0;
-        f.forged_count = 0;
     }
 
     /// Options with UID lists from `smith`, at times `setid` or
@@ -341,6 +356,8 @@ const Fixture = struct {
         f.files.deinit();
         testing.allocator.free(f.nested);
         testing.allocator.free(f.root);
+        // Whatever the rule, as a client may have locked a directory.
+        makeRemovable(f.io, f.tmp.dir, "share");
         f.tmp.cleanup();
     }
 
@@ -518,6 +535,25 @@ fn noSetId(io: Io, dir: Io.Dir, name: [:0]const u8, depth: usize) !void {
         var name_buf: [256]u8 = undefined;
         const entry_name = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{entry.name}, 0) catch continue;
         try noSetId(io, sub, entry_name, depth + 1);
+    }
+}
+
+/// Makes `name` in `dir`, and every directory under it, searchable,
+/// readable, and writable, following no link, so the tree can be
+/// deleted.
+fn makeRemovable(io: Io, dir: Io.Dir, name: [:0]const u8) void {
+    var attr: sys.Attr = undefined;
+    if (sys.statAt(dir.handle, name, &attr) != .SUCCESS) return;
+    if (attr.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return;
+    if (sys.chmodIn(dir.handle, name, attr.mode | 0o700) != .SUCCESS) return;
+    var sub = dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer sub.close(io);
+    var it = sub.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (entry.kind != .directory and entry.kind != .unknown) continue;
+        var name_buf: [256]u8 = undefined;
+        const entry_name = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{entry.name}, 0) catch continue;
+        makeRemovable(io, sub, entry_name);
     }
 }
 

@@ -178,8 +178,9 @@ const StartOptions = struct {
 const Daemon = struct {
     run: *Run,
     pid: std.c.pid_t,
-    /// What `case` calls: a `serve`'s ports and share, as `stranger`.
-    env: h.Env = undefined,
+    /// What `case` calls: a `serve`'s ports and share, as `stranger`;
+    /// null for a `portmap`.
+    env: ?h.Env = null,
     log: []const u8,
     exit: ?Exit = null,
 
@@ -220,8 +221,8 @@ const Daemon = struct {
         try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1", "serve" });
         if (o.no_portmap) try argv.append(a, "--no-portmap");
         try argv.appendSlice(a, &.{
-            "--nfs-port",   try std.fmt.allocPrint(a, "{d}", .{d.env.ports.nfs}),
-            "--mount-port", try std.fmt.allocPrint(a, "{d}", .{d.env.ports.mount}),
+            "--nfs-port",   try std.fmt.allocPrint(a, "{d}", .{d.env.?.ports.nfs}),
+            "--mount-port", try std.fmt.allocPrint(a, "{d}", .{d.env.?.ports.mount}),
         });
         try argv.appendSlice(a, o.args);
         const user: ?User = if (isRoot() and !o.as_root) try serveUser() else null;
@@ -269,15 +270,15 @@ const Daemon = struct {
 
     fn connect(d: *Daemon, program: cl.Program, cred: ?cl.Cred, timeout_ms: u32) !*cl.Conn {
         const port = switch (program) {
-            .nfs => d.env.ports.nfs,
-            .mount => d.env.ports.mount,
+            .nfs => d.env.?.ports.nfs,
+            .mount => d.env.?.ports.mount,
         };
         return cl.Conn.connect(testing.allocator, d.run.io, .{ .ip4 = .loopback(port) }, program, cred, timeout_ms, "process test");
     }
 
     /// A harness case calling the daemon; `end` it.
     fn case(d: *Daemon) h.T {
-        return .init(&d.env, "process test");
+        return .init(&d.env.?, "process test");
     }
 
     /// Reaps the daemon if it has exited; true if it has.
@@ -1280,8 +1281,8 @@ test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     var d = try Daemon.start(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
     defer d.deinit();
     errdefer d.showLog();
-    try testing.expectEqual(@as(u32, d.env.ports.nfs), try getport(r, 100003, 3));
-    try testing.expectEqual(@as(u32, d.env.ports.mount), try getport(r, 100005, 3));
+    try testing.expectEqual(@as(u32, d.env.?.ports.nfs), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, d.env.?.ports.mount), try getport(r, 100005, 3));
     // No NLM or NSM.
     try testing.expectEqual(@as(u32, 0), try getport(r, 100021, 4));
     try testing.expectEqual(@as(u32, 0), try getport(r, 100024, 1));
@@ -1317,7 +1318,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
         try testing.expectEqual(@as(u64, 0), ids.cap_prm);
         try testing.expectEqual(@as(u64, 0), ids.cap_eff);
     }
-    try testing.expectEqual(@as(u32, d.env.ports.nfs), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, d.env.?.ports.nfs), try getport(r, 100003, 3));
 
     // The default writer is nobody, whose files these are.
     const root = try t.root(r.share);
@@ -1340,7 +1341,7 @@ test "root: serve --run-as drops root once bound, serves as its user, and unregi
     // Registered as root, from a reserved port, so an UNSET from an
     // unreserved one is refused and changes nothing; unregistered after.
     try testing.expect(!try unset(r, 100003, 3));
-    try testing.expectEqual(@as(u32, d.env.ports.nfs), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, d.env.?.ports.nfs), try getport(r, 100003, 3));
     try d.stop();
     try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
     try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));

@@ -1637,31 +1637,41 @@ const Fixture = struct {
     out: [70000]u8 = undefined,
     from: net.IpAddress,
     /// The client's UID and GID; by default, those running the tests.
-    uid: u32 = 0,
-    gid: u32 = 0,
+    uid: u32,
+    gid: u32,
     /// Credentials sent instead of AUTH_SYS as `uid` and `gid`.
     cred: ?rpc.OpaqueAuth = null,
 
     fn init(f: *Fixture) !void {
         const io = testing.io;
-        f.tmp = testing.tmpDir(.{});
-        try f.tmp.dir.createDirPath(io, "share/dir");
-        try f.tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
-        try f.tmp.dir.writeFile(io, .{ .sub_path = "share/dir/art", .data = "" });
-        try f.tmp.dir.symLink(io, "hal", "share/link", .{});
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "share/dir");
+        try tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "I'm sorry, Dave." });
+        try tmp.dir.writeFile(io, .{ .sub_path = "share/dir/art", .data = "" });
+        try tmp.dir.symLink(io, "hal", "share/link", .{});
         var buf: [sys.max_path]u8 = undefined;
-        const n = try f.tmp.dir.realPath(io, &buf);
-        f.root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
-        // Every caller writes, unless a test says otherwise.
-        f.rules = .{.{ .path = f.root, .client = .any, .options = .{ .writers = .all } }};
+        const n = try tmp.dir.realPath(io, &buf);
+        const root = try std.fmt.allocPrint(testing.allocator, "{s}/share", .{buf[0..n]});
+        errdefer testing.allocator.free(root);
+        const from: net.IpAddress = try .parse("10.1.2.3", 800);
+        f.* = .{
+            .tmp = tmp,
+            .root = root,
+            // Every caller writes, unless a test says otherwise.
+            .rules = .{.{ .path = root, .client = .any, .options = .{ .writers = .all } }},
+            // These point into the fixture, so are set below.
+            .table = undefined,
+            .files = .init(testing.allocator),
+            .nfs = undefined,
+            .mount = undefined,
+            .from = from,
+            .uid = std.c.getuid(),
+            .gid = std.c.getgid(),
+        };
         f.table = .{ .rules = &f.rules };
-        f.files = .init(testing.allocator);
         f.nfs = .init(testing.allocator, &f.table, &f.files, "znfsd-t\x00".*);
         f.mount = .init(testing.allocator, &f.table, &f.files);
-        f.from = try .parse("10.1.2.3", 800);
-        f.uid = std.c.getuid();
-        f.gid = std.c.getgid();
-        f.cred = null;
     }
 
     fn deinit(f: *Fixture) void {
@@ -2571,7 +2581,8 @@ test "attribute changes reach stable storage before their replies" {
         _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.setattr), a.bytes()));
         try expectSynced(&.{try inodeIn(&f, "art")});
     }
-    for ([_]u32{ 0o750, 0o300 }) |mode| {
+    // Readable last, so the fixture's directory can be deleted.
+    for ([_]u32{ 0o300, 0o750 }) |mode| {
         e = a.start(box);
         try sattrMode(e, mode);
         try e.boolean(false);
