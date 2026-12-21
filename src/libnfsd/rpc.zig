@@ -10,6 +10,19 @@ pub const version: u32 = 2;
 /// Largest opaque_auth body.
 pub const max_auth_bytes = 400;
 
+/// Source ports below this only root binds, on Linux, so servers taking
+/// AUTH_SYS trust calls from them (export rules) or their owners
+/// (portmapper mappings) as root's.
+pub const reserved_ports_end = 1024;
+
+/// Whether `address` is loopback: 127.0.0.0/8, `::1`, or IPv4-mapped.
+pub fn isLoopback(address: Io.net.IpAddress) bool {
+    return switch (address) {
+        .ip4 => |a| a.bytes[0] == 127,
+        .ip6 => |a| a.isLoopBack() or if (Io.net.Ip4Address.fromIp6(a)) |v4| v4.bytes[0] == 127 else false,
+    };
+}
+
 pub const MsgType = enum(u32) { call = 0, reply = 1 };
 
 pub const ReplyStat = enum(u32) { accepted = 0, denied = 1 };
@@ -291,6 +304,15 @@ const getport_call = [_]u8{
     0, 0, 0, 0, 0, 0, 0, 0, // AUTH_NONE verifier
     0, 1, 0x86, 0xa3, 0, 0, 0, 3, 0, 0, 0, 6, 0, 0, 0, 0, // mapping
 };
+
+test "loopback: 127.0.0.0/8, ::1, and IPv4-mapped" {
+    for ([_][]const u8{ "127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1" }) |text| {
+        try std.testing.expect(isLoopback(try .parse(text, 0)));
+    }
+    for ([_][]const u8{ "128.0.0.1", "::2", "192.168.64.4", "fd00::1", "::ffff:10.0.0.1" }) |text| {
+        try std.testing.expect(!isLoopback(try .parse(text, 0)));
+    }
+}
 
 test "decode a call" {
     const call = decodeCall(&getport_call).call;

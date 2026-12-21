@@ -426,9 +426,9 @@ const Request = struct {
         // A path now in another export (moved on the server) isn't where
         // the handle was given; its rules aren't the handle's. The
         // handle's export admits the caller, so no match means another.
+        // The same export has the same rule, which allowed the caller.
         const match = r.table.match(path, r.ctx.peer()) orelse return .{ .failed = .stale };
-        if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
-        if (!r.allows(match.rule)) return .{ .failed = .acces };
+        if (!std.mem.eql(u8, match.path, export_root)) return .{ .failed = .stale };
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
     }
 
@@ -1359,14 +1359,15 @@ const Request = struct {
         return r.made(&w, e);
     }
 
-    /// Replies to a CREATE, MKDIR, SYMLINK, or MKNOD that ended in `e`.
     /// Whether what CREATE, MKDIR, SYMLINK, or MKNOD would make at `w`
     /// takes a missing export root's place, so a parent export's writer
-    /// can't make it.
+    /// can't make it. Its missing ancestors may be made, as what's made
+    /// is empty, and the root then can't be made in them.
     fn takesRootsPlace(r: *const Request, w: *const Where) bool {
         return r.table.takesRootsPlace(w.dir.attr, w.name, null);
     }
 
+    /// Replies to a CREATE, MKDIR, SYMLINK, or MKNOD that ended in `e`.
     fn made(r: *Request, w: *const Where, e: sys.E) Error!void {
         if (e != .SUCCESS) {
             try r.status(.fromErrno(e));
@@ -1453,7 +1454,7 @@ const Request = struct {
         else if (e != .SUCCESS)
             .fromErrno(e)
         else if (r.table.holdsRoot(from.name, source) or
-            r.table.takesRootsPlace(to.dir.attr, to.name, if (have_existing) existing else null))
+            r.table.takesRootsPath(to.dir.attr, to.name, if (have_existing) existing else null))
             // As Linux answers for a root that's a mount point.
             .acces
         else st: {
@@ -1652,7 +1653,6 @@ fn postOpAttr(e: xdr.Encoder, attr: ?sys.Attr) Error!void {
 
 const testing = std.testing;
 const mount = @import("mount.zig");
-const local = @import("local.zig");
 const net = Io.net;
 
 const Fixture = struct {
@@ -3504,9 +3504,11 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
     defer f.deinit();
     try f.tmp.dir.createDirPath(io, "share/secret");
     try f.tmp.dir.createDirPath(io, "share/outer/inner");
-    try f.tmp.dir.createDirPath(io, "share/spare");
-    var paths: [3][]u8 = undefined;
-    for (&paths, [_][]const u8{ "secret", "outer/inner", "ghost" }) |*p, name| {
+    // What would be served under `deep/er`'s rule, renamed into place.
+    try f.tmp.dir.createDirPath(io, "share/spare/er");
+    try f.tmp.dir.createDirPath(io, "share/hollow");
+    var paths: [5][]u8 = undefined;
+    for (&paths, [_][]const u8{ "secret", "outer/inner", "ghost", "deep/er", "hollow/root" }) |*p, name| {
         p.* = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ f.root, name });
     }
     defer for (paths) |p| testing.allocator.free(p);
@@ -3517,6 +3519,9 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
         .{ .path = paths[1], .client = try .parse("10.9.9.9"), .options = options },
         // An export whose root doesn't exist yet.
         .{ .path = paths[2], .client = try .parse("10.9.9.9"), .options = options },
+        // Exports beneath a missing directory, and an empty one.
+        .{ .path = paths[3], .client = try .parse("10.9.9.9"), .options = options },
+        .{ .path = paths[4], .client = try .parse("10.9.9.9"), .options = options },
     };
     f.table = .{ .rules = &rules };
     const root = try f.rootHandle();
@@ -3574,6 +3579,25 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
     var gone: sys.Attr = undefined;
     var z: [sys.max_path + 1]u8 = undefined;
     try testing.expectEqual(sys.E.NOENT, sys.lstat(try std.fmt.bufPrintSentinel(&z, "{s}", .{paths[2]}, 0), &gone));
+
+    // No directory is renamed to where a missing root's would hold it,
+    // missing or empty, nor over one holding a root; making an empty
+    // one there is harmless, as the root can't then be made in it.
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "deep"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "hollow"));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "outer"));
+    var m: Args = .{};
+    const me = m.start(root);
+    try me.string("deep");
+    try sattrMode(me, 0o750);
+    _ = try expectStatus(.ok, try f.call(nfs, @backingInt(Proc.mkdir), m.bytes()));
+    try testing.expectEqual(Status.acces, try moveStatus(&f, .rename, root, "spare", root, "deep"));
+    const deep = (try f.lookup(root, "deep")).ok;
+    var n: Args = .{};
+    const ne = n.start(deep);
+    try ne.string("er");
+    try sattrMode(ne, 0o750);
+    _ = try expectStatus(.acces, try f.call(nfs, @backingInt(Proc.mkdir), n.bytes()));
 
     // Everything else still moves.
     try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "spare", root, "spared"));
@@ -3969,8 +3993,17 @@ test "the host calling one of its other addresses gets no * export, only one nam
     // share nothing, as MNT checks no UIDs.
     const own: net.IpAddress = if (builtin.os.tag.isDarwin())
         try .resolve(io, "fe80::1%lo0", 0)
-    else
-        local.routeSource(io) orelse return error.SkipZigTest;
+    else own: {
+        // Learned by connecting a UDP socket toward a documentation
+        // address, which sends nothing.
+        const far: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 9 } };
+        const s = far.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return error.SkipZigTest;
+        defer s.close(io);
+        var source = s.socket.address;
+        source.setPort(0);
+        if (rpc.isLoopback(source) or source.ip4.bytes[0] == 0) return error.SkipZigTest;
+        break :own source;
+    };
     var listener = own.listen(io, .{}) catch return error.SkipZigTest;
     defer listener.deinit(io);
     const client = try std.fmt.allocPrint(testing.allocator, "{f}", .{exports.Cidr{ .address = own, .prefix = if (own == .ip4) 32 else 128 }});

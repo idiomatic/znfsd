@@ -9,6 +9,7 @@ const Io = std.Io;
 const net = Io.net;
 const posix = std.posix;
 const exports = @import("exports.zig");
+const rpc = @import("rpc.zig");
 
 /// The most interface addresses kept; past them, the rest go unread
 /// (a `Limit:` in docs/reference.md).
@@ -24,7 +25,7 @@ pub const refresh_ns = std.time.ns_per_s;
 /// (`Addresses.process`). An unspecified address, an adopted connection's,
 /// isn't.
 pub fn isLocal(io: Io, peer: net.IpAddress, own: ?net.IpAddress) bool {
-    if (exports.isLoopback(peer)) return true;
+    if (rpc.isLoopback(peer)) return true;
     if (isUnspecified(peer)) return false;
     if (own) |o| if (same(o, peer)) return true;
     return Addresses.process.has(io, peer);
@@ -222,11 +223,11 @@ test "loopback, the connection's own address, and the host's interfaces' are loc
 /// The address the host would send from toward a documentation address,
 /// learned by connecting a UDP socket, which sends nothing; null without
 /// a route.
-pub fn routeSource(io: Io) ?net.IpAddress {
+fn routeSource(io: Io) ?net.IpAddress {
     const far: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 9 } };
     const s = far.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return null;
     defer s.close(io);
     var address = s.socket.address;
     address.setPort(0);
-    return if (exports.isLoopback(address) or isUnspecified(address)) null else address;
+    return if (rpc.isLoopback(address) or isUnspecified(address)) null else address;
 }

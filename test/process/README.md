@@ -38,6 +38,7 @@ zig build process-build
 | root: `serve --run-as` | `serve --run-as nobody`, started as root, registers with `znfsd portmap` on port 111, then answers only as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody`, the default writer, creates a file it owns, UID 0 can't; an UNSET of NFS from an unreserved loopback port answers false, as the registrations are the superuser's, and GETPORT still finds it; SIGTERM unregisters both programs |
 | root: `--run-as` a GID-0 user | `serve --run-as sync` (UID 5, GID 0; skipped where `sync` is missing or otherwise) starts, every thread's UIDs 5 and GIDs 0, with no permitted or effective capability, and `sync`, the default writer, creates a file |
 | root: registration | `serve` (as `nobody`) registers NFS and MOUNT with `znfsd portmap` on port 111 at its ports, and neither NLM nor NSM, and unregisters both as SIGTERM stops it |
+| root: `portmap` refuses root kept | `portmap` started as `nobody` with a real UID of 0 exits 2, its log only the refusal |
 | root: `portmap` drops root | `portmap --run-as nobody`, and `portmap` as root without `--run-as`, on port 111 run as `nobody` (`/proc/PID/task/*/status`: every thread's UIDs and GIDs, no group 0, no permitted or effective capability) and still answers GETPORT |
 
 ## How it runs

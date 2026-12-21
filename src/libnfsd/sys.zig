@@ -557,13 +557,17 @@ const Held = struct {
         var by_id_buf: [64]u8 = undefined;
         const by_id = std.fmt.bufPrintSentinel(&by_id_buf, "/.vol/{d}/{d}", .{ h.attr.dev, h.attr.ino }, 0) catch unreachable;
         const e = check(c.fchmodat(c.AT.FDCWD, by_id, @intCast(mode & 0o7777), c.AT.SYMLINK_NOFOLLOW));
-        // Volumes without lookup by ID answer NOENT or NOTSUP (OPNOTSUPP).
-        if (e != .NOENT and e != .OPNOTSUPP) return e;
+        // Volumes without lookup by ID answer NOENT, or ENOTSUP (Zig's
+        // OPNOTSUPP, 45) or EOPNOTSUPP (102, which Zig's `E` doesn't name).
+        if (e != .NOENT and e != .OPNOTSUPP and e != eopnotsupp_darwin) return e;
         var now: Attr = undefined;
         if (statAt(h.dir, h.name, &now) != .SUCCESS or now.ino != h.attr.ino or now.dev != h.attr.dev) return .STALE;
         return chmodIn(h.dir, h.name, mode);
     }
 };
+
+/// macOS's EOPNOTSUPP, apart from its ENOTSUP (Zig's `E.OPNOTSUPP`).
+const eopnotsupp_darwin: E = @fromBackingInt(102);
 
 /// Changes the mode of `dir`'s entry `name`, the file `ino`, through
 /// `Held`, never during an owner override of it, which would restore the

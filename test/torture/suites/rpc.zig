@@ -343,9 +343,15 @@ fn udpUnanswered(t: *T) !void {
         // without a reply is none.
         var u = try cl.Udp.open(t.env.io, try t.addr(.v4, try t.port(p)), @min(t.env.timeout_ms, 1000));
         defer u.close();
+        // Nothing back, or the host refusing the port, is no answer; any
+        // reply, parsed or not, is one.
         if (u.call(t.gpa, p, 0, null, "")) |r| {
             r.deinit();
             return t.fail("{t} answered NULL over UDP", .{p});
-        } else |_| {}
+        } else |err| switch (err) {
+            error.Timeout, error.ConnectionRefused => {},
+            error.BadReply => return t.fail("{t} answered NULL over UDP, unparseably", .{p}),
+            else => |e| return e,
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const net = std.Io.net;
+const rpc = @import("rpc.zig");
 const sys = @import("sys.zig");
 
 /// Client UIDs (AUTH_SYS): all, or those listed, perhaps none.
@@ -167,7 +168,7 @@ pub const Client = union(enum) {
     /// processes only by naming them.
     fn matches(c: Client, peer: Peer) bool {
         return switch (c) {
-            .any => !peer.local and !isLoopback(peer.address),
+            .any => !peer.local and !rpc.isLoopback(peer.address),
             .cidr => |r| r.contains(peer.address),
         };
     }
@@ -182,23 +183,12 @@ pub const Peer = struct {
     local: bool,
 };
 
-/// Whether `address` is loopback: 127.0.0.0/8, `::1`, or IPv4-mapped.
-pub fn isLoopback(address: net.IpAddress) bool {
-    return switch (normalize(address)) {
-        .ip4 => |a| a.bytes[0] == 127,
-        .ip6 => |a| std.mem.eql(u8, &a.bytes, &(@as([15]u8, @splat(0)) ++ [_]u8{1})),
-    };
-}
-
-/// Source ports below this only root binds, on Linux; a rule without
-/// `insecure` admits calls only from them.
-pub const reserved_ports_end = 1024;
-
-/// Whether `peer` calls from a reserved port. Port 0, an adopted
+/// Whether `peer` calls from a reserved port (`rpc.reserved_ports_end`),
+/// which a rule without `insecure` requires. Port 0, an adopted
 /// connection's unspecified address, counts as reserved, as the embedder
 /// vouches for it.
 pub fn fromReservedPort(peer: net.IpAddress) bool {
-    return peer.getPort() < reserved_ports_end;
+    return peer.getPort() < rpc.reserved_ports_end;
 }
 
 pub const Cidr = struct {
@@ -388,20 +378,23 @@ pub const Table = struct {
 
     /// Whether `path` may lie in an export admitting `peer`, its source
     /// port included: it begins, by whole components, with such an
-    /// export's path, each component compared as names a file system may
-    /// take for one (`mayNameSame`), as a case-insensitive one reaches a
-    /// root by other spellings. Touches no file system, so a path it
+    /// export's path, each component equal ignoring ASCII case, as a
+    /// case-insensitive file system reaches a root by other spellings;
+    /// bytes past ASCII compared exactly, as Unicode's folding would admit
+    /// names outside the export. Touches no file system, so a path it
     /// refuses is never looked up.
     pub fn mayHold(t: *const Table, path: []const u8, peer: Peer) bool {
         for (t.rules) |*r| {
-            if (!r.client.matches(peer) or !r.admitsPort(peer)) continue;
-            var rule_parts = std.mem.tokenizeScalar(u8, r.path, '/');
-            var parts = std.mem.tokenizeScalar(u8, path, '/');
-            const begins = while (rule_parts.next()) |want| {
-                const got = parts.next() orelse break false;
-                if (!mayNameSame(want, got)) break false;
-            } else true;
-            if (begins) return true;
+            if (r.client.matches(peer) and r.admitsPort(peer) and mayBegin(path, r.path)) return true;
+        }
+        return false;
+    }
+
+    /// `mayHold` by `peer`'s address alone, whatever its source port, for
+    /// MOUNT's procedures that go by address (UMNT).
+    pub fn mayHoldHost(t: *const Table, path: []const u8, peer: Peer) bool {
+        for (t.rules) |*r| {
+            if (r.client.matches(peer) and mayBegin(path, r.path)) return true;
         }
         return false;
     }
@@ -428,14 +421,39 @@ pub const Table = struct {
     /// `existing`. Conservative: a root that can't be read counts.
     pub fn takesRootsPlace(t: *const Table, dir_attr: sys.Attr, name: []const u8, existing: ?sys.Attr) bool {
         for (t.rules) |r| {
-            if (r.path.len > sys.max_path or !mayNameSame(std.fs.path.basename(r.path), name)) continue;
-            const parent = std.fs.path.dirname(r.path) orelse continue;
-            if (!sameFile(parent, dir_attr)) continue;
-            var root: sys.Attr = undefined;
-            if (!statPath(r.path, &root)) return true;
-            if (existing) |e| if (root.dev == e.dev and root.ino == e.ino) return true;
+            if (r.path.len > sys.max_path) continue;
+            if (takesPlace(r.path, r.path.len, dir_attr, name, existing)) return true;
         }
         return false;
+    }
+
+    /// `takesRootsPlace` for the root's place or any directory's on the
+    /// way to it, for RENAME, whose directory could bring the root in
+    /// beneath it: the root is missing, or `existing` is that directory.
+    pub fn takesRootsPath(t: *const Table, dir_attr: sys.Attr, name: []const u8, existing: ?sys.Attr) bool {
+        for (t.rules) |r| {
+            if (r.path.len > sys.max_path) continue;
+            var end: usize = 0;
+            while (end < r.path.len) {
+                end = std.mem.indexOfScalarPos(u8, r.path, end + 1, '/') orelse r.path.len;
+                if (takesPlace(r.path, end, dir_attr, name, existing)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether `name` in the directory with `dir_attr` is the place of
+    /// `root[0..end]`, a component of it, while `root` is missing or
+    /// `existing` is that place, so would hold or be the root.
+    fn takesPlace(root: []const u8, end: usize, dir_attr: sys.Attr, name: []const u8, existing: ?sys.Attr) bool {
+        const place = root[0..end];
+        if (!mayNameSame(std.fs.path.basename(place), name)) return false;
+        const parent = std.fs.path.dirname(place) orelse return false;
+        if (!sameFile(parent, dir_attr)) return false;
+        var attr: sys.Attr = undefined;
+        if (!statPath(root, &attr)) return true;
+        const e = existing orelse return false;
+        return sameFile(place, e);
     }
 
     /// Respells `path`'s components that are export roots, found by
@@ -560,6 +578,18 @@ fn sameFile(path: []const u8, attr: sys.Attr) bool {
 fn statPath(path: []const u8, attr: *sys.Attr) bool {
     var z: [sys.max_path + 1]u8 = undefined;
     return sys.lstatSafe(sys.toZ(&z, path) orelse return false, attr) == .SUCCESS;
+}
+
+/// Whether `path` begins, by whole components, with `prefix`, each equal
+/// ignoring ASCII case alone (`mayHold`).
+fn mayBegin(path: []const u8, prefix: []const u8) bool {
+    var want_parts = std.mem.tokenizeScalar(u8, prefix, '/');
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (want_parts.next()) |want| {
+        const got = parts.next() orelse return false;
+        if (!std.ascii.eqlIgnoreCase(want, got)) return false;
+    }
+    return true;
 }
 
 /// Whether some file system may take `a` and `b` for one name: equal
@@ -860,7 +890,6 @@ test "rules take calls only from reserved ports unless insecure, and * leaves ou
     // A CIDR holding loopback admits it, as named.
     const wide = [_]Rule{.{ .path = "/srv", .client = try .parse("0.0.0.0/0"), .options = .{} }};
     try testing.expect((Table{ .rules = &wide }).match("/srv", at("127.0.0.1", 800)) != null);
-    try testing.expect(!isLoopback(ip("::2")) and !isLoopback(ip("128.0.0.1")));
 }
 
 // docs/reference.md, Exports, `*`: "every address but the host's own".
@@ -888,6 +917,21 @@ test "* leaves out the host's own addresses, which a rule must name" {
     try testing.expect(t.admits(own("192.168.1.5")));
     try testing.expect(t.match("/lan", own("fe80::1")) != null);
     try testing.expect(!t.admits(own("10.0.0.1")));
+}
+
+test "mayHold compares ASCII ignoring case, other bytes exactly" {
+    // docs/reference.md, Exports, MNT
+    const rules = [_]Rule{
+        .{ .path = "/tmp/x/share", .client = .any, .options = .{} },
+        .{ .path = "/tmp/x/caf\u{e9}", .client = .any, .options = .{} },
+    };
+    const t: Table = .{ .rules = &rules };
+    const peer = remote("10.0.0.1");
+    try testing.expect(t.mayHold("/TMP/x/Share/a", peer));
+    try testing.expect(t.mayHold("/tmp/x/caf\u{e9}/a", peer));
+    try testing.expect(!t.mayHold("/tmp/x/\u{f1}/deeper", peer));
+    try testing.expect(!t.mayHold("/tmp/x/CAF\u{c9}", peer));
+    try testing.expect(!t.mayHold("/tmp/x/cafe\u{301}", peer));
 }
 
 test "paths contain subpaths by whole components" {

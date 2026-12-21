@@ -407,10 +407,10 @@ const Fixture = struct {
             std.debug.panic("NFS answered OK on a handle of no export: {x}", .{message});
         const rule = (admitting(table, path, peer) orelse
             std.debug.panic("NFS answered OK in {s} to {f}, which its rules refuse: {x}", .{ path, peer.address, message }));
-        const allowed = switch (nfs.classOf(proc)) {
-            .any => true,
-            .reader => rule.options.mayRead(uid),
-            .writer => rule.options.mayWrite(uid),
+        const allowed = switch (needOf(proc)) {
+            .host => true,
+            .reader => reads(rule.options, uid),
+            .writer => lists(rule.options.writers, uid),
         };
         if (!allowed) std.debug.panic("NFS {t} answered OK in {s} to UID {d}, which its rule refuses: {x}", .{ proc, path, uid, message });
         // READ's and READLINK's data are the client's to choose.
@@ -422,8 +422,54 @@ const Fixture = struct {
             const other = table.exportWithId(found.export_id) orelse continue;
             const m = admitting(table, other, peer) orelse
                 std.debug.panic("NFS {t} gave {f} a handle in {s}, which its rules refuse: {x}", .{ proc, peer.address, other, reply });
-            if (!m.options.mayRead(uid)) std.debug.panic("NFS {t} gave UID {d} a handle in {s}, which its rule refuses: {x}", .{ proc, uid, other, reply });
+            if (!reads(m.options, uid)) std.debug.panic("NFS {t} gave UID {d} a handle in {s}, which its rule refuses: {x}", .{ proc, uid, other, reply });
         }
+    }
+
+    /// What each procedure needs past the host rule, as docs/reference.md's
+    /// Identity and access, Procedures, gives it: written apart from
+    /// `nfs.classOf` and `Options`, so a procedure the server misclasses
+    /// fails here.
+    const Need = enum { host, reader, writer };
+
+    fn needOf(proc: nfs.Proc) Need {
+        return switch (proc) {
+            .null => .host,
+            .getattr => .host,
+            .access => .host,
+            .fsinfo => .host,
+            .fsstat => .host,
+            .pathconf => .host,
+            .lookup => .reader,
+            .read => .reader,
+            .readlink => .reader,
+            .readdir => .reader,
+            .readdirplus => .reader,
+            .setattr => .writer,
+            .write => .writer,
+            .create => .writer,
+            .mkdir => .writer,
+            .symlink => .writer,
+            .mknod => .writer,
+            .remove => .writer,
+            .rmdir => .writer,
+            .rename => .writer,
+            .link => .writer,
+            .commit => .writer,
+        };
+    }
+
+    /// Whether `uids` holds `uid`.
+    fn lists(uids: exports.Uids, uid: u32) bool {
+        return switch (uids) {
+            .all => true,
+            .list => |l| std.mem.indexOfScalar(u32, l, uid) != null,
+        };
+    }
+
+    /// Whether `options` let `uid` read: a reader, or a writer.
+    fn reads(options: exports.Options, uid: u32) bool {
+        return lists(options.readers, uid) or lists(options.writers, uid);
     }
 
     /// Panics if a file in the export has set-UID or set-GID when no rule

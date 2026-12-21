@@ -27,7 +27,8 @@ pub const RunAs = union(enum) {
     stay,
     /// Drop root for this user, once bound (`become`).
     become: User,
-    /// Not possible, as reported: a user no one is, or another user
+    /// Not possible, as reported: a user no one is, a user whose UID is
+    /// 0, as `serve` and `portmap` never serve as root, or another user
     /// without root, as switching users needs root.
     refused,
 };
@@ -41,7 +42,11 @@ pub fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *std.Io.Writer
         try stderr.print("znfsd: --run-as {s}: no such user\n", .{n});
         return .refused;
     };
-    if (libnfsd.sys.isRoot()) return .{ .become = user };
+    if (libnfsd.sys.isRoot()) {
+        if (user.uid != 0) return .{ .become = user };
+        try stderr.print("znfsd: --run-as {s}: that user is root\n", .{n});
+        return .refused;
+    }
     if (user.uid == std.c.geteuid()) return .stay;
     try stderr.print("znfsd: --run-as {s}: switching users needs root\n", .{n});
     return .refused;
@@ -177,7 +182,7 @@ fn judge(ids: [3]u32, permitted: u64) Retained {
 
 const testing = std.testing;
 
-test "--run-as: none or one's own user stays; another needs root; no user is refused" {
+test "--run-as: none or one's own user stays; another needs root; no user, or root, is refused" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -187,8 +192,9 @@ test "--run-as: none or one's own user stays; another needs root; no user is ref
     const own = std.mem.span(std.c.getpwuid(std.c.geteuid()).?.name.?);
     const other = if (libnfsd.sys.isRoot()) "nobody" else "root";
     if (libnfsd.sys.isRoot()) {
-        // Root becomes whomever it's told, itself included.
-        try testing.expectEqual(0, (try runAs(arena, own, &err)).become.uid);
+        // Root becomes whomever it's told, but root by any name.
+        try testing.expectEqual(RunAs.refused, try runAs(arena, own, &err));
+        try testing.expectEqualStrings("znfsd: --run-as root: that user is root\n", err.buffered());
         try testing.expect(try runAs(arena, other, &err) == .become);
     } else {
         try testing.expectEqual(RunAs.stay, try runAs(arena, own, &err));

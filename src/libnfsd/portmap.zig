@@ -67,9 +67,9 @@ pub const Owner = enum {
     /// The owner of a call from `address`, or null if it may not change
     /// the table at all, not being local.
     pub fn of(address: net.IpAddress, reserved: ReservedPorts) ?Owner {
-        if (!isLocal(address)) return null;
+        if (!rpc.isLoopback(address)) return null;
         return switch (reserved) {
-            .root_only => if (address.getPort() < reserved_ports_end) .superuser else .unknown,
+            .root_only => if (address.getPort() < rpc.reserved_ports_end) .superuser else .unknown,
             .any_user => .unknown,
         };
     }
@@ -87,15 +87,13 @@ pub const ReservedPorts = enum {
     pub const host: ReservedPorts = if (builtin.os.tag.isDarwin()) .any_user else .root_only;
 };
 
-/// Ports below this are reserved.
-const reserved_ports_end = 1024;
 /// The lowest reserved port `Client.initReserved` takes, as `bindresvport`.
 const reserved_ports_low = 512;
 
 /// Reserved ports `Client.initReserved` skips, as libtirpc's
 /// `bindresvport` does, lest it hold one a host service binds later; bit
 /// `p - 512` stands for port `p`.
-pub const ReservedSkips = std.bit_set.Static(reserved_ports_end - reserved_ports_low);
+pub const ReservedSkips = std.bit_set.Static(rpc.reserved_ports_end - reserved_ports_low);
 
 /// Where libtirpc reads the reserved ports `bindresvport` skips.
 pub const reserved_skips_path = "/etc/bindresvport.blacklist";
@@ -127,7 +125,7 @@ pub fn parseReservedSkips(text: ?[]const u8) ReservedSkips {
         const content = line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len];
         const trimmed = std.mem.trim(u8, content, " \t");
         const p = std.fmt.parseInt(u16, trimmed, 10) catch continue;
-        if (p >= reserved_ports_low and p < reserved_ports_end) skips.set(p - reserved_ports_low);
+        if (p >= reserved_ports_low and p < rpc.reserved_ports_end) skips.set(p - reserved_ports_low);
     }
     return skips;
 }
@@ -273,7 +271,7 @@ pub const Server = struct {
                 // DUMP is hundreds of times its call, so over UDP only
                 // loopback gets one; others ask over TCP, as `rpcinfo -p`
                 // does.
-                if (ctx.protocol == .udp and !isLocal(ctx.from)) return .none;
+                if (ctx.protocol == .udp and !rpc.isLoopback(ctx.from)) return .none;
                 try s.mutex.lock(ctx.io);
                 defer s.mutex.unlock(ctx.io);
                 for (s.mappings.items) |entry| {
@@ -287,14 +285,6 @@ pub const Server = struct {
         return .success;
     }
 };
-
-/// Only local callers may change the table.
-fn isLocal(address: net.IpAddress) bool {
-    return switch (address) {
-        .ip4 => |a| a.bytes[0] == 127,
-        .ip6 => |a| a.isLoopBack() or if (net.Ip4Address.fromIp6(a)) |v4| v4.bytes[0] == 127 else false,
-    };
-}
 
 /// A client of a portmapper, over UDP.
 pub const Client = struct {
@@ -322,7 +312,7 @@ pub const Client = struct {
     /// registrations as the superuser's; needs root. Fails with
     /// `AddressInUse` if every reserved port is taken or skipped.
     pub fn initReserved(io: Io, address: net.IpAddress, timeout: Io.Clock.Duration, skips: *const ReservedSkips) net.IpAddress.BindError!Client {
-        const count = reserved_ports_end - reserved_ports_low;
+        const count = rpc.reserved_ports_end - reserved_ports_low;
         var start: u16 = undefined;
         io.random(std.mem.asBytes(&start));
         for (0..count) |i| {
@@ -341,10 +331,10 @@ pub const Client = struct {
     /// if it's local; else the unspecified address.
     fn localFor(address: net.IpAddress, local_port: u16) net.IpAddress {
         return switch (address) {
-            .ip4 => .{ .ip4 = if (isLocal(address)) .loopback(local_port) else .unspecified(local_port) },
+            .ip4 => .{ .ip4 = if (rpc.isLoopback(address)) .loopback(local_port) else .unspecified(local_port) },
             .ip6 => |a| .{ .ip6 = if (a.isLoopBack())
                 .loopback(local_port)
-            else if (isLocal(address))
+            else if (rpc.isLoopback(address))
                 .fromIp4(.loopback(local_port))
             else
                 .unspecified(local_port) },
@@ -482,11 +472,6 @@ test "the table holds at most max_mappings, the last few the superuser's" {
 }
 
 test "only local callers change the table, from a reserved port as the superuser" {
-    try testing.expect(isLocal(.{ .ip4 = .loopback(0) }));
-    try testing.expect(isLocal(.{ .ip6 = .loopback(0) }));
-    try testing.expect(isLocal(.{ .ip6 = .fromIp4(.loopback(0)) }));
-    try testing.expect(!isLocal(try .parse("192.168.64.4", 0)));
-    try testing.expect(!isLocal(try .parse("fd00::1", 0)));
     try testing.expectEqual(.superuser, Owner.of(.{ .ip4 = .loopback(1023) }, .root_only));
     try testing.expectEqual(.superuser, Owner.of(.{ .ip6 = .loopback(600) }, .root_only));
     try testing.expectEqual(.unknown, Owner.of(.{ .ip4 = .loopback(1024) }, .root_only));

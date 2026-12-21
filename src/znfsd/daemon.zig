@@ -139,10 +139,14 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, db: users.Datab
             return null;
         },
     };
-    const run_as = try runAs(arena, options.run_as, stderr) orelse return null;
+    const run_as: ?users.User = switch (try runAs(arena, options.run_as, stderr)) {
+        .stay => null,
+        .become => |u| u,
+        .refused => return null,
+    };
     const binds = try parseBinds(arena, invocation.globals, stderr) orelse return null;
     var context: arguments.Context = .{
-        .own_uid = if (run_as.user) |u| u.uid else std.c.geteuid(),
+        .own_uid = if (run_as) |u| u.uid else std.c.geteuid(),
         .db = db,
     };
     const table = try arguments.table(arena, options.exports, &context, stderr) orelse return null;
@@ -156,37 +160,29 @@ fn prepare(arena: std.mem.Allocator, invocation: cli.Invocation, db: users.Datab
             .portmap = if (options.no_portmap) .off else .optional,
         },
         .table = table,
-        .run_as = run_as.user,
+        .run_as = run_as,
     };
 }
 
-/// Whom `serve` runs as: itself, or, started as root, `--run-as`'s user;
-/// null, reported to `stderr`, for root without `--run-as`, a user whose
-/// UID is 0, root kept otherwise (`users.retained`), or as `users.runAs`
-/// refuses. Every file access is the
-/// daemon's own, so as root writers could make set-ID root programs and
-/// device nodes and read past file modes, taking the server over.
-fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *Io.Writer) !?struct { user: ?users.User } {
-    switch (try users.runAs(arena, name, stderr)) {
-        .stay => {
-            if (libnfsd.sys.isRoot()) {
-                try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n");
-                return null;
-            }
-            switch (users.retained()) {
-                .none => return .{ .user = null },
-                .root_uid => try stderr.writeAll("znfsd: serve won't run with a real or saved UID of 0, from which root could be taken back; start it as the user who owns the exports alone, or as root with --run-as USER\n"),
-                .capabilities => try stderr.writeAll("znfsd: serve won't run with capabilities but CAP_DAC_READ_SEARCH, as writers could use them; grant that one alone (systemd's AmbientCapabilities=), or none\n"),
-            }
-            return null;
-        },
-        .become => |user| {
-            if (user.uid != 0) return .{ .user = user };
-            try stderr.print("znfsd: --run-as {s}: that user is root\n", .{name.?});
-            return null;
-        },
-        .refused => return null,
+/// Whom `serve` runs as: itself (`.stay`), or, started as root,
+/// `--run-as`'s user; `.refused`, reported to `stderr`, for root without
+/// `--run-as`, root kept otherwise (`users.retained`), or as `users.runAs`
+/// refuses. Every file access is the daemon's own, so as root writers
+/// could make set-ID root programs and device nodes and read past file
+/// modes, taking the server over.
+fn runAs(arena: std.mem.Allocator, name: ?[]const u8, stderr: *Io.Writer) !users.RunAs {
+    const run_as = try users.runAs(arena, name, stderr);
+    if (run_as != .stay) return run_as;
+    if (libnfsd.sys.isRoot()) {
+        try stderr.writeAll("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n");
+        return .refused;
     }
+    switch (users.retained()) {
+        .none => return .stay,
+        .root_uid => try stderr.writeAll("znfsd: serve won't run with a real or saved UID of 0, from which root could be taken back; start it as the user who owns the exports alone, or as root with --run-as USER\n"),
+        .capabilities => try stderr.writeAll("znfsd: serve won't run with capabilities but CAP_DAC_READ_SEARCH, as writers could use them; grant that one alone (systemd's AmbientCapabilities=), or none\n"),
+    }
+    return .refused;
 }
 
 /// The `--bind` addresses, else `0.0.0.0` and `::`; null, reported to
@@ -341,6 +337,9 @@ test "serve's usage errors print its synopsis, and bad values name themselves wi
     }
 }
 
+// docs/reference.md, serve, Not root: "started as root without `--run-as
+// USER`, it exits 2"; and `--run-as USER`: "a USER whose UID is 0 ...
+// exits 2, naming the argument".
 test "serve refuses root: started as root without --run-as, and --run-as a user whose UID is 0" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -351,8 +350,10 @@ test "serve refuses root: started as root without --run-as, and --run-as a user 
         try testing.expectEqualStrings("znfsd: serve won't run as root; run it as the user who owns the exports (systemd's User=, launchd's UserName), or give --run-as USER\n", err.written());
         err.clearRetainingCapacity();
     } else {
-        // Unprivileged, it serves as its user, whatever the arguments.
-        try testing.expect(try prepareTest(arena, &.{ "serve", "--no-portmap", "/" }, &err.writer) != null);
+        // Unprivileged, it serves as its user, refusing nothing.
+        const p = (try prepareTest(arena, &.{ "serve", "--no-portmap", "/" }, &err.writer)).?;
+        try testing.expectEqual(null, p.run_as);
+        try testing.expectEqualStrings("", err.written());
     }
     // Root by name: refused as root, and without root, as another user.
     try testing.expectEqual(null, try prepareTest(arena, &.{ "serve", "--run-as", "root", "/" }, &err.writer));

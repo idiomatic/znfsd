@@ -1,6 +1,6 @@
 # znfst: protocol tests
 
-`znfst` speaks NFS v3 and MOUNT v3 over TCP (and UDP to check nothing answers there) and checks a server's replies case by case, each citing the [docs/reference.md](../../docs/reference.md) line or RFC section it checks. It sits between libnfsd's unit tests, which call handlers in-process, and the kernel clients of [DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)'s later tiers, which can't send what a client wouldn't: forged handles, names past 255 bytes, tiny READDIR counts, a byte-reversed cookie verifier, oversized or half-sent records. It needs no root, VM, or kernel client, and runs on macOS. Its design follows zsmbd's `zsmbt`.
+`znfst` speaks NFS v3 and MOUNT versions 1 to 3 over TCP (and UDP to check nothing answers there) and checks a server's replies case by case, each citing the [docs/reference.md](../../docs/reference.md) line or RFC section it checks. It sits between libnfsd's unit tests, which call handlers in-process, and the kernel clients of [DEVELOPMENT.md](../../DEVELOPMENT.md#test-tiers)'s later tiers, which can't send what a client wouldn't: forged handles, names past 255 bytes, tiny READDIR counts, a byte-reversed cookie verifier, oversized or half-sent records. It needs no root, VM, or kernel client, and runs on macOS. Its design follows zsmbd's `zsmbt`.
 
 ```sh
 zig build torture

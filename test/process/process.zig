@@ -623,9 +623,10 @@ test "UID lists: a writer writes, a reader reads but can't write, and others can
     try d.stop();
 }
 
-// docs/reference.md, Exports, Reserved ports: "NFS and MOUNT take calls
-// only from a reserved source port ... unless its rule is `insecure`";
-// and Exports, CLIENT: "`*` every address but loopback".
+// docs/reference.md, Exports, Reserved ports: "NFS (but NULL) and
+// MOUNT's MNT take calls only from a reserved source port ... unless its
+// rule is `insecure`"; and Exports, `*`: "every address but the host's
+// own".
 test "an export takes calls from unreserved ports only if insecure, and * leaves out loopback" {
     const r = try Run.init();
     defer r.deinit();
@@ -1325,8 +1326,22 @@ test "root: serve refuses a real UID of 0 and capabilities but CAP_DAC_READ_SEAR
     try d.stop();
 }
 
+// docs/reference.md, Portmapper, `portmap` never serves as root: "started
+// as another user, it exits 2 before binding anything if its real UID ...
+// is 0".
+test "root: portmap refuses a real UID of 0, exiting 2 before binding" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    const port = try sparePort(r.io, &.{});
+    var d = try spawnPortmap(r, port, &.{}, .{ .user = try nobody(), .keep = .{ .real_root = true } });
+    defer d.deinit();
+    try testing.expectEqual(@as(?u8, 2), (try d.wait(10_000)).code);
+    try testing.expectEqualStrings("znfsd: portmap won't run with a real or saved UID of 0, from which root could be taken back; start it as its user alone, or as root\n", try d.logText());
+}
+
 // docs/reference.md, Portmapper, Registration: "`serve` registers NFS
-// and MOUNT"; and CLI, Stopping: "exiting 0 once they've
+// and MOUNT"; and CLI, Stopping: "exiting 0, `serve` once it has
 // unregistered".
 test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     const r = try Run.init();

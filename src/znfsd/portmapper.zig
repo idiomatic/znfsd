@@ -44,7 +44,9 @@ const default_user = "nobody";
 
 /// Parses `portmap`'s arguments, binds its ports, and drops root for
 /// --run-as's user, or as root without it, `default_user`; refuses a
-/// user whose UID is 0.
+/// user whose UID is 0 (`users.runAs`), and, not root, a real or saved
+/// UID of 0, from which root could be taken back. Capabilities are left
+/// to whoever granted them, as binding port 111 without root needs one.
 fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: cli.Invocation, table: *libnfsd.portmap.Server, stderr: *Io.Writer) !Start {
     const options = cli.parsePortmap(invocation.command.args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -67,10 +69,10 @@ fn start(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, invocation: c
         .become => |u| u,
         .refused => return .{ .exit = 2 },
     };
-    if (user) |u| if (u.uid == 0) {
-        try stderr.print("znfsd: --run-as {s}: that user is root\n", .{name.?});
+    if (!root and users.retained() == .root_uid) {
+        try stderr.writeAll("znfsd: portmap won't run with a real or saved UID of 0, from which root could be taken back; start it as its user alone, or as root\n");
         return .{ .exit = 2 };
-    };
+    }
 
     var diag: service.Diagnostic = .{};
     var pmap = service.Portmapper.bind(io, gpa, table, .{ .binds = binds, .port = options.port }, &diag) catch |err| {

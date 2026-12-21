@@ -147,14 +147,14 @@ test "modules depend one way, as ARCHITECTURE.md lists" {
     try testing.expectEqualStrings("", try check(arena, lines, actual.items));
 }
 
-/// The first fenced block after `## Usage` in `agents`, without its
+/// The first fenced block after `## Usage` in `reference`, without its
 /// fences.
-fn usageBlock(agents: []const u8) ?[]const u8 {
-    const heading = std.mem.indexOf(u8, agents, "\n## Usage\n") orelse return null;
-    const open = std.mem.indexOfPos(u8, agents, heading, "\n```\n") orelse return null;
+fn usageBlock(reference: []const u8) ?[]const u8 {
+    const heading = std.mem.indexOf(u8, reference, "\n## Usage\n") orelse return null;
+    const open = std.mem.indexOfPos(u8, reference, heading, "\n```\n") orelse return null;
     const start = open + "\n```\n".len;
-    const close = std.mem.indexOfPos(u8, agents, start, "\n```\n") orelse return null;
-    return agents[start .. close + 1];
+    const close = std.mem.indexOfPos(u8, reference, start, "\n```\n") orelse return null;
+    return reference[start .. close + 1];
 }
 
 // Not about layering, but this is the test that reads the repository.
@@ -165,9 +165,9 @@ test "help's usage text is docs/reference.md's Usage block" {
     const arena = arena_state.allocator();
     var root = try Io.Dir.cwd().openDir(io, paths.root, .{});
     defer root.close(io);
-    const agents = try root.readFileAlloc(io, "docs/reference.md", arena, .limited(1 << 20));
+    const reference = try root.readFileAlloc(io, "docs/reference.md", arena, .limited(1 << 20));
     const usage = try root.readFileAlloc(io, "src/znfsd/usage.txt", arena, .limited(1 << 20));
-    try testing.expectEqualStrings(usageBlock(agents) orelse return error.NoUsageBlock, usage);
+    try testing.expectEqualStrings(usageBlock(reference) orelse return error.NoUsageBlock, usage);
 }
 
 test "a new edge, a cycle, and an unlisted file are caught" {

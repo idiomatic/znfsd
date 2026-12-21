@@ -220,17 +220,21 @@ pub const Mount = struct {
             },
             .umnt => {
                 // Records hold MNT's paths by name, export roots spelled as
-                // their rules spell them. A stranger's path touches no file
-                // system, which costs a stat per component and could block
-                // on a dead network mount: its records, from before a rule
-                // change, match by trimmed text, as do paths that don't
-                // name a path by name (`..` above `/`).
+                // their rules spell them. Only a path that may lie in an
+                // export admitting the caller's address is respelled, as
+                // MNT looks up no other, which costs a stat per component
+                // and could block on a dead mount or trigger an automount;
+                // MNT recorded no other, so any other matches only records
+                // from before a rule change, taken by name, or by trimmed
+                // text if `..` climbs above `/`.
                 const path = try d.string(max_path);
                 const table = m.currentTable();
                 var named_buf: [sys.max_path]u8 = undefined;
                 var spelled_buf: [sys.max_path]u8 = undefined;
-                const named = if (table.admits(ctx.peer())) byName(path, &named_buf) else null;
-                const key = if (named) |n| table.respell(n, &spelled_buf) else trimmedPath(path);
+                const key = if (byName(path, &named_buf)) |n|
+                    if (table.mayHoldHost(n, ctx.peer())) table.respell(n, &spelled_buf) else n
+                else
+                    trimmedPath(path);
                 try m.unmount(ctx.io, host, key);
             },
             .umntall => try m.unmountAll(ctx.io, host),
@@ -283,7 +287,6 @@ pub const Mount = struct {
         // dead mount or trigger an automount. One table throughout, as
         // `setTable` may replace it mid-call.
         const table = m.currentTable();
-        if (!table.admits(ctx.peer())) return .acces;
         var named_buf: [sys.max_path]u8 = undefined;
         const named = byName(path, &named_buf) orelse return .acces;
         if (!table.mayHold(named, ctx.peer())) return .acces;
@@ -610,6 +613,14 @@ test "mount, list, and unmount" {
     try testing.expectEqual(1, m.records.items.len);
     _ = try callMount(&m, .umntall, "", lab, &out);
     try testing.expectEqual(0, m.records.items.len);
+    // docs/reference.md, Exports, Reserved ports: "other MOUNT procedures
+    // going by address", so UMNT from an unreserved port takes its path by
+    // name too.
+    _ = try callMount(&m, .mnt, pathArg(&args_buf, share), lab, &out);
+    const dotted = try std.fmt.allocPrint(testing.allocator, "{s}/.", .{share});
+    defer testing.allocator.free(dotted);
+    _ = try callMount(&m, .umnt, pathArg(&args_buf, dotted), try .parse("10.1.2.3", 50000), &out);
+    try testing.expectEqual(0, m.records.items.len);
 
     // Versions 1 and 2's UMNT and UMNTALL drop records as version 3's do
     // (macOS's `umount` sends version 1's UMNT), replying void.
@@ -644,8 +655,10 @@ test "mount, list, and unmount" {
 
 // docs/reference.md, Exports, MNT: "a path not inside an export admitting
 // the caller's host, by its components as named, answers ACCES before
-// anything of it is looked up ... following no link".
-test "MNT refuses a path outside admitting exports unlooked, and follows no link" {
+// anything of it is looked up ... following no link"; docs/reference.md,
+// Resource limits, Mount records: UMNT's other paths "touching no file
+// system".
+test "MNT and UMNT look up no path outside admitting exports, and MNT follows no link" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "share/sub");
@@ -667,12 +680,14 @@ test "MNT refuses a path outside admitting exports unlooked, and follows no link
 
     // Outside, existing or not, or reached by `..`: refused, nothing of
     // it looked up, as an automount (`/net/HOST`) might be.
-    for ([_][]const u8{ "{s}/outside/present", "{s}/share/../outside/present", "{s}/sharex", "/net/skynet/{s}", "{s}/../../../../../../..", "relative{s}" }) |f| {
+    for ([_][]const u8{ "{s}/outside/present", "{s}/share/../outside/present", "{s}/sharex", "{s}/\u{f1}/deeper", "/net/skynet/{s}", "{s}/../../../../../../..", "relative{s}" }) |f| {
         const p = try std.mem.replaceOwned(u8, testing.allocator, f, "{s}", root);
         defer testing.allocator.free(p);
         sys.parents_opened = 0;
         const r = try callMount(&m, .mnt, pathArg(&args_buf, p), lab, &out);
         try testing.expectEqual(@backingInt(Status.acces), std.mem.readInt(u32, r[0..4], .big));
+        try testing.expectEqual(0, sys.parents_opened);
+        _ = try callMount(&m, .umnt, pathArg(&args_buf, p), lab, &out);
         try testing.expectEqual(0, sys.parents_opened);
     }
     // A link inside mounts only by its target's path; `.` and `..` are

@@ -220,6 +220,7 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Table.respell", "exports.Table.respell" },
     .{ "Table.holdsRoot", "exports.Table.holdsRoot" },
     .{ "Table.takesRootsPlace", "exports.Table.takesRootsPlace" },
+    .{ "Table.takesRootsPath", "exports.Table.takesRootsPath" },
     .{ "Table.check", "exports.Table.check" },
     .{ "exports.Problem", "exports.Problem" },
     .{ "Problem.at", "exports.Problem.at" },
