@@ -14,7 +14,7 @@ pub const cases = [_]h.Case{
     .{ .name = "handle.old-version", .spec = "docs/reference.md, File handles, File handles (format version 2)", .run = oldVersion },
     .{ .name = "handle.forged-inode", .spec = "docs/reference.md, File handles, Resolution (else NFS3ERR_STALE)", .run = forgedInode },
     .{ .name = "handle.wrong-export", .spec = "docs/reference.md, File handles, Resolution (confined to the handle's export)", .run = wrongExport },
-    .{ .name = "handle.not-admitted", .spec = "docs/reference.md, Exports, Rule matching; docs/reference.md, Exports, Strangers", .run = notAdmitted },
+    .{ .name = "handle.not-admitted", .spec = "docs/reference.md, Exports, Rule matching; docs/reference.md, Exports, Handles refused (STALE for an export not covering the host)", .run = notAdmitted },
     .{ .name = "handle.stale-after-remove", .spec = "RFC 1813 §2.6 (NFS3ERR_STALE)", .run = staleAfterRemove },
     .{ .name = "handle.stale-after-recreate", .spec = "docs/reference.md, File handles, Generation (a remade file is a different file)", .run = staleAfterRecreate },
     .{ .name = "handle.stale-directory", .spec = "RFC 1813 §2.6 (NFS3ERR_STALE)", .run = staleDirectory },
@@ -93,7 +93,10 @@ fn notAdmitted(t: *T) !void {
     const path = try t.need(t.env.exports.v4only, "no export admitting only the IPv4 address (--v4only)");
     const root = try t.root(path);
     const n6: h.Nfs = .{ .t = t, .c = try t.connAs(.nfs, .v6, t.env.cred) };
-    try t.expectStatus(.acces, try n6.statusOf(.getattr, root.slice()));
+    // znfsd answers as for no export, so the IPv6 address, which other
+    // exports admit, learns nothing of this one; other servers may refuse.
+    const want: []const cl.Status = if (t.env.profile == .znfsd) &.{.stale} else &.{ .acces, .stale };
+    try t.expectStatusIn(want, try n6.statusOf(.getattr, root.slice()));
 }
 
 fn staleAfterRemove(t: *T) !void {

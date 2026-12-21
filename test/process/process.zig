@@ -171,6 +171,9 @@ const StartOptions = struct {
     nfs_port: ?u16 = null,
     /// As root, run as `nobody` keeping these, as `Child` says.
     keep: Keep = .{},
+    /// The address it binds (`--bind`), which the tests call; else
+    /// 127.0.0.1.
+    bind: ?net.Ip4Address = null,
 };
 
 /// A `znfsd serve` started by `start` (or a `znfsd portmap`) and ended by
@@ -210,7 +213,7 @@ const Daemon = struct {
         var d: Daemon = .{ .run = r, .pid = undefined, .log = log, .env = .{
             .gpa = testing.allocator,
             .io = r.io,
-            .v4 = .{ .ip4 = .loopback(0) },
+            .v4 = .{ .ip4 = o.bind orelse .loopback(0) },
             .ports = if (o.nfs_port) |nfs| .{ .nfs = nfs, .mount = try sparePort(r.io, &.{nfs}) } else try sparePorts(r.io),
             .exports = .{ .rw = r.share },
             .profile = .znfsd,
@@ -218,7 +221,8 @@ const Daemon = struct {
             .timeout_ms = reply_timeout_ms,
         } };
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &.{ znfsdPath(), "--bind", "127.0.0.1", "serve" });
+        const bind = if (o.bind) |b| try std.fmt.allocPrint(a, "{f}", .{bareAddress(b)}) else "127.0.0.1";
+        try argv.appendSlice(a, &.{ znfsdPath(), "--bind", bind, "serve" });
         if (o.no_portmap) try argv.append(a, "--no-portmap");
         try argv.appendSlice(a, &.{
             "--nfs-port",   try std.fmt.allocPrint(a, "{d}", .{d.env.?.ports.nfs}),
@@ -273,7 +277,9 @@ const Daemon = struct {
             .nfs => d.env.?.ports.nfs,
             .mount => d.env.?.ports.mount,
         };
-        return cl.Conn.connect(testing.allocator, d.run.io, .{ .ip4 = .loopback(port) }, program, cred, timeout_ms, "process test");
+        var at = d.env.?.v4;
+        at.setPort(port);
+        return cl.Conn.connect(testing.allocator, d.run.io, at, program, cred, timeout_ms, "process test");
     }
 
     /// A harness case calling the daemon; `end` it.
@@ -643,6 +649,57 @@ test "an export takes calls from unreserved ports only if insecure, and * leaves
     try testing.expectEqual(cl.MountStatus.ok, try mntStatus(&t, open_dir));
     try testing.expectEqual(cl.MountStatus.acces, try mntStatus(&t, any_dir));
     try d.stop();
+}
+
+// docs/reference.md, Exports, `*`: "every address but the host's own".
+test "* leaves out the host's own addresses: a rule must name them" {
+    // On macOS, `--bind` takes no link-local scope, and a LAN address
+    // would have the firewall ask the user; libnfsd's test covers it.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const r = try Run.init();
+    defer r.deinit();
+    const own = routeSource(r.io) orelse return error.SkipZigTest;
+    const any_dir = try r.path("any");
+    try Io.Dir.cwd().createDir(r.io, any_dir, .default_dir);
+    const a = r.arena.allocator();
+    // The lists share nothing, as MNT checks no UIDs, while the address
+    // may face a network.
+    var d = try Daemon.start(r, .{ .bind = own, .args = &.{
+        try std.fmt.allocPrint(a, "{s}:insecure,writers=,readers=:{f}", .{ r.share, bareAddress(own) }),
+        try std.fmt.allocPrint(a, "{s}:insecure,writers=,readers=:*", .{any_dir}),
+    } });
+    defer d.deinit();
+    errdefer d.showLog();
+    var t = d.case();
+    defer end(&t);
+    try testing.expectEqual(cl.MountStatus.ok, try mntStatus(&t, r.share));
+    try testing.expectEqual(cl.MountStatus.acces, try mntStatus(&t, any_dir));
+    try d.stop();
+}
+
+/// The address the host would send from toward a documentation address,
+/// learned by connecting a UDP socket, which sends nothing; null without
+/// a route, or where it's loopback.
+fn routeSource(io: Io) ?net.Ip4Address {
+    const far: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 9 } };
+    const s = far.connect(io, .{ .mode = .dgram, .protocol = .udp }) catch return null;
+    defer s.close(io);
+    const address = switch (s.socket.address) {
+        .ip4 => |a| a,
+        .ip6 => return null,
+    };
+    return if (address.bytes[0] == 127 or address.bytes[0] == 0) null else address;
+}
+
+/// Writes `address` without its port, as `--bind` and CLIENT take it.
+fn bareAddress(address: net.Ip4Address) struct {
+    a: net.Ip4Address,
+    pub fn format(b: @This(), w: *Io.Writer) Io.Writer.Error!void {
+        const x = b.a.bytes;
+        try w.print("{d}.{d}.{d}.{d}", .{ x[0], x[1], x[2], x[3] });
+    }
+} {
+    return .{ .a = address };
 }
 
 // docs/reference.md, Identity and access, UID lists: "`*` for all"; and "UID 0 is

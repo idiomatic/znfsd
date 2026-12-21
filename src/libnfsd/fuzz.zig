@@ -372,7 +372,7 @@ const Fixture = struct {
     /// port; an NFS procedure only on a handle whose export's rule admits
     /// `peer` and the caller's UID for its class; and each handle a reply
     /// holds only in an export admitting `peer` and the UID as a reader.
-    fn checkAdmission(f: *const Fixture, peer: net.IpAddress, message: []const u8, reply: []const u8) void {
+    fn checkAdmission(f: *const Fixture, peer: exports.Peer, message: []const u8, reply: []const u8) void {
         const call = switch (rpc.decodeCall(message)) {
             .call => |call| call,
             else => return,
@@ -390,7 +390,7 @@ const Fixture = struct {
                 std.debug.panic("MNT answered OK without a handle: {x}", .{reply});
             const path = table.exportWithId(h.export_id) orelse
                 std.debug.panic("MNT's handle names no export: {x}", .{reply});
-            if (admitting(table, path, peer) == null) std.debug.panic("MNT of {s} answered OK to {f}, which its rules refuse: {x}", .{ path, peer, message });
+            if (admitting(table, path, peer) == null) std.debug.panic("MNT of {s} answered OK to {f}, which its rules refuse: {x}", .{ path, peer.address, message });
             return;
         }
         if (call.prog != nfs.prog or call.vers != nfs.vers or call.proc == 0) return;
@@ -406,7 +406,7 @@ const Fixture = struct {
         const path = table.exportWithId(h.export_id) orelse
             std.debug.panic("NFS answered OK on a handle of no export: {x}", .{message});
         const rule = (admitting(table, path, peer) orelse
-            std.debug.panic("NFS answered OK in {s} to {f}, which its rules refuse: {x}", .{ path, peer, message }));
+            std.debug.panic("NFS answered OK in {s} to {f}, which its rules refuse: {x}", .{ path, peer.address, message }));
         const allowed = switch (nfs.classOf(proc)) {
             .any => true,
             .reader => rule.options.mayRead(uid),
@@ -421,7 +421,7 @@ const Fixture = struct {
             // An unknown export's ID is bytes that look like a handle.
             const other = table.exportWithId(found.export_id) orelse continue;
             const m = admitting(table, other, peer) orelse
-                std.debug.panic("NFS {t} gave {f} a handle in {s}, which its rules refuse: {x}", .{ proc, peer, other, reply });
+                std.debug.panic("NFS {t} gave {f} a handle in {s}, which its rules refuse: {x}", .{ proc, peer.address, other, reply });
             if (!m.options.mayRead(uid)) std.debug.panic("NFS {t} gave UID {d} a handle in {s}, which its rule refuses: {x}", .{ proc, uid, other, reply });
         }
     }
@@ -463,13 +463,14 @@ const Fixture = struct {
 
 /// The rule admitting `peer` to the export at `path`, if one does: of
 /// the rules for `path` covering `peer`'s address, the most specific (a
-/// longer prefix, any CIDR before `*`, which leaves loopback out), if it
-/// takes `peer`'s source port. Worked out apart from `exports.Table`, so
-/// an error there can't hide one in the server.
-fn admitting(table: *const exports.Table, path: []const u8, peer: net.IpAddress) ?*const exports.Rule {
+/// longer prefix, any CIDR before `*`, which leaves out loopback and the
+/// host's own addresses), if it takes `peer`'s source port. Worked out
+/// apart from `exports.Table`, so an error there can't hide one in the
+/// server.
+fn admitting(table: *const exports.Table, path: []const u8, peer: exports.Peer) ?*const exports.Rule {
     // IPv4-mapped addresses as IPv4.
     var address: [16]u8 = undefined;
-    const plain: []const u8 = switch (peer) {
+    const plain: []const u8 = switch (peer.address) {
         .ip4 => |a| a.bytes[0..],
         .ip6 => |a| if (std.mem.eql(u8, a.bytes[0..12], &(@as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff }))) a.bytes[12..] else a.bytes[0..],
     };
@@ -481,7 +482,7 @@ fn admitting(table: *const exports.Table, path: []const u8, peer: net.IpAddress)
     rules: for (table.rules) |*r| {
         if (!std.mem.eql(u8, r.path, path)) continue;
         const rank: u32 = switch (r.client) {
-            .any => if (loopback) continue :rules else 0,
+            .any => if (loopback or peer.local) continue :rules else 0,
             .cidr => |c| rank: {
                 const want: []const u8 = switch (c.address) {
                     .ip4 => c.address.ip4.bytes[0..],
@@ -501,7 +502,7 @@ fn admitting(table: *const exports.Table, path: []const u8, peer: net.IpAddress)
         }
     }
     const rule = best orelse return null;
-    return if (rule.options.insecure or peer.getPort() < 1024) rule else null;
+    return if (rule.options.insecure or peer.address.getPort() < 1024) rule else null;
 }
 
 /// The file handles in a reply: opaques of handle size whose first byte
@@ -576,7 +577,8 @@ fn pickClient(smith: *Smith) usize {
 
 /// Where calls come from: mostly `from`, else the same address from an
 /// unreserved port or IPv4-mapped, another host's, IPv6 loopback, or an
-/// adopted connection's unspecified address.
+/// adopted connection's unspecified address; and at times, any of them
+/// as the host itself (`pickPeer`).
 const peers = [_]net.IpAddress{
     from,
     .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 40000 } },
@@ -589,8 +591,11 @@ const peers = [_]net.IpAddress{
     .{ .ip4 = .unspecified(0) },
 };
 
-fn pickPeer(smith: *Smith) net.IpAddress {
-    return if (rarely(smith, 2)) peers[pick(smith, peers.len)] else from;
+fn pickPeer(smith: *Smith) exports.Peer {
+    return .{
+        .address = if (rarely(smith, 2)) peers[pick(smith, peers.len)] else from,
+        .local = rarely(smith, 4),
+    };
 }
 
 /// A path MNT or UMNT may name: the export, inside it, through its links,
@@ -916,12 +921,12 @@ fn send(f: *Fixture, protocol: net.Protocol, out: []u8, prog: u32, vers: u32, pr
 }
 
 fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) void {
-    sendFrom(f, protocol, from, out, message);
+    sendFrom(f, protocol, .{ .address = from, .local = false }, out, message);
 }
 
-fn sendFrom(f: *Fixture, protocol: net.Protocol, peer: net.IpAddress, out: []u8, message: []const u8) void {
+fn sendFrom(f: *Fixture, protocol: net.Protocol, peer: exports.Peer, out: []u8, message: []const u8) void {
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
-    const ctx: server.Context = .{ .io = f.io, .from = peer, .protocol = protocol };
+    const ctx: server.Context = .{ .io = f.io, .from = peer.address, .local = peer.local, .protocol = protocol };
     const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;
     for ([_][]const u8{ secret, secret_name }) |s| if (std.mem.find(u8, reply, s) != null) {
         std.debug.panic("a reply holds {s}, from outside the export: {x}", .{ s, reply });

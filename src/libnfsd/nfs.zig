@@ -406,21 +406,27 @@ const Request = struct {
     fn find(r: *Request, buf: *[sys.max_path + 1]u8) Error!FindResult {
         const bytes = try r.d.opaque_(max_handle);
         // Hosts no rule covers learn nothing of handles, and cost no lookups.
-        if (!r.table.admits(r.ctx.from)) return .{ .failed = .acces };
+        if (!r.table.admits(r.ctx.peer())) return .{ .failed = .acces };
         const h = fh.Handle.decode(bytes) catch return .{ .failed = .badhandle };
         // The handle's export must admit the caller before anything is
         // resolved, so whether its file exists (ACCES or STALE) tells
-        // nothing to callers its rule refuses.
+        // nothing to callers its rule refuses. One not admitting the
+        // caller's host answers as one naming no export, as export IDs
+        // hash paths, which would confirm guessed ones; a host its rule
+        // covers is told it's exported by EXPORT anyway.
         const export_root = r.table.exportWithId(h.export_id) orelse return .{ .failed = .stale };
-        if (!r.admits(export_root)) return .{ .failed = .acces };
+        const rule = r.table.match(export_root, r.ctx.peer()) orelse
+            return .{ .failed = if (r.table.matchHost(export_root, r.ctx.peer()) != null) .acces else .stale };
+        if (!r.allows(rule.rule)) return .{ .failed = .acces };
         var attr: sys.Attr = undefined;
         const path = r.n.files.resolve(r.ctx.io, h, r.table, buf, &attr) catch |err| switch (err) {
             error.Stale => return .{ .failed = .stale },
             error.Canceled => |e| return e,
         };
-        const match = r.table.match(path, r.ctx.from) orelse return .{ .failed = .acces };
         // A path now in another export (moved on the server) isn't where
-        // the handle was given; its rules aren't the handle's.
+        // the handle was given; its rules aren't the handle's. The
+        // handle's export admits the caller, so no match means another.
+        const match = r.table.match(path, r.ctx.peer()) orelse return .{ .failed = .stale };
         if (exportId(match.path) != h.export_id) return .{ .failed = .stale };
         if (!r.allows(match.rule)) return .{ .failed = .acces };
         return .{ .found = .{ .handle = h, .path = path, .attr = attr, .match = match } };
@@ -429,7 +435,7 @@ const Request = struct {
     /// Whether the rule for the caller's host in the export holding `path`
     /// admits the caller's UID for the procedure's class.
     fn admits(r: *const Request, path: []const u8) bool {
-        const match = r.table.match(path, r.ctx.from) orelse return false;
+        const match = r.table.match(path, r.ctx.peer()) orelse return false;
         return r.allows(match.rule);
     }
 
@@ -1140,7 +1146,8 @@ const Request = struct {
         const have = sys.statAt(w.fd, w.name, &attr) == .SUCCESS;
         try r.status(.ok);
         if (have) {
-            // A new directory may be the root of an export that lacked one.
+            // A new entry may be an export root all the same, if the root
+            // was made on the server since `takesRootsPlace` looked.
             const root = r.table.rootAt(w.name, attr);
             const h = try r.n.files.handleAt(r.ctx.io, exportId(root orelse w.dir.match.path), w.fd, w.name, attr);
             if (root orelse w.path(&buf)) |p| try r.n.files.remember(r.ctx.io, h, p);
@@ -1169,6 +1176,8 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
+        // As RENAME and LINK onto it are refused.
+        if (r.takesRootsPlace(&w)) return r.made(&w, .ACCES);
         switch (how) {
             .unchecked => |s| {
                 const e = createNew(&w, s);
@@ -1262,6 +1271,8 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
+        // As RENAME and LINK onto it are refused.
+        if (r.takesRootsPlace(&w)) return r.made(&w, .ACCES);
         // Made readable by its owner (the daemon) until `settle` sets the
         // mode asked for, so it opens to be flushed whatever that mode is.
         var e = sys.mkdirIn(w.fd, w.name, if (s.mode) |m| w.clientMode(m) | 0o700 else 0o755);
@@ -1289,6 +1300,8 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
+        // As RENAME and LINK onto it are refused.
+        if (r.takesRootsPlace(&w)) return r.made(&w, .ACCES);
         if (t.len > sys.max_path) return r.made(&w, .NAMETOOLONG);
         var target_buf: [sys.max_path + 1]u8 = undefined;
         const target = sys.toZ(&target_buf, t).?;
@@ -1325,6 +1338,8 @@ const Request = struct {
             .ok => {},
         }
         defer w.close();
+        // As RENAME and LINK onto it are refused.
+        if (r.takesRootsPlace(&w)) return r.made(&w, .ACCES);
         const k = kind orelse {
             try r.status(.badtype);
             return r.wccData(w.dir.attr, w.post());
@@ -1345,6 +1360,13 @@ const Request = struct {
     }
 
     /// Replies to a CREATE, MKDIR, SYMLINK, or MKNOD that ended in `e`.
+    /// Whether what CREATE, MKDIR, SYMLINK, or MKNOD would make at `w`
+    /// takes a missing export root's place, so a parent export's writer
+    /// can't make it.
+    fn takesRootsPlace(r: *const Request, w: *const Where) bool {
+        return r.table.takesRootsPlace(w.dir.attr, w.name, null);
+    }
+
     fn made(r: *Request, w: *const Where, e: sys.E) Error!void {
         if (e != .SUCCESS) {
             try r.status(.fromErrno(e));
@@ -1444,10 +1466,16 @@ const Request = struct {
             if (from.path(&old_buf)) |old| if (to.path(&new_buf)) |new| {
                 // Only its identity, the path cache's key.
                 const h: fh.Handle = .of(exportId(to.dir.match.path), try r.n.files.volumes.idOf(r.ctx.io, source, to.fd, to.name), source);
-                if (ftype(source.mode) == .dir)
-                    try r.n.files.moveDir(r.ctx.io, h, old, new)
+                // Best-effort, as the rename is done: a path not moved is
+                // found again by lookup, and the syncs below must run.
+                const cached = if (ftype(source.mode) == .dir)
+                    r.n.files.moveDir(r.ctx.io, h, old, new)
                 else
-                    try r.n.files.remember(r.ctx.io, h, new);
+                    r.n.files.remember(r.ctx.io, h, new);
+                cached catch |err| switch (err) {
+                    error.OutOfMemory => {},
+                    error.Canceled => |c| return c,
+                };
             };
             // Both directories, the target's only when it's another.
             e = from.sync();
@@ -1624,6 +1652,7 @@ fn postOpAttr(e: xdr.Encoder, attr: ?sys.Attr) Error!void {
 
 const testing = std.testing;
 const mount = @import("mount.zig");
+const local = @import("local.zig");
 const net = Io.net;
 
 const Fixture = struct {
@@ -3443,7 +3472,32 @@ fn mntStatus(f: *Fixture, path: []const u8) !Status {
     return d.enumeration(Status);
 }
 
+test "a rename the path cache can't record still answers by its own result" {
+    // docs/reference.md, File handles, Last-known paths (kept as memory allows); docs/reference.md, Protocol, Directory changes
+    const io = testing.io;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "share/dir/sub");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "share/hal", .data = "9000" });
+    const root = try f.rootHandle();
+    _ = (try f.lookup(root, "dir")).ok;
+    _ = (try f.lookup(root, "hal")).ok;
+    const gpa = f.files.gpa;
+    defer f.files.gpa = gpa;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    f.files.gpa = failing.allocator();
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "dir", root, "moved"));
+    try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "hal", root, "hal9000"));
+    try testing.expect(failing.has_induced_failure);
+    f.files.gpa = gpa;
+    // Found again by lookup.
+    _ = (try f.lookup(root, "moved")).ok;
+    _ = (try f.lookup(root, "hal9000")).ok;
+}
+
 test "export roots can't be renamed, removed, or replaced from a parent export" {
+    // docs/reference.md, Exports, Export roots
     const io = testing.io;
     var f: Fixture = undefined;
     try f.init();
@@ -3485,13 +3539,49 @@ test "export roots can't be renamed, removed, or replaced from a parent export" 
     const folds = !sys.caseSensitive(root_z);
     try testing.expectEqual(if (folds) Status.acces else .noent, try moveStatus(&f, .rename, root, "SECRET", root, "open"));
 
+    // Nothing is made in a missing root's place, by any spelling it may
+    // take (ignoring case on any file system, as for RENAME and LINK),
+    // and the parent's other names are made as ever.
+    const nfs = f.nfs.program();
+    for ([_][]const u8{ "ghost", "GHOST", "spirit" }) |name| {
+        const want: Status = if (std.mem.eql(u8, name, "spirit")) .ok else .acces;
+        for ([_]Proc{ .create, .mkdir, .symlink, .mknod }) |proc| {
+            var c: Args = .{};
+            const ce = c.start(root);
+            try ce.string(name);
+            switch (proc) {
+                .create => {
+                    try ce.u32_(0);
+                    try sattrMode(ce, 0o640);
+                },
+                .mkdir => try sattrMode(ce, 0o750),
+                .symlink => {
+                    try sattrMode(ce, null);
+                    try ce.string("hal");
+                },
+                .mknod => {
+                    try ce.u32_(@backingInt(Ftype.fifo));
+                    try sattrMode(ce, 0o640);
+                },
+                else => unreachable,
+            }
+            var d: xdr.Decoder = .init(try f.call(nfs, @backingInt(proc), c.bytes()));
+            try testing.expectEqual(want, try d.enumeration(Status));
+            var made_buf: [32]u8 = undefined;
+            if (want == .ok) try f.tmp.dir.deleteTree(io, try std.fmt.bufPrint(&made_buf, "share/{s}", .{name}));
+        }
+    }
+    var gone: sys.Attr = undefined;
+    var z: [sys.max_path + 1]u8 = undefined;
+    try testing.expectEqual(sys.E.NOENT, sys.lstat(try std.fmt.bufPrintSentinel(&z, "{s}", .{paths[2]}, 0), &gone));
+
     // Everything else still moves.
     try testing.expectEqual(Status.ok, try moveStatus(&f, .rename, root, "spare", root, "spared"));
     try testing.expectEqual(Status.ok, try moveStatus(&f, .link, hal, null, root, "hard"));
 }
 
 test "case-variant names reach a nested export only under its rule" {
-    // docs/reference.md, Exports, Nested exports
+    // docs/reference.md, Exports, Nested exports; docs/reference.md, Exports, Handles refused
     const io = testing.io;
     var f: Fixture = undefined;
     try f.init();
@@ -3522,7 +3612,9 @@ test "case-variant names reach a nested export only under its rule" {
     // can't reach.
     try testing.expectEqual(Listed{ .attributes = false, .handle = false }, (try listed(&f, root, "secret", true)).?);
 
-    // Its own handles, as 10.9.9.9 has them, answer ACCES, made-up ones too.
+    // Its own handles, as 10.9.9.9 has them, answer STALE to 10.1.2.3,
+    // made-up ones too, as for an export ID naming no export, so ACCES
+    // and STALE tell nothing of which paths other hosts have exported.
     f.from = try .parse("10.9.9.9", 800);
     const on_disk = try std.fmt.allocPrint(testing.allocator, "{s}/secret", .{f.root});
     defer testing.allocator.free(on_disk);
@@ -3532,8 +3624,10 @@ test "case-variant names reach a nested export only under its rule" {
     made_up.inode +%= 7777;
     try testing.expectEqual(Status.stale, try f.getattr(made_up.encode()));
     f.from = try .parse("10.1.2.3", 800);
-    for ([_][fh.size]u8{ nested, plans, made_up.encode() }) |h| {
-        try testing.expectEqual(Status.acces, try f.getattr(h));
+    var unexported = made_up;
+    unexported.export_id = exportId("/znfsd/nowhere");
+    for ([_][fh.size]u8{ nested, plans, made_up.encode(), unexported.encode() }) |h| {
+        try testing.expectEqual(Status.stale, try f.getattr(h));
     }
 
     // MNT, by the disk's spelling.
@@ -3852,6 +3946,96 @@ test "a connection the embedder accepted carries MOUNT and NFS" {
     d = .init(reply.items[24..]);
     try testing.expectEqual(0, try d.u32_()); // NFS3_OK
     try testing.expectEqual(2, try d.u32_()); // NF3DIR
+}
+
+// docs/reference.md, Exports, `*`: "every address but the host's own".
+test "the host calling one of its other addresses gets no * export, only one naming it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "any");
+    try tmp.dir.createDirPath(io, "named");
+    var buf: [sys.max_path]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const any = try std.fmt.allocPrint(testing.allocator, "{s}/any", .{buf[0..n]});
+    defer testing.allocator.free(any);
+    const named = try std.fmt.allocPrint(testing.allocator, "{s}/named", .{buf[0..n]});
+    defer testing.allocator.free(named);
+
+    // The audit's proof on macOS: lo0's own link-local address, which a
+    // default `::` bind serves, kept off the LAN, where a firewall would
+    // ask the user; elsewhere, the address the host routes from (a
+    // container's). Bound alone, on a port the OS picks, and the rules
+    // share nothing, as MNT checks no UIDs.
+    const own: net.IpAddress = if (builtin.os.tag.isDarwin())
+        try .resolve(io, "fe80::1%lo0", 0)
+    else
+        local.routeSource(io) orelse return error.SkipZigTest;
+    var listener = own.listen(io, .{}) catch return error.SkipZigTest;
+    defer listener.deinit(io);
+    const client = try std.fmt.allocPrint(testing.allocator, "{f}", .{exports.Cidr{ .address = own, .prefix = if (own == .ip4) 32 else 128 }});
+    defer testing.allocator.free(client);
+    // From a reserved port where the test may bind one (on macOS,
+    // anyone; on Linux, root), as in the proof; else `insecure`.
+    const caller = try connectFromReserved(listener.socket.address);
+    defer caller.stream.close(io);
+    const options: exports.Options = .{ .insecure = !caller.reserved };
+    const rules = [_]exports.Rule{
+        .{ .path = any, .client = .any, .options = options },
+        .{ .path = named, .client = try .parse(client), .options = options },
+    };
+    const table: exports.Table = .{ .rules = &rules };
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var mounter: mount.Mount = .init(testing.allocator, &table, &files);
+    defer mounter.deinit();
+    const programs = [_]server.Program{mounter.program()};
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, server.serveTcp, .{ io, testing.allocator, &programs, &listener, .{} });
+
+    var cred_buf: [64]u8 = undefined;
+    var cw: Io.Writer = .fixed(&cred_buf);
+    const auth: rpc.AuthSys = .{ .stamp = 0, .machine_name = "skynet", .uid = 0, .gid = 0 };
+    try auth.encode(.init(&cw));
+    var write_buf: [1024]u8 = undefined;
+    var writer = caller.stream.writer(io, &write_buf);
+    var read_buf: [1024]u8 = undefined;
+    var reader = caller.stream.reader(io, &read_buf);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    for ([_][]const u8{ any, named }, [_]u32{ 13, 0 }, 1..) |path, want, xid| {
+        var args_buf: [sys.max_path + 8]u8 = undefined;
+        var aw: Io.Writer = .fixed(&args_buf);
+        try xdr.Encoder.init(&aw).string(path);
+        try sendTestCall(&writer.interface, @intCast(xid), mount.prog, 1, cw.buffered(), aw.buffered());
+        try rpc.record.read(&reader.interface, testing.allocator, &reply, 4096);
+        // MNT3ERR_ACCES for `*`, MNT3_OK for the rule naming it.
+        try testing.expectEqual(want, std.mem.readInt(u32, reply.items[24..28], .big));
+    }
+}
+
+/// A TCP connection to `to` from the wildcard address, from a reserved
+/// port if one binds, else from one the OS picks.
+fn connectFromReserved(to: net.IpAddress) !struct { stream: net.Stream, reserved: bool } {
+    const family: c_uint = if (to == .ip4) std.c.AF.INET else std.c.AF.INET6;
+    const fd = std.c.socket(family, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = std.c.close(fd);
+    var reserved = false;
+    for (600..1024) |port| {
+        var from: net.IpAddress = if (to == .ip4) .{ .ip4 = .unspecified(@intCast(port)) } else .{ .ip6 = .unspecified(@intCast(port)) };
+        var storage: Io.Threaded.PosixAddress = undefined;
+        const len = Io.Threaded.addressToPosix(&from, &storage);
+        if (std.c.bind(fd, &storage.any, len) == 0) {
+            reserved = true;
+            break;
+        }
+    }
+    var storage: Io.Threaded.PosixAddress = undefined;
+    const len = Io.Threaded.addressToPosix(&to, &storage);
+    if (std.c.connect(fd, &storage.any, len) != 0) return error.ConnectFailed;
+    return .{ .stream = .{ .socket = .{ .handle = fd, .address = to } }, .reserved = reserved };
 }
 
 fn sendTestCall(w: *Io.Writer, xid: u32, program: u32, proc: u32, cred: []const u8, args: []const u8) !void {

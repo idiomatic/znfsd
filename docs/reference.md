@@ -21,7 +21,7 @@ znfsd [--bind ADDR ...]
     help
 
 CLIENT   CIDR | *                            # an address: a /32 or /128
-                                             # *: all but loopback
+                                             # *: all but this host
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
          setid                               # keep set-ID mode bits
@@ -69,11 +69,13 @@ ID       UID | user name
 
 ## Exports
 * **Exports:** on `serve`'s command line only, `PATH[:OPTIONS[:CLIENTS]]` (`\:` escapes `:` in PATH; lists comma-separated; CLIENTS defaults to `*`); nothing stored, so changing them means restarting, which costs clients a pause (§9)
-* **`*`:** every address but loopback (127.0.0.0/8, `::1`, and IPv4-mapped), so a rule admits the server's own processes only by naming `127.0.0.1` or `::1`, or a CIDR holding them
+* **`*`:** every address but the host's own, so a rule admits the server's own processes only by naming the address they call from, or a CIDR holding it (§5): loopback (127.0.0.0/8, `::1`, and IPv4-mapped), the address the connection reached, and its interfaces' (a link-local one only on its interface), as a process on the host calls from whichever of them it reaches
+* **The host's addresses:** read from its interfaces at the first connection, and again when a caller isn't among them, at most once a second, so other hosts can't make the server read them more often
+* **Limit:** a caller from an address the host gained in the last second, or past the first 1024 its interfaces hold, counts as another host's unless it reached that address itself, as rereading on every miss would let any host make the server reread them
 * **Reserved ports:** NFS (but NULL) and MOUNT's MNT take calls only from a reserved source port (below 1024), as Linux's server and `rpc.mountd` do, other MOUNT procedures going by address, which on Linux only root binds, so a host's unprivileged users can't claim UIDs; a call from another port is refused as a stranger's, unless its rule is `insecure`; prior art: Linux's `secure` default ([exports(5)](https://man7.org/linux/man-pages/man5/exports.5.html))
 * **`insecure`:** a rule option taking calls from any source port, for hosts whose users are trusted as their root is, or whose clients call from unreserved ones
 * **Limit:** `insecure` lets any process on the rule's hosts claim any UID, writers' included
-* **Limit:** on macOS, any user can bind a reserved port on a wildcard address, so the check holds only for Linux clients, and not for calls from loopback on a macOS server
+* **Limit:** on macOS, any user can bind a reserved port on a wildcard address, so the check holds only for Linux clients, and not for calls from a macOS server itself, which only rules naming its addresses take (`*`, above)
 * **Clients' ports:** Linux's client calls from a reserved port by default (`resvport`); Windows 11's does too, over TCP; macOS 27.2's only with `resvport`, even as root (all observed at `4e0a2f7`), so mount with it, or give macOS clients' rules `insecure`, which loses nothing there, as above
 * **Checks:** PATH must exist and is made canonical; a CLIENT that isn't a CIDR, an address, or `*`, and a second rule for one path and canonical CLIENT key, exit 2, naming the argument (and the earlier one, for a repeat)
 * **No exports:** `serve` given none runs, logging that it exports nothing, and answers every MNT ACCES, as every host is a stranger
@@ -84,7 +86,7 @@ ID       UID | user name
 * **Limit:** clients list such a mount point's name but can't stat or enter it, so `ls -l` shows an error for it (inferred: unit tests and `znfst` check the replies; no kernel client was run)
 * **Limit:** a Btrfs subvolume beneath an export root is a file system of its own (its device, and its ID, §7), so it's refused unless exported, where Linux's nfsd, as subvolumes aren't mounts, serves it (inferred; not run on Btrfs)
 * **Strangers** (hosts no rule covers, or calls from a source port no rule covering them takes): ACCES from MNT and for any NFS handle, before resolving anything
-* **Handles refused:** a handle whose export's rule doesn't admit the caller's host, or its UID for the procedure, answers ACCES before it's resolved, so whether its file exists is told only to callers the rule admits; one naming no export answers STALE
+* **Handles refused:** a handle whose export's rule covers the caller's host but doesn't admit its UID for the procedure, or its source port, answers ACCES before it's resolved, so whether its file exists is told only to callers the rule admits; one naming no export, or an export no rule for the caller's host covers, answers STALE, so a forged handle doesn't confirm a guessed path as another host's export (export IDs hash paths, §7)
 * **MNT:** a path not inside an export admitting the caller's host, by its components as named (`.` and `..` taken by name, and names compared as a case-insensitive file system may take them), answers ACCES before anything of it is looked up, so it tells nothing of other paths and triggers no automount; inside, it's reached following no link, a link answering ACCES, so a link mounts only by its target's own path; UID lists don't apply, as clients mount as root (§5)
 * **MNT paths:** as the export's is spelled in its rule, canonical (as `serve` logs it), so on macOS `/private/tmp/x`, not `/tmp/x`
 * **MOUNT versions:** 1 to 3, each registered with the portmapper; NFS v3 clients mount with version 3 ([RFC 1813](specifications/rfc1813.txt) Appendix I), so MNT is served in it alone, and other versions answer PROG_MISMATCH (low 1, high 3)
@@ -97,7 +99,7 @@ ID       UID | user name
 * **Nested exports:** a path's export is the longest exported path holding it; another spelling of an export root (case-insensitive file systems) reaches it only under its own rules (§5)
 * **Nested export roots:** LOOKUP of one answers ACCES, and READDIRPLUS lists it without attributes or handle, unless its own rule admits the caller's host and UID as a reader, so its parent's rule tells nothing of it
 * **Limit:** a nested export on another file system shows its own fileids beneath its parent's, so a client that doesn't take a changed `fsid` for a mount of its own may see two files share a fileid (inferred; Linux's client mounts it apart, macOS's unknown)
-* **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point
+* **Export roots:** RENAME and RMDIR of one, or of a directory holding one, and RENAME or LINK onto one's place, answer ACCES, as Linux does for a root that's a mount point; so do CREATE, MKDIR, SYMLINK, and MKNOD in a missing nested root's place, so a parent export's writer can't make what its rule would then serve
 * **Paths from clients or handles:** reached through descriptors following no symbolic link in any component, so none reaches outside its export (§5)
 
 ## File handles
@@ -107,7 +109,7 @@ ID       UID | user name
 * **Limit:** a file remade within the same clock tick as the removed one was born keeps its generation (inferred; not observed), as telling them apart needs the file opened for reading (§7)
 * **Filesystem ID:** each export's file system's, from its UUID where it has one, so handles survive reboots and device renumbering, as Linux nfsd's `uuid` fsids do; else the device number; file systems sharing a UUID (cloned disk images) share it, their handles told apart by export (§7)
 * **Resolution:** confined to the handle's export and the file system its root is on, by last-known path, export root, or the kernel through the export root (§7); else `NFS3ERR_STALE`
-* **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each (§7)
+* **Last-known paths:** in memory only, moved by NFS renames, bounded so clients can't grow them: two generations of at most 65536 paths and 16 MiB each, held to it when memory runs out too (§7); kept as memory allows, so a RENAME whose paths can't be moved still answers, and syncs, as done, its files found again by lookup
 * **Kernel resolution:** macOS's needs nothing; Linux's needs `CAP_DAC_READ_SEARCH`, used when the process has it, as a service manager can grant it alone (systemd's `AmbientCapabilities=`); `--run-as` gives it up with root
 * **Capability in use:** on Linux, `CAP_DAC_READ_SEARCH` is lowered from the effective set at start and raised, in the calling thread only, around each lookup by kernel handle (`open_by_handle_at`), so every other access (READ, READDIR, LOOKUP) is the daemon's user's own, as modes allow (§7)
 * **Limit:** a Linux server without `CAP_DAC_READ_SEARCH` finds files only by last-known path, so after a restart, a server-side rename, or a path aged out, handles to all but export roots are stale until clients look them up again
@@ -165,7 +167,7 @@ ID       UID | user name
 * **`--run-as USER`:** as root, `serve` binds every port, then takes USER's UID, primary GID, and supplementary groups for good, before serving anything, keeping no capability, and registering with the portmapper as root first; a USER whose UID is 0 (root, or another name for it) exits 2, naming the argument
 * **`--run-as` without root:** naming the daemon's own user changes nothing, and naming another exits 2, as switching users needs root; naming no user exits 2
 * **Start:** `serve` logs each rule as resolved, its path, client, writers, readers, `setid`, and `insecure`, names beside their UIDs, so a default or a name is never a surprise
-* **Open writers:** after each rule whose client is `*` and whose writers aren't none, `serve` logs `znfsd: warning: PATH: every host may write as a writer's UID; give its clients as CIDRs or addresses`, as any host reaching the port can claim a UID (AUTH_SYS); `*` stays the default client, as Linux's `exportfs` exports a path given no client to every host, warning likewise
+* **Open writers:** after each rule whose client admits every host, `*` or a zero-length prefix (`0.0.0.0/0`, `::/0`), and whose writers aren't none, `serve` logs `znfsd: warning: PATH: WHO may write as a writer's UID; give its clients as CIDRs or addresses`, WHO being `every host but this one` for `*`, `every IPv4 host, this one included,` for `0.0.0.0/0`, and `every IPv6 host, this one included,` for `::/0`, as any host reaching the port can claim a UID (AUTH_SYS); `*` stays the default client, as Linux's `exportfs` exports a path given no client to every host, warning likewise
 
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15

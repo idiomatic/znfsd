@@ -16,6 +16,7 @@ pub const files = @import("files.zig");
 pub const volumes = @import("volumes.zig");
 pub const nfs = @import("nfs.zig");
 pub const quota = @import("quota.zig");
+pub const local = @import("local.zig");
 pub const uncancelable = @import("uncancelable.zig");
 
 test "defaults are docs/reference.md's values" {
@@ -200,6 +201,9 @@ const guide_names = [_]struct { []const u8, []const u8 }{
     .{ "Observer", "server.Observer" },
     .{ "server.Observed", "server.Observed" },
     .{ "server.dispatch", "server.dispatch" },
+    .{ "server.Context", "server.Context" },
+    .{ "Context", "server.Context" },
+    .{ "local", "server.Context.local" },
     .{ "dispatch", "server.dispatch" },
     .{ "server.max_status_reply", "server.max_status_reply" },
     .{ "server.replyRoom", "server.replyRoom" },

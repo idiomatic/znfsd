@@ -123,17 +123,26 @@ const Generations = struct {
     fn renamePrefix(g: *Generations, gpa: std.mem.Allocator, old: []const u8, new: []const u8) std.mem.Allocator.Error!void {
         for ([_]*Map{ &g.young, &g.old }, [_]*usize{ &g.young_bytes, &g.old_bytes }) |m, bytes| {
             var dropped: std.ArrayList(Key) = .empty;
-            defer dropped.deinit(gpa);
+            // What's being dropped, so what's kept is checked against
+            // what's left.
+            var dropping: usize = 0;
+            // Removed and counted out together, however the walk ends, so
+            // the count is what's held after a failed allocation too.
+            defer {
+                for (dropped.items) |k| if (m.fetchRemove(k)) |kv| {
+                    bytes.* -= kv.value.len;
+                    gpa.free(kv.value);
+                };
+                dropped.deinit(gpa);
+            }
             var it = m.iterator();
             while (it.next()) |kv| {
                 const path = kv.value_ptr.*;
                 if (!std.mem.startsWith(u8, path, old) or path.len == old.len or path[old.len] != '/') continue;
                 const len = new.len + path.len - old.len;
-                if (len > sys.max_path or bytes.* - path.len + len > max_bytes) {
-                    // Counted out now, so what's kept is checked against
-                    // what's left.
+                if (len > sys.max_path or bytes.* - dropping - path.len + len > max_bytes) {
                     try dropped.append(gpa, kv.key_ptr.*);
-                    bytes.* -= path.len;
+                    dropping += path.len;
                     continue;
                 }
                 const moved = try std.mem.concat(gpa, u8, &.{ new, path[old.len..] });
@@ -141,7 +150,6 @@ const Generations = struct {
                 gpa.free(path);
                 kv.value_ptr.* = moved;
             }
-            for (dropped.items) |k| if (m.fetchRemove(k)) |kv| gpa.free(kv.value);
         }
     }
 };
@@ -440,6 +448,40 @@ test "renames keep each generation within its bound" {
         var it = m.valueIterator();
         while (it.next()) |p| try testing.expect(std.mem.startsWith(u8, p.*, &long));
     }
+}
+
+test "a rename failing to allocate still counts what each generation holds" {
+    // docs/reference.md, File handles, Last-known paths (bounded)
+    const gpa = testing.allocator;
+    const key = struct {
+        fn of(ino: u64) Key {
+            return .{ .export_id = 1, .fsid = 0, .inode = ino };
+        }
+    }.of;
+    // Paths some of which grow past the limit, and are dropped, and some
+    // of which move, so the drop list and moved paths both allocate.
+    var long: [sys.max_path - 16]u8 = @splat('n');
+    @memcpy(long[0..7], "/srv/a/");
+    var longer: [32]u8 = @splat('z');
+    @memcpy(longer[0..5], "/srv/");
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var g: Generations = .{};
+        defer g.deinit(gpa);
+        var buf: [sys.max_path]u8 = undefined;
+        for (0..64) |i| {
+            const path = if (i % 2 == 0)
+                try std.fmt.bufPrint(&buf, "{s}{d:0>4}", .{ long[0 .. long.len - 4], i })
+            else
+                try std.fmt.bufPrint(&buf, "/srv/a/{d}", .{i});
+            try g.put(gpa, key(i), path);
+        }
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = index });
+        const result = g.renamePrefix(failing.allocator(), "/srv/a", &longer);
+        try expectBounded(&g);
+        if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(index > 2);
 }
 
 test "renaming a directory moves the paths beneath it" {

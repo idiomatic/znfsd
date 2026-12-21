@@ -7,7 +7,7 @@ znfsd [--bind ADDR ...]
     help
 
 CLIENT   CIDR | *                            # an address: a /32 or /128
-                                             # *: all but loopback
+                                             # *: all but this host
 OPTION   writers=[ID[+ID ...]|*]             # default: serve's user
          readers=[ID[+ID ...]|*]             # default: none, save writers
          setid                               # keep set-ID mode bits

@@ -38,13 +38,13 @@ sudo install znfsd-VERSION-PLATFORM/bin/znfsd \
 znfsd serve ~/media
 ```
 
-At start, znfsd logs each rule as it understood it, by its canonical path, which is the one clients mount. A rule that lets every host write is followed by a warning:
+At start, znfsd logs each rule as it understood it, by its canonical path, which is the one clients mount. A rule that lets every host write (`*`, `0.0.0.0/0`, or `::/0`) is followed by a warning:
 
 ```
 znfsd: /Users/art/media *: writers 501 (art); readers none
-znfsd: warning: /Users/art/media: every host may write
-  as a writer's UID; give its clients as CIDRs or
-  addresses
+znfsd: warning: /Users/art/media: every host but this
+  one may write as a writer's UID; give its clients as
+  CIDRs or addresses
 ```
 
 (The warning is one line, wrapped here.) By default, an export is yours alone: your UID writes, and no one else reads. A client's user gets in by sending your UID, so this works across machines where you have the same UID. macOS numbers users from 501 and Linux from 1000, so a Mac user and a Linux user are usually different UIDs, and the other must be listed.
@@ -170,7 +170,7 @@ znfsd serve \
 ```
 
 * **Clients:** a CIDR, an address (a /32 or /128), or `*`; anything else, a host name included, exits 2, naming the argument. A rule of `*`, the default, with writers logs a warning at start, as any host reaching znfsd can claim a writer's UID ([Quick start](#quick-start)); give such an export its clients. To give several exports the same clients, repeat the list in each.
-* **Loopback:** `*` admits every host but the server itself, so its own users reach an export over loopback only through a rule naming `127.0.0.1` or `::1`.
+* **The server itself:** `*` admits every host but the server itself, by any of its addresses (loopback, its LAN addresses, and others its interfaces have), so its own users reach an export only through a rule naming the address they call from, such as `127.0.0.1` or `::1`.
 * **`insecure`:** takes calls from any source port, not only reserved ones ([Reserved ports](#reserved-ports)).
 * **Matching:** when several rules for one export match a client, the most specific wins outright: the longest CIDR, then `*`. Its options aren't merged with other rules'.
 * **One rule per client:** clients are compared in a canonical form, so `10.0.0.1`, `10.0.0.1/32`, and `::ffff:10.0.0.1` are one client, as are `10.0.0.1/8` and `10.0.0.0/8`. Giving one path and client twice exits 2, naming both arguments.

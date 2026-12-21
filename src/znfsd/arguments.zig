@@ -162,8 +162,8 @@ pub fn table(
 /// Writes each rule of `t` as resolved, `znfsd: PATH CLIENT: writers
 /// LIST; readers LIST`, then `; setid` and `; insecure` if given, each UID beside its name
 /// in `db` where it has one, so neither a default nor a name surprises; a
-/// rule letting every host write (`*` with writers) is followed by a
-/// warning, as any host can claim a writer's UID.
+/// rule letting every host write (`*`, `0.0.0.0/0`, or `::/0`, with
+/// writers) is followed by a warning, as any host can claim a writer's UID.
 pub fn writeRules(w: *Io.Writer, t: *const exports.Table, db: users.Database) Io.Writer.Error!void {
     for (t.rules) |r| {
         try w.print("znfsd: {s} {f}: writers ", .{ r.path, r.client });
@@ -173,10 +173,23 @@ pub fn writeRules(w: *Io.Writer, t: *const exports.Table, db: users.Database) Io
         if (r.options.setid) try w.writeAll("; setid");
         if (r.options.insecure) try w.writeAll("; insecure");
         try w.writeByte('\n');
-        if (r.client == .any and hasWriters(r.options.writers)) {
-            try w.print("znfsd: warning: {s}: every host may write as a writer's UID; give its clients as CIDRs or addresses\n", .{r.path});
-        }
+        if (hasWriters(r.options.writers)) if (everyHost(r.client)) |who| {
+            try w.print("znfsd: warning: {s}: {s} may write as a writer's UID; give its clients as CIDRs or addresses\n", .{ r.path, who });
+        };
     }
+}
+
+/// Which hosts `client` admits, if it's every one, or every one of an
+/// address family (a zero-length prefix): `*` leaves out the server's
+/// own addresses, and a CIDR doesn't.
+fn everyHost(client: exports.Client) ?[]const u8 {
+    return switch (client) {
+        .any => "every host but this one",
+        .cidr => |c| if (c.prefix != 0) null else switch (c.address) {
+            .ip4 => "every IPv4 host, this one included,",
+            .ip6 => "every IPv6 host, this one included,",
+        },
+    };
 }
 
 fn hasWriters(writers: exports.Uids) bool {
@@ -398,7 +411,7 @@ test "each rule logged as resolved: defaults, names beside UIDs, all, and none" 
 }
 
 // docs/reference.md, serve, Open writers
-test "a rule letting every host write is followed by a warning; CIDRs and no writers aren't" {
+test "a rule letting every host write is followed by a warning; narrower CIDRs and no writers aren't" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -416,16 +429,22 @@ test "a rule letting every host write is followed by a warning; CIDRs and no wri
         try std.fmt.allocPrint(arena, "{s}::10.0.0.0/8", .{dir}),
         try std.fmt.allocPrint(arena, "{s}/a:writers=*", .{dir}),
         try std.fmt.allocPrint(arena, "{s}/b:writers=,readers=*", .{dir}),
+        try std.fmt.allocPrint(arena, "{s}/a::0.0.0.0/0,::/0,::/1", .{dir}),
     };
     const t = (try table(arena, &args, &c, &out.writer)).?;
     try writeRules(&out.writer, t, c.db);
     try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
         \\znfsd: {0s} *: writers 501 (art); readers none
-        \\znfsd: warning: {0s}: every host may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: warning: {0s}: every host but this one may write as a writer's UID; give its clients as CIDRs or addresses
         \\znfsd: {0s} 10.0.0.0/8: writers 501 (art); readers none
         \\znfsd: {0s}/a *: writers all; readers none
-        \\znfsd: warning: {0s}/a: every host may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: warning: {0s}/a: every host but this one may write as a writer's UID; give its clients as CIDRs or addresses
         \\znfsd: {0s}/b *: writers none; readers all
+        \\znfsd: {0s}/a 0.0.0.0/0: writers 501 (art); readers none
+        \\znfsd: warning: {0s}/a: every IPv4 host, this one included, may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: {0s}/a ::/0: writers 501 (art); readers none
+        \\znfsd: warning: {0s}/a: every IPv6 host, this one included, may write as a writer's UID; give its clients as CIDRs or addresses
+        \\znfsd: {0s}/a ::/1: writers 501 (art); readers none
         \\
     , .{dir}), out.written());
 }

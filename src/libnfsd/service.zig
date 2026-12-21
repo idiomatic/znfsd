@@ -124,8 +124,10 @@ pub fn run(io: Io, gpa: std.mem.Allocator, config: Config, registrations: []cons
         var programs: std.ArrayList(server.Program) = .empty;
         for (registrations) |r| if (r.service == service) try programs.append(arena, r.program);
         if (programs.items.len > 0) {
+            // Room first, so a listener bound is always in the list.
+            try listeners.ensureUnusedCapacity(arena, binds.len);
             for (binds) |bind| {
-                try listeners.append(arena, try listenTcp(io, bind, @field(config.ports, name), programs.items, name, diag));
+                listeners.appendAssumeCapacity(try listenTcp(io, bind, @field(config.ports, name), programs.items, name, diag));
             }
         }
     }
@@ -211,8 +213,11 @@ pub const Portmapper = struct {
         const programs = try arena.dupe(server.Program, &.{table.program()});
         var listeners: std.ArrayList(Listener) = .empty;
         errdefer for (listeners.items) |*l| l.close(io);
-        for (try effectiveBinds(arena, config.binds)) |address| {
-            try listeners.append(arena, try listen(io, address, config.port, programs, "portmap", diag));
+        const binds = try effectiveBinds(arena, config.binds);
+        // Room first, so a listener bound is always in the list.
+        try listeners.ensureUnusedCapacity(arena, binds.len);
+        for (binds) |address| {
+            listeners.appendAssumeCapacity(try listen(io, address, config.port, programs, "portmap", diag));
         }
         // Itself, as `rpcbind` lists itself.
         for (listeners.items) |l| for ([_]portmap.Prot{ .udp, .tcp }) |prot| {
@@ -734,6 +739,70 @@ test "canceled while probing for a portmapper, run returns Canceled" {
     // The probe waits about a second before giving up.
     try io.sleep(.fromMilliseconds(100), .awake);
     try testing.expectError(error.Canceled, service.cancel(io));
+}
+
+/// How many descriptors are open, as sockets needn't take the lowest free.
+fn openDescriptors() usize {
+    var n: usize = 0;
+    for (0..1 << 16) |fd| {
+        if (std.c.fcntl(@intCast(fd), std.c.F.GETFD) != -1) n += 1;
+    }
+    return n;
+}
+
+test "an allocation failing as listeners are bound leaves none open" {
+    // src/libnfsd/README.md, Errors (a failed start holds no port)
+    const io = testing.io;
+    var dummy: u8 = 0;
+    const registrations = [_]Registration{
+        .{ .program = .{ .prog = 100003, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler }, .service = .nfs },
+        .{ .program = .{ .prog = 100005, .low = 3, .high = 3, .ptr = &dummy, .handle = nullHandler }, .service = .mount },
+    };
+    const Stop = struct {
+        fn call(_: *anyopaque, _: *Diagnostic) bool {
+            return false;
+        }
+    };
+    // Enough binds that the listeners' list grows more than once.
+    const binds: [25]net.IpAddress = @splat(.{ .ip4 = .loopback(0) });
+    const config: Config = .{
+        .binds = &binds,
+        .ports = .{ .nfs = 0, .mount = 0 },
+        .portmap = .off,
+        .after_bind = .{ .ptr = &dummy, .call = Stop.call },
+    };
+    const open = openDescriptors();
+    var failed: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+        var diag: Diagnostic = .{};
+        const result = run(io, failing.allocator(), config, &registrations, &diag);
+        try testing.expectEqual(open, openDescriptors());
+        if (result) |_| return error.TestUnexpectedResult else |err| switch (err) {
+            error.OutOfMemory => failed += 1,
+            error.AfterBindFailed => break,
+            else => |e| return e,
+        }
+    }
+    try testing.expect(failed > 0);
+
+    // The portmapper's own, likewise.
+    var table: portmap.Server = .init(testing.allocator);
+    defer table.deinit();
+    index = 0;
+    while (true) : (index += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+        var diag: Diagnostic = .{};
+        var pmap = Portmapper.bind(io, failing.allocator(), &table, .{ .binds = &binds, .port = 0 }, &diag) catch |err| {
+            if (err != error.OutOfMemory) return err;
+            try testing.expectEqual(open, openDescriptors());
+            continue;
+        };
+        pmap.deinit(io);
+        break;
+    }
+    try testing.expectEqual(open, openDescriptors());
 }
 
 /// Runs the service once `gate` is set, so a test can arm its allocator

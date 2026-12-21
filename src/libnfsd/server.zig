@@ -7,6 +7,8 @@ const net = Io.net;
 const rpc = @import("rpc.zig");
 const xdr = @import("xdr.zig");
 const quota = @import("quota.zig");
+const exports = @import("exports.zig");
+const local = @import("local.zig");
 const uncancelable = @import("uncancelable.zig");
 
 const log = std.log.scoped(.libnfsd);
@@ -75,8 +77,18 @@ pub const Context = struct {
     io: Io,
     from: net.IpAddress,
     protocol: net.Protocol,
+    /// Whether `from` is the host itself (`local.isLocal`): loopback, the
+    /// connection's own address, or one of the host's interfaces', which
+    /// export rules' `*` leaves out. `serveTcp`, `serveConnection`, and
+    /// `serveUdp` tell; a caller of `dispatch` says.
+    local: bool = false,
     /// Told of every call answered.
     observer: ?*const Observer = null,
+
+    /// The caller, as export rules see it.
+    pub fn peer(ctx: Context) exports.Peer {
+        return .{ .address = ctx.from, .local = ctx.local };
+    }
 };
 
 /// One answered call, for an observer.
@@ -226,7 +238,7 @@ pub fn serveUdp(io: Io, gpa: std.mem.Allocator, programs: []const Program, socke
             },
         };
         if (message.flags.trunc) continue;
-        const ctx: Context = .{ .io = io, .from = message.from, .protocol = .udp, .observer = observer };
+        const ctx: Context = .{ .io = io, .from = message.from, .local = local.isLocal(io, message.from, null), .protocol = .udp, .observer = observer };
         const reply = dispatch(programs, ctx, message.data, out) orelse continue;
         socket.send(io, &message.from, reply) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -789,7 +801,13 @@ fn serveAdmitted(
         .programs = programs,
         .options = options,
         .peer = peer,
-        .ctx = .{ .io = io, .from = stream.socket.address, .protocol = .tcp, .observer = options.observer },
+        .ctx = .{
+            .io = io,
+            .from = stream.socket.address,
+            .local = local.isLocal(io, stream.socket.address, local.socketAddress(stream.socket.handle)),
+            .protocol = .tcp,
+            .observer = options.observer,
+        },
         .stream = stream,
         .writer = &writer.interface,
         .read_at = .init(now(io)),

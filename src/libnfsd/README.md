@@ -104,7 +104,8 @@ The pieces:
 
 An `exports.Table` holds `rules`. Each `Rule` is a canonical path, a `Client`, and `Options`.
 
-* **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`, which covers every address but loopback; an IPv4-mapped address matches as IPv4.
+* **`Client.parse`:** a CIDR, an address (a /32 or /128 `Cidr`), or `*`, which covers every address but the host's own; an IPv4-mapped address matches as IPv4.
+* **The host's own:** loopback, the address a connection reached, and the host's interfaces' (a link-local one only on its interface), read at the first connection and again on a miss, at most once a second; libnfsd tells for each connection and datagram it serves, so a rule admits the host's own processes only by naming the address they call from, or a CIDR holding it.
 * **Matching:** a path's export is the longest rule path holding it. Of that path's rules, the most specific matching client's wins, whole: the longest `Cidr`, then `*`. It then takes the call only from a reserved source port (below 1024), unless its `insecure` is set, so on Linux clients, only root can claim UIDs.
 * **`Options`:** `writers` and `readers`, each an `exports.Uids`, `.all` or a `.list` of client UIDs (AUTH_SYS), perhaps empty (`Uids.none`), the default ([Contract](#contract)), and `insecure`, false by default (Matching, above). A writer reads too (`Options.mayRead`, `Options.mayWrite`). GIDs are ignored, and UID 0 is an ordinary UID. `setid`, false by default, keeps set-UID and set-GID in modes clients set (`Options.clientMode`), which are otherwise cleared.
 * **Parsing:** `Options.apply` parses one `writers=…`, `readers=…`, `setid`, or `insecure` word, the lists each nothing (none) or `ID[+ID …]` (`Uids.parse`), into an arena you pass; a word repeating a list adds to the first given (`Options.given`), which replaces any default you set. An ID `*` means all UIDs, whatever else is listed (`*+501` is `.all`); one of digits only is a UID; any other is a user name, which libnfsd leaves to you: pass a `Uids.Names` whose `lookup` returns a name's UID, or null for none (`error.UnknownUser`), or pass null to take UIDs only (a name is `error.BadUids`). znfsd's default writer, its own user, and its `getpwnam` lookups are its own, not libnfsd's.
@@ -126,7 +127,7 @@ Files as the process sees them:
 * **Confinement:** every file is opened, stated, and has its link read without following symbolic links in any component, so no path leaves its export.
 * **Fixed options:** exports are always synchronous, stay on the file system their root is on (no crossmnt), skip subtree checks, and take AUTH_SYS, and AUTH_NONE as UID 65534.
 
-Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules; LOOKUP and READDIRPLUS reach a nested root only under its own rule, and a handle's export's rule is checked before the handle is resolved (ACCES). RENAME and RMDIR of a root or a directory holding one, and RENAME or LINK onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
+Export roots are recognized by device and inode and respelled as their rules spell them (`Table.rootAt`, `Table.respell`), so a case-insensitive file system can't reach a nested root under its parent's rules; LOOKUP and READDIRPLUS reach a nested root only under its own rule, and a handle's export's rule is checked before the handle is resolved (ACCES). RENAME and RMDIR of a root or a directory holding one, and RENAME, LINK, CREATE, MKDIR, SYMLINK, or MKNOD onto a root's place, answer ACCES (`Table.holdsRoot`, `Table.takesRootsPlace`). These checks stat a rule path only when a name could name its root, so a table without nested exports pays nothing.
 
 To change exports while serving, build a new table and call `setTable` on `Mount` and `Nfs`. Keep the old table alive, as requests already running may still read it; MNT, UMNT, and EXPORT each answer from one table.
 
@@ -168,7 +169,7 @@ libnfsd.uncancelable.groupConcurrent(
 * **Programs:** each connection carries every program you pass, told apart by program number, so one port serves MOUNT and NFS (on macOS, `mount_nfs -o vers=3,tcp,port=P,mountport=P,locallocks`).
 * **Lifetime:** `serveConnection` serves until the peer closes the stream or the task is canceled, then closes it.
 * **Trust:** AUTH_SYS credentials are taken as given, so whoever hands over the connection vouches for it.
-* **Peer:** `stream.socket.address` stands for the peer in export rules (its port in their reserved-port check), logs, the observer, and the pool's per-address caps. For other address families, give the unspecified address `0.0.0.0`, port 0, which counts in no address's caps and as a reserved port, and export to `*`.
+* **Peer:** `stream.socket.address` stands for the peer in export rules (its port in their reserved-port check), logs, the observer, and the pool's per-address caps; it's the host's own, outside `*`, if it's loopback, the stream's local address, or an interface's. For other address families, give the unspecified address `0.0.0.0`, port 0, which counts in no address's caps and as a reserved port, and isn't the host's, and export to `*`.
 * **Caps:** adopted connections count in their pool's caps as accepted ones do; past one, `serveConnection` closes the stream unserved.
 * **Options:** `server.ConnectionOptions` has `max_record`, `max_calls`, and `observer`, with `service.Config`'s defaults, and `write_timeout`, `record_timeout`, `idle_timeout`, and `pool` (see [Limits](#limits)).
 * **Starting tasks:** through `groupConcurrent`, as the [Contract](#contract) says.
@@ -191,7 +192,7 @@ The test "a connection the embedder accepted carries MOUNT and NFS" in [nfs.zig]
 | `after_bind` | | runs once every port is bound and registered, before any request, as for saying it's ready; return false, with `diag` set, to stop |
 | `observer` | | a `server.Observer`, told of every call answered |
 
-* **Errors:** a taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; the `Diagnostic` says which.
+* **Errors:** a taken port fails with `error.PortInUse`, and a program another server registered (the host's own NFS services, say) with `error.AlreadyRegistered`; the `Diagnostic` says which. However `run` or `Portmapper`'s `bind` fails, out of memory included, it first closes every socket it bound, so a failed start holds no port and can be retried.
 * **Waking `rpcbind`:** on macOS, the probe for a portmapper first wakes launchd's on-demand `rpcbind`.
 * **Observing:** an `Observer` gets a `server.Observed` for each call: peer, protocol, program, version, procedure, RPC outcome, the program's own failing status in a successful reply (NFS's, and MNT's), result bytes, and time. It runs in the call's task, so keep it quick.
 
@@ -228,7 +229,7 @@ The table takes SET and UNSET only from loopback, holds at most `portmap.Server.
 
 #### Other transports and programs
 
-* **One message:** `server.dispatch(programs, ctx, message, out)` answers one RPC message into `out`, or returns null when no reply is due. `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need. `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets.
+* **One message:** `server.dispatch(programs, ctx, message, out)` answers one RPC message into `out`, or returns null when no reply is due. A `server.Context` names the caller; set its `local` when the caller is the host itself, from an address other than loopback, so `*` leaves it out. `out` must hold `server.max_status_reply` bytes, and `server.replyRoom(programs, message, max_record)` says how much the whole reply can need. `rpc.record` frames TCP records. These serve RPC over anything, or test without sockets.
 * **One socket:** `server.serveUdp` and `server.serveTcp` serve one bound socket or listener without a portmapper, as `service.run` does each of its TCP listeners.
 * **Programs of your own:** a `server.Program` is its number, lowest and highest versions, a pointer, and `handle`, which writes a successful call's results or returns another status. Give it a `reply_bound`, the most bytes of results a call can produce, so TCP calls hold no more than that from the pool; without one, each holds `max_record`. Give it a `failure`, naming the failing status of its own that a successful reply carries, so observers count it as an error.
 
@@ -243,7 +244,7 @@ The names this guide gives, by module:
 | Module | Holds |
 | --- | --- |
 | `service` | `run`, `Config`, `Registration`, `Ports`, and `Diagnostic`; `Portmapper` and `PortmapConfig` |
-| `server` | `Program`, `dispatch`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, and `Observer` |
+| `server` | `Program`, `dispatch` and `Context`, `serveUdp`, `serveTcp`, `serveConnection`, `ConnectionOptions`, `Pool`, and `Observer` |
 | `exports` | `Table`, `Rule`, `Client`, `Cidr`, `Options`, `Uids`, and `exportId` |
 | `mount` | `Mount`, `Store`, and `Record` |
 | `nfs` | `Nfs`, `Class` and `classOf`, `Status`, and the protocol's constants |

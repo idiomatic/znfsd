@@ -162,14 +162,24 @@ pub const Client = union(enum) {
         };
     }
 
-    /// `*` covers every address but loopback, so a rule admits the
-    /// server's own processes only by naming them.
-    fn matches(c: Client, peer: net.IpAddress) bool {
+    /// `*` covers every peer but the host itself (loopback, or another
+    /// of its addresses, `Peer.local`), so a rule admits the server's own
+    /// processes only by naming them.
+    fn matches(c: Client, peer: Peer) bool {
         return switch (c) {
-            .any => !isLoopback(peer),
-            .cidr => |r| r.contains(peer),
+            .any => !peer.local and !isLoopback(peer.address),
+            .cidr => |r| r.contains(peer.address),
         };
     }
+};
+
+/// Who calls, as export rules see it.
+pub const Peer = struct {
+    /// Its address and source port.
+    address: net.IpAddress,
+    /// Whether it's the host itself, from any of its addresses, as the
+    /// server tells (`server.Context.local`); loopback counts either way.
+    local: bool,
 };
 
 /// Whether `address` is loopback: 127.0.0.0/8, `::1`, or IPv4-mapped.
@@ -287,8 +297,8 @@ pub const Rule = struct {
     options: Options,
 
     /// Whether the rule takes calls from `peer`'s source port.
-    fn admitsPort(r: *const Rule, peer: net.IpAddress) bool {
-        return r.options.insecure or fromReservedPort(peer);
+    fn admitsPort(r: *const Rule, peer: Peer) bool {
+        return r.options.insecure or fromReservedPort(peer.address);
     }
 };
 
@@ -309,7 +319,7 @@ pub const Table = struct {
 
     /// Whether any rule covers `peer`, its source port included, for
     /// services that name no path.
-    pub fn admits(t: *const Table, peer: net.IpAddress) bool {
+    pub fn admits(t: *const Table, peer: Peer) bool {
         for (t.rules) |*r| if (r.client.matches(peer) and r.admitsPort(peer)) return true;
         return false;
     }
@@ -341,7 +351,7 @@ pub const Table = struct {
     /// longest exported path containing `path`, and within it the most
     /// specific matching client wins whole, refusing `peer`'s source port
     /// unless reserved or the rule is `insecure`.
-    pub fn match(t: *const Table, path: []const u8, peer: net.IpAddress) ?Match {
+    pub fn match(t: *const Table, path: []const u8, peer: Peer) ?Match {
         const m = t.matchHost(path, peer) orelse return null;
         if (!m.rule.admitsPort(peer)) return null;
         return m;
@@ -349,7 +359,7 @@ pub const Table = struct {
 
     /// `match` by `peer`'s address alone, whatever its source port, for
     /// what tells only which exports a host has (MOUNT's EXPORT).
-    pub fn matchHost(t: *const Table, path: []const u8, peer: net.IpAddress) ?Match {
+    pub fn matchHost(t: *const Table, path: []const u8, peer: Peer) ?Match {
         const p = t.exportOf(path) orelse return null;
         var best: ?*const Rule = null;
         for (t.rules) |*r| {
@@ -382,7 +392,7 @@ pub const Table = struct {
     /// take for one (`mayNameSame`), as a case-insensitive one reaches a
     /// root by other spellings. Touches no file system, so a path it
     /// refuses is never looked up.
-    pub fn mayHold(t: *const Table, path: []const u8, peer: net.IpAddress) bool {
+    pub fn mayHold(t: *const Table, path: []const u8, peer: Peer) bool {
         for (t.rules) |*r| {
             if (!r.client.matches(peer) or !r.admitsPort(peer)) continue;
             var rule_parts = std.mem.tokenizeScalar(u8, r.path, '/');
@@ -576,6 +586,11 @@ const testing = std.testing;
 
 fn ip(text: []const u8) net.IpAddress {
     return net.IpAddress.parse(text, 0) catch unreachable;
+}
+
+/// A peer at `text` that isn't the host, from reserved port 0.
+fn remote(text: []const u8) Peer {
+    return .{ .address = ip(text), .local = false };
 }
 
 test "check finds what libnfsd assumes a table doesn't hold" {
@@ -779,26 +794,26 @@ test "the most specific client wins, whole" {
 
     // The longest prefix wins, an address longest of all, and `*` last,
     // even after a /0.
-    try testing.expectEqual(1, which(t.match("/srv", ip("fd00::1"))));
-    try testing.expectEqual(5, which(t.match("/srv", ip("192.168.1.1"))));
-    try testing.expectEqual(2, which(t.match("/srv", ip("10.1.9.9"))));
-    try testing.expectEqual(3, which(t.match("/srv/media", ip("10.1.2.4"))));
-    try testing.expectEqual(4, which(t.match("/srv/media", ip("::ffff:10.1.2.3"))));
+    try testing.expectEqual(1, which(t.match("/srv", remote("fd00::1"))));
+    try testing.expectEqual(5, which(t.match("/srv", remote("192.168.1.1"))));
+    try testing.expectEqual(2, which(t.match("/srv", remote("10.1.9.9"))));
+    try testing.expectEqual(3, which(t.match("/srv/media", remote("10.1.2.4"))));
+    try testing.expectEqual(4, which(t.match("/srv/media", remote("::ffff:10.1.2.3"))));
 
     // /srv/home is its own export: its rules alone apply there.
-    const home = t.match("/srv/home/art", ip("10.1.2.3")).?;
+    const home = t.match("/srv/home/art", remote("10.1.2.3")).?;
     try testing.expectEqualStrings("/srv/home", home.path);
     try testing.expect(home.rule.options.mayWrite(4242));
-    try testing.expectEqual(null, t.match("/srv/home", ip("192.168.1.1")));
-    try testing.expectEqual(null, t.match("/srvx", ip("10.1.2.3")));
-    try testing.expectEqual(null, t.match("/etc", ip("10.1.2.3")));
+    try testing.expectEqual(null, t.match("/srv/home", remote("192.168.1.1")));
+    try testing.expectEqual(null, t.match("/srvx", remote("10.1.2.3")));
+    try testing.expectEqual(null, t.match("/etc", remote("10.1.2.3")));
 }
 
 test "a table admits only peers some rule covers" {
     const rules = [_]Rule{.{ .path = "/srv", .client = try .parse("10.1.0.0/16"), .options = .{} }};
     const t: Table = .{ .rules = &rules };
-    try testing.expect(t.admits(ip("10.1.2.3")));
-    try testing.expect(!t.admits(ip("192.168.1.1")));
+    try testing.expect(t.admits(remote("10.1.2.3")));
+    try testing.expect(!t.admits(remote("192.168.1.1")));
 }
 
 // docs/reference.md, Exports, Reserved ports; Rule matching.
@@ -815,8 +830,8 @@ test "rules take calls only from reserved ports unless insecure, and * leaves ou
     };
     const t: Table = .{ .rules = &rules };
     const at = struct {
-        fn f(text: []const u8, port: u16) net.IpAddress {
-            return net.IpAddress.parse(text, port) catch unreachable;
+        fn f(text: []const u8, port: u16) Peer {
+            return .{ .address = net.IpAddress.parse(text, port) catch unreachable, .local = false };
         }
     }.f;
 
@@ -845,7 +860,34 @@ test "rules take calls only from reserved ports unless insecure, and * leaves ou
     // A CIDR holding loopback admits it, as named.
     const wide = [_]Rule{.{ .path = "/srv", .client = try .parse("0.0.0.0/0"), .options = .{} }};
     try testing.expect((Table{ .rules = &wide }).match("/srv", at("127.0.0.1", 800)) != null);
-    try testing.expect(!isLoopback(at("::2", 0)) and !isLoopback(at("128.0.0.1", 0)));
+    try testing.expect(!isLoopback(ip("::2")) and !isLoopback(ip("128.0.0.1")));
+}
+
+// docs/reference.md, Exports, `*`: "every address but the host's own".
+test "* leaves out the host's own addresses, which a rule must name" {
+    const rules = [_]Rule{
+        .{ .path = "/srv", .client = .any, .options = .{} },
+        .{ .path = "/home", .client = .any, .options = .{} },
+        .{ .path = "/home", .client = try .parse("192.168.1.0/24"), .options = .{} },
+        .{ .path = "/lan", .client = try .parse("fe80::/10"), .options = .{} },
+    };
+    const t: Table = .{ .rules = &rules };
+    const own = struct {
+        fn f(text: []const u8) Peer {
+            return .{ .address = net.IpAddress.parse(text, 900) catch unreachable, .local = true };
+        }
+    }.f;
+    // The host calling from its LAN or link-local address, from a
+    // reserved port, as macOS lets any user bind one.
+    try testing.expectEqual(null, t.match("/srv", own("192.168.1.5")));
+    try testing.expectEqual(null, t.matchHost("/srv", own("fe80::1")));
+    try testing.expect(!t.mayHold("/srv", own("::ffff:192.168.1.5")));
+    try testing.expect(t.match("/srv", remote("192.168.1.5")) != null);
+    // A CIDR covering it admits it, as one covering loopback does.
+    try testing.expect(t.match("/home", own("192.168.1.5")) != null);
+    try testing.expect(t.admits(own("192.168.1.5")));
+    try testing.expect(t.match("/lan", own("fe80::1")) != null);
+    try testing.expect(!t.admits(own("10.0.0.1")));
 }
 
 test "paths contain subpaths by whole components" {

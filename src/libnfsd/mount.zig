@@ -229,7 +229,7 @@ pub const Mount = struct {
                 const table = m.currentTable();
                 var named_buf: [sys.max_path]u8 = undefined;
                 var spelled_buf: [sys.max_path]u8 = undefined;
-                const named = if (table.admits(ctx.from)) byName(path, &named_buf) else null;
+                const named = if (table.admits(ctx.peer())) byName(path, &named_buf) else null;
                 const key = if (named) |n| table.respell(n, &spelled_buf) else trimmedPath(path);
                 try m.unmount(ctx.io, host, key);
             },
@@ -244,7 +244,7 @@ pub const Mount = struct {
                 defer arena_state.deinit();
                 const table = m.currentTable();
                 for (try table.paths(arena_state.allocator())) |path| {
-                    const match = table.matchHost(path, ctx.from) orelse continue;
+                    const match = table.matchHost(path, ctx.peer()) orelse continue;
                     var buf: [max_name]u8 = undefined;
                     var w: Io.Writer = .fixed(&buf);
                     try match.rule.client.format(&w);
@@ -283,15 +283,15 @@ pub const Mount = struct {
         // dead mount or trigger an automount. One table throughout, as
         // `setTable` may replace it mid-call.
         const table = m.currentTable();
-        if (!table.admits(ctx.from)) return .acces;
+        if (!table.admits(ctx.peer())) return .acces;
         var named_buf: [sys.max_path]u8 = undefined;
         const named = byName(path, &named_buf) orelse return .acces;
-        if (!table.mayHold(named, ctx.from)) return .acces;
+        if (!table.mayHold(named, ctx.peer())) return .acces;
         // Export roots are matched as their rules spell them, whatever
         // spelling a case-insensitive file system took.
         var spelled_buf: [sys.max_path]u8 = undefined;
         const spelled = table.respell(named, &spelled_buf);
-        const match = table.match(spelled, ctx.from) orelse return .acces;
+        const match = table.match(spelled, ctx.peer()) orelse return .acces;
 
         var z: [sys.max_path + 1]u8 = undefined;
         var attr: sys.Attr = undefined;
