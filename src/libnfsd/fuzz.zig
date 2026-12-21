@@ -200,8 +200,13 @@ const Dispatch = struct {
 const Fixture = struct {
     tmp: testing.TmpDir,
     root: []const u8,
-    /// `root`'s `dir`, at times an export of its own, nested.
+    /// `root`'s `dir`, at times an export of its own, nested; or, so
+    /// nested, `art` or `art/dir`, missing.
     nested: []const u8,
+    nested_buf: [sys.max_path]u8,
+    /// Whether `nested` is an export whose root is missing, which no call
+    /// may make.
+    nested_missing: bool,
     rules: [2]exports.Rule,
     /// The rules' UID lists.
     uids: [3]u32,
@@ -246,12 +251,12 @@ const Fixture = struct {
         const n = try tmp.dir.realPath(io, &buf);
         const root = try std.fmt.allocPrint(gpa, "{s}/share", .{buf[0..n]});
         errdefer gpa.free(root);
-        const nested = try std.fmt.allocPrint(gpa, "{s}/dir", .{root});
-        errdefer gpa.free(nested);
         f.* = .{
             .tmp = tmp,
             .root = root,
-            .nested = nested,
+            .nested = undefined,
+            .nested_buf = undefined,
+            .nested_missing = false,
             // These point into the fixture, so are set below.
             .rules = undefined,
             .table = undefined,
@@ -271,15 +276,23 @@ const Fixture = struct {
             .forged_count = 0,
             .inherits_setgid = share.mode & std.posix.S.ISGID != 0,
         };
+        f.nested = try std.fmt.bufPrint(&f.nested_buf, "{s}/dir", .{root});
         // Mostly the caller's loopback address named, as `*` leaves it
-        // out; at times a second rule, for `dir` nested or for the export
-        // again with another client.
+        // out; at times a second rule, for `dir` nested (or a missing root
+        // in or past its place) or for the export again with another
+        // client.
         const first = pickClient(smith);
         f.rules[0] = .{ .path = f.root, .client = try .parse(clients[first]), .options = pickOptions(f, smith) };
         var count: usize = 1;
         switch (pick(smith, 4)) {
             0, 1 => {},
             2 => {
+                const missing = [_][]const u8{ "art", "art/dir" };
+                const at = pick(smith, missing.len + 2);
+                if (at < missing.len) {
+                    f.nested = try std.fmt.bufPrint(&f.nested_buf, "{s}/{s}", .{ root, missing[at] });
+                    f.nested_missing = true;
+                }
                 f.rules[1] = .{ .path = f.nested, .client = try .parse(clients[pickClient(smith)]), .options = pickOptions(f, smith) };
                 count = 2;
             },
@@ -354,7 +367,6 @@ const Fixture = struct {
         f.portmap.deinit();
         f.mount.deinit();
         f.files.deinit();
-        testing.allocator.free(f.nested);
         testing.allocator.free(f.root);
         // Whatever the rule, as a client may have locked a directory.
         makeRemovable(f.io, f.tmp.dir, "share");
@@ -481,6 +493,52 @@ const Fixture = struct {
         try noSetId(f.io, f.tmp.dir, "share", 0);
     }
 
+    /// Panics if a nested export's missing root was made, or a link or file
+    /// in its place: a parent export's writer may make its missing
+    /// ancestors, empty, but nothing in its place, nor move a directory
+    /// onto the way to it.
+    fn checkMissingRoot(f: *const Fixture) void {
+        if (!f.nested_missing) return;
+        // As a client may have made a directory on the way unsearchable.
+        makeRemovable(f.io, f.tmp.dir, "share");
+        var z: [sys.max_path + 1]u8 = undefined;
+        var attr: sys.Attr = undefined;
+        switch (sys.lstat(sys.toZ(&z, f.nested).?, &attr)) {
+            .NOENT, .NOTDIR => {},
+            else => std.debug.panic("a call made {s}, a missing export root", .{f.nested}),
+        }
+    }
+
+    /// Panics if an MNT or UMNT looked something up (`opened`) of a path
+    /// in no export admitting `peer` (MNT: by address and source port;
+    /// UMNT: by address alone), by its components as named, ASCII letters
+    /// compared ignoring case and other bytes exactly. Worked out apart
+    /// from `exports.Table.mayHold`.
+    fn checkUnlooked(f: *const Fixture, peer: exports.Peer, message: []const u8, opened: usize) void {
+        if (opened == 0) return;
+        const call = switch (rpc.decodeCall(message)) {
+            .call => |call| call,
+            else => return,
+        };
+        if (call.prog != mount.prog) return;
+        const by_port = switch (std.enums.fromInt(mount.Proc, call.proc) orelse return) {
+            .mnt => true,
+            .umnt => false,
+            else => return,
+        };
+        var d: xdr.Decoder = .init(call.args);
+        const path = d.string(mount.max_path) catch return;
+        var buf: [mount.max_path]u8 = undefined;
+        const named = lexical(path, &buf) orelse
+            std.debug.panic("MOUNT looked up {s}, which climbs above /: {x}", .{ path, message });
+        for (f.nfs.table.rules) |*r| {
+            if (rankOf(r, peer) == null) continue;
+            if (by_port and !(r.options.insecure or peer.address.getPort() < 1024)) continue;
+            if (beginsWith(named, r.path)) return;
+        }
+        std.debug.panic("MOUNT procedure {d} looked up {s}, in no export admitting {f}: {x}", .{ call.proc, path, peer.address, message });
+    }
+
     /// Whether `message` is an NFS call whose first argument is a forged
     /// handle.
     fn isForged(f: *const Fixture, message: []const u8) bool {
@@ -514,6 +572,23 @@ const Fixture = struct {
 /// apart from `exports.Table`, so an error there can't hide one in the
 /// server.
 fn admitting(table: *const exports.Table, path: []const u8, peer: exports.Peer) ?*const exports.Rule {
+    var best: ?*const exports.Rule = null;
+    var best_rank: u32 = 0;
+    for (table.rules) |*r| {
+        if (!std.mem.eql(u8, r.path, path)) continue;
+        const rank = rankOf(r, peer) orelse continue;
+        if (best == null or rank > best_rank) {
+            best = r;
+            best_rank = rank;
+        }
+    }
+    const rule = best orelse return null;
+    return if (rule.options.insecure or peer.address.getPort() < 1024) rule else null;
+}
+
+/// How specific `r`'s client is, if it covers `peer`'s address, whatever
+/// its port: a CIDR's prefix length plus one, `*` 0.
+fn rankOf(r: *const exports.Rule, peer: exports.Peer) ?u32 {
     // IPv4-mapped addresses as IPv4.
     var address: [16]u8 = undefined;
     const plain: []const u8 = switch (peer.address) {
@@ -523,32 +598,59 @@ fn admitting(table: *const exports.Table, path: []const u8, peer: exports.Peer) 
     @memcpy(address[0..plain.len], plain);
     const ip = address[0..plain.len];
     const loopback = if (ip.len == 4) ip[0] == 127 else std.mem.eql(u8, ip, &(@as([15]u8, @splat(0)) ++ [_]u8{1}));
-    var best: ?*const exports.Rule = null;
-    var best_rank: u32 = 0;
-    rules: for (table.rules) |*r| {
-        if (!std.mem.eql(u8, r.path, path)) continue;
-        const rank: u32 = switch (r.client) {
-            .any => if (loopback or peer.local) continue :rules else 0,
-            .cidr => |c| rank: {
-                const want: []const u8 = switch (c.address) {
-                    .ip4 => c.address.ip4.bytes[0..],
-                    .ip6 => c.address.ip6.bytes[0..],
-                };
-                if (want.len != ip.len) continue :rules;
-                for (0..c.prefix) |bit| {
-                    const mask = @as(u8, 0x80) >> @intCast(bit % 8);
-                    if (want[bit / 8] & mask != ip[bit / 8] & mask) continue :rules;
-                }
-                break :rank 1 + @as(u32, c.prefix);
-            },
-        };
-        if (best == null or rank > best_rank) {
-            best = r;
-            best_rank = rank;
+    return switch (r.client) {
+        .any => if (loopback or peer.local) null else 0,
+        .cidr => |c| rank: {
+            const want: []const u8 = switch (c.address) {
+                .ip4 => c.address.ip4.bytes[0..],
+                .ip6 => c.address.ip6.bytes[0..],
+            };
+            if (want.len != ip.len) return null;
+            for (0..c.prefix) |bit| {
+                const mask = @as(u8, 0x80) >> @intCast(bit % 8);
+                if (want[bit / 8] & mask != ip[bit / 8] & mask) return null;
+            }
+            break :rank 1 + @as(u32, c.prefix);
+        },
+    };
+}
+
+/// Absolute `path` with `.` and `..` taken by name, or null if it's
+/// relative or `..` climbs above `/`; `out` as long as `path` holds it.
+fn lexical(path: []const u8, out: []u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var len: usize = 0;
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (len == 0) return null;
+            while (out[len - 1] != '/') len -= 1;
+            len -= 1;
+            continue;
         }
+        out[len] = '/';
+        @memcpy(out[len + 1 ..][0..part.len], part);
+        len += 1 + part.len;
     }
-    const rule = best orelse return null;
-    return if (rule.options.insecure or peer.address.getPort() < 1024) rule else null;
+    return if (len == 0) "/" else out[0..len];
+}
+
+/// Whether `path` begins with `prefix`'s whole components, ASCII letters
+/// compared ignoring case and other bytes exactly.
+fn beginsWith(path: []const u8, prefix: []const u8) bool {
+    var want = std.mem.tokenizeScalar(u8, prefix, '/');
+    var got = std.mem.tokenizeScalar(u8, path, '/');
+    while (want.next()) |w| {
+        const g = got.next() orelse return false;
+        if (w.len != g.len) return false;
+        for (w, g) |a, b| if (foldAscii(a) != foldAscii(b)) return false;
+    }
+    return true;
+}
+
+fn foldAscii(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + ('a' - 'A') else c;
 }
 
 /// The file handles in a reply: opaques of handle size whose first byte
@@ -645,10 +747,13 @@ fn pickPeer(smith: *Smith) exports.Peer {
 }
 
 /// A path MNT or UMNT may name: the export, inside it, through its links,
-/// outside it, or spelled otherwise.
+/// outside it, or spelled otherwise, past ASCII among them.
 fn mntPath(f: *const Fixture, smith: *Smith, buf: []u8) ![]const u8 {
     const parent = std.fs.path.dirname(f.root).?;
-    return switch (pick(smith, 16)) {
+    return switch (pick(smith, 19)) {
+        16 => std.fmt.bufPrint(buf, "{s}/sh\u{e2}re/dir", .{parent}),
+        17 => std.fmt.bufPrint(buf, "{s}/\u{f1}/deeper", .{parent}),
+        18 => std.fmt.bufPrint(buf, "{s}/d\u{ed}r", .{f.root}),
         0 => f.root,
         1 => f.nested,
         2 => std.fmt.bufPrint(buf, "{s}/link", .{f.root}),
@@ -712,6 +817,7 @@ fn dispatchOne(d: Dispatch, smith: *Smith) anyerror!void {
     // Every call closes what it opens, whatever its arguments.
     if (try lowestFreeFd() != free_fd) @panic("a call left a descriptor open");
     try f.checkSetId();
+    f.checkMissingRoot();
 }
 
 /// The lowest descriptor free now, as the next open gets it.
@@ -973,7 +1079,11 @@ fn sendRaw(f: *Fixture, protocol: net.Protocol, out: []u8, message: []const u8) 
 fn sendFrom(f: *Fixture, protocol: net.Protocol, peer: exports.Peer, out: []u8, message: []const u8) void {
     const size: usize = if (protocol == .udp) server.max_datagram else out.len;
     const ctx: server.Context = .{ .io = f.io, .from = peer.address, .local = peer.local, .protocol = protocol };
-    const reply = server.dispatch(&f.programs, ctx, message, out[0..size]) orelse return;
+    // Dispatch runs the call on this thread, which counts its lookups.
+    sys.parents_opened = 0;
+    const replied = server.dispatch(&f.programs, ctx, message, out[0..size]);
+    f.checkUnlooked(peer, message, sys.parents_opened);
+    const reply = replied orelse return;
     for ([_][]const u8{ secret, secret_name }) |s| if (std.mem.find(u8, reply, s) != null) {
         std.debug.panic("a reply holds {s}, from outside the export: {x}", .{ s, reply });
     };
