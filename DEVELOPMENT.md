@@ -20,13 +20,13 @@ Each routine covers only what changed since the commit it last looked at; update
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-10 | `ebc4ce1` |
 | Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [docs/reference.md](docs/reference.md), and that file's own style | 2026-12-10 | `a911884` |
 | Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers); results in [Interoperability at `4e0a2f7`](#interoperability-at-4e0a2f7) | 2026-12-14 | `4e0a2f7` |
-| Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-01 | `a9f47b2` |
+| Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-18 | `7783886` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-14 | `5200786` |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
 
-Performance baseline, Crash consistency, and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
+Crash consistency and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
 
 ## Layout
 
@@ -284,16 +284,69 @@ From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's
 
 ### Performance findings
 
-Found by the [Performance](#performance) baseline, *before `60fb088`*; each leaves this list when fixed or disproved.
+Found by the [Performance](#performance) baseline, the first three *before `60fb088`*, all rechecked at `7783886` ([Baseline at `7783886`](#baseline-at-7783886)); each leaves this list when fixed or disproved. No regression since the spot check at `4c9e0fc` is attributable to znfsd: what moved, moved with the kernel's nfsd under the host's load.
 
-* **Reply buffers allocated per call:** each TCP call allocates its reply buffer and frees it when it ends, and large blocks are mapped afresh (musl's malloc maps blocks past about 128 KiB from the OS), so each 1 MiB READ faults in its pages anew. In-process 1 MiB READs on macOS (ReleaseFast) took 0.22 CPU seconds per GiB, and 0.12 with one reply buffer reused throughout, so reuse would halve that (measured in-process only, not over the network). It doesn't fit the pool simply: a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call will free, which a call waiting for room would wait on; it needs a cache the pool can reclaim from when a call waits.
-* **`nconnect=4` slower, inconsistently:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323), and the spot check at `4c9e0fc`, on libc's malloc, 28,255 against 34,141. Inferred: more threads allocating at once; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads, so they're unlikely.
-* **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled.
-* **1 MiB WRITEs slower than the kernel's:** from the Mac, 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. Candidates: the record buffer growing by doubling as bytes arrive (copying, and fresh pages from the allocator), and opening the file per call. It made macOS's client [limit](docs/reference.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). Linux clients wrote at 674–826 MiB/s in run A, so it shows mostly as latency.
+* **CPU per small call about twice the kernel's:** at `7783886`, 4 KiB random READs cost the server VM 41–54 µs of CPU each, against the kernel's nfsd's 21–23 µs (busy CPU over READs, qd16), and GETATTR and LOOKUP round trips took 15–20% longer (stat 396–412 µs against 333–360; lookup 264–278 against 229–233). `strace -c` over 26,067 READs counted, per READ, 3 `openat2`, 3 `statx`, and 3 `close` besides the `pread`, and 7.5 `futex` calls (36,330 of 194,899 EAGAIN); the profile (`perf record`, qd16) put `futex` at 23.4% of samples including callees (`futex_wake` 19.3%), and `openat2`, `statx`, and `close` at 10.4%, 4.1%, and 3.1%. Of the nine opens, stats, and closes, three are [`onFileSystemOf`](src/libnfsd/files.zig:295) statting the export root through its parent on every resolution, added at `8b19371` (after the spot check); three are [`isHandles`](src/libnfsd/files.zig:198) checking the cached path; three open the file itself. The futex calls are inferred to be each call's hand-off to a task of its own ([server.zig:829](src/libnfsd/server.zig:829)), its slot's semaphore, and the connection's write lock: znfsd's frames don't unwind in `perf` (static musl), so callers are unconfirmed. Candidates, gains inferred from the profile's shares, not measured: keep each export root's device and mount ID rather than statting it per call, minding a mount laid over the root after start (about 5% of server CPU on small calls); a small cache of open descriptors by handle, sparing `isHandles`' and the file's opens (about 10%); and answering a call on the reading task when no other is in flight, sparing the hand-off (up to 15–20%).
+* **Reply buffers allocated per call:** each TCP call allocates its reply buffer and frees it when it ends, and large blocks are mapped afresh (musl's malloc maps blocks past about 128 KiB from the OS), so each 1 MiB READ faults in its pages anew. In-process 1 MiB READs on macOS (ReleaseFast) took 0.22 CPU seconds per GiB, and 0.12 with one reply buffer reused throughout, so reuse would halve that (measured in-process only, not over the network). It doesn't fit the pool simply: a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call will free, which a call waiting for room would wait on; it needs a cache the pool can reclaim from when a call waits. At `7783886`, cold 1 GiB reads cost the server 0.8–1.3 CPU seconds, against the kernel's 0.6–1.4, so the gain over the network is likely small (inferred; not profiled).
+* **`nconnect=4` doesn't scale:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323), and the spot check at `4c9e0fc`, on libc's malloc, 28,255 against 34,141. At `7783886`, qd1 × 16 jobs ran 27,304 and 28,480 IOPS (and 8,855, 8,500, and 13,869 under the host's load) against one connection's 29,835–32,794, where the kernel's nfsd rose from 16,189–44,725 to 38,655 and 45,032; the allocator no longer shows in the profile. Inferred: znfsd is bound by its cost per call (above), not by connections; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads.
+* **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled, not rerun at `7783886`.
+* **1 MiB WRITEs from the Mac slower than the kernel's:** 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. It made macOS's client [limit](docs/reference.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). From Linux it's disproved at `7783886`: `wsize=1048576` wrote 713 and 932 MiB/s at 1.1 CPU seconds, against the kernel's 535–717 at 1.2–1.8. One candidate holds in kind: each 64 KiB WRITE from macOS mapped, remapped, and unmapped a buffer (5,992 `mmap`, `mremap`, and `munmap` each for 5,992 `pwrite`s), the record buffer growing as bytes arrive. From the Mac at 64 KiB, 1 GiB took 2.04–3.49 s; the kernel's nfsd from the Mac, and macOS at 1 MiB (which `wtpref` steers it from), weren't rerun.
 
 ### Performance
 
-Every measurement here is *before `60fb088`*: znfsd ran as root, acting as each caller, with locking. znfsd runs as one user and switches no credentials per call (run B's randread profile spent 4.5% in `prepare_creds`) and serves with UID lists, so rerun the baseline before comparing. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
+The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
+
+#### Baseline at `7783886`
+
+On 2026-12-18, after TCP alone, directory syncs before replies, `CAP_DAC_READ_SEARCH` raised only around `open_by_handle_at`, arguments decoded before CREATE's, MKDIR's, SYMLINK's, MKNOD's, and RENAME's directory opens, and MOUNT versions 1 and 2 for all but MNT. Compared with the [spot check at `4c9e0fc`](#spot-check-at-4c9e0fc), the nearest run by the same tools and workloads.
+
+* **Host:** the Apple M2 (8 cores, 24 GB), macOS 27.3, under other agents' builds: load average 5–27, which swung repeats up to 2× (randread qd16 31,664 then 20,550); so znfsd and the kernel's nfsd ran in alternating rounds, and only paired or repeated numbers count
+* **VMs:** `znfsd-fedora45-server` and `znfsd-fedora45-client`, 4096 MB and 4 vCPUs each, kernel 7.2.11-300.fc45, the server SELinux enforcing and the client `selinux=0`; nfs-utils 2.9.2, fio 3.42, perf 7.3.6, strace 7.3; started one at a time, client first, both got their reserved addresses (.20, .10) and the internet
+* **Storage:** `storage 4` (ext4 on a loop device on the server's btrfs root)
+* **znfsd:** `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `7783886`, `perf-server znfsd`: as `perf` (UID 501) with `CapAmb` and `CapPrm` 0x4, `CapEff` 0, `/srv/perf:writers=501,readers=*,insecure:192.168.213.0/24`
+* **Kernel nfsd:** `perf-server kernel`: 16 threads, `max_block_size` 1 MiB, `sync`
+* **Mounts:** `perf-client mount` defaults: znfsd's `rsize` 1 MiB and `wsize` 64 KiB (by `wtpref`), the kernel's both 1 MiB
+* **Tree:** the 0.17.1 tarball's `lib/std` (763 entries, 18 MiB), as the spot check's
+* **CPU:** the server VM's busy CPU seconds (`perf-server cpu`), all of its processes and its kernel; per-op times from the client's `/proc/self/mountstats`, journal commits from `/proc/fs/jbd2/loop0-8/info`
+
+| Test | znfsd | Kernel nfsd | Spot check at `4c9e0fc` | znfsd's delta |
+| --- | --- | --- | --- | --- |
+| Seq write 1 GiB | 414, 419, 452, 615 MiB/s (CPU 2.7, 2.1, 3.4 s) | 537, 535, 717 MiB/s (CPU 1.7, 1.2, 1.8 s) | 542 MiB/s (CPU 3.0 s) | −24% to +13% |
+| Same, `wsize=1048576` | 932, 713 MiB/s (CPU 1.1, 1.1 s) | as above | not measured | |
+| Seq read 1 GiB, cold | 670, 952, 550 MiB/s (CPU 1.1, 0.8, 1.3 s) | 380, 185, 595 MiB/s (CPU 1.0, 1.4, 0.6 s) | 715 MiB/s (CPU 1.1 s) | −23% to +33% |
+| fio randread 4 KiB, qd16, 10 s | 31,664, 29,993, 22,658 IOPS (CPU 13.3, 12.4, 12.2 s); 20,550 under load | 32,760, 28,725, 35,412 IOPS (CPU 7.0, 6.7, 8.0 s) | 34,838 IOPS (CPU 19 s) | −9% to −35% IOPS; CPU per READ 41–54 µs against 55 µs, −1% to −24% |
+| fio randread qd1 × 16 jobs | 32,387, 29,835, 32,794 IOPS; 14,269 under load | 16,189, 20,602, 44,725 IOPS | 34,141 IOPS | −4% to −13% |
+| Same, `nconnect=4` | 27,304, 28,480 IOPS; 8,855, 8,500, 13,869 under load | 38,655, 45,032 IOPS | 28,255 IOPS | −3% to +1% |
+| fio randread qd16, `nconnect=4` | 29,097, 23,138, 27,022 IOPS | 26,270, 45,021 IOPS | not measured | |
+| fio randwrite 4 KiB, qd1, 5 s | 28, 56, 40 IOPS (mean 18–36 ms) | 55, 64 IOPS | 39 IOPS | −28% to +44% |
+| fio randwrite 4 KiB, qd16, 5 s | 212, 447 IOPS | 448 IOPS | not measured | |
+| Untar of `lib/std`, cold | 59.9, 60.7, 62.4 s (CPU 7.3–9.4 s); 94.0 under load | 53.8, 48.2, 58.8 s (CPU 6.6–8.9 s) | 76.7 s (CPU 8.4 s) | −19% to −22% |
+| `git init`, `add`, `commit` of it | 90.0, 93.4, 90.2 s | 75.8, 79.2, 90.1 s | 79.5 s | +13% to +17% |
+| `git status`, cold then warm | 0.27 s, 0.07 s | 0.23 s, 0.08 s | 0.14 s, 0.07 s | |
+| `find`, cold | 0.25 s | 0.24 s | 0.27 s | −7% |
+| `rm -rf`, cold | 46.6, 36.8, 37.6 s | 35.1, 44.6, 37.4 s | 34.6 s | +6% to +35% |
+| `stat`, `actimeo=0` | 396, 412 µs | 360, 333 µs | 1,094 then 457 µs | −10% to −13% (against 457) |
+| Missing names, `lookupcache=none` | 278, 264 µs | 233, 229 µs | 316 then 278 µs | 0% to −5% (against 278) |
+| `dirops 20` with `syncs 25` | 1.44 s; 122 syncs, 22 directories and 20 files synced, 20 creates, 21 mkdirs, 20 renames | 1.27 s | 1.96 s, the same counts | −27% |
+
+* **Metadata is the journal's:** per change, znfsd and the kernel's nfsd took the same time at the client (`mountstats`, untar: SETATTR 19.6 against 19.7 ms, CREATE 20.0 against 20.2, MKDIR 19.3 against 19.8; `git`: REMOVE 19.3 against 19.9, LINK 19.2 against 19.7; `rm`: REMOVE 19.8 against 19.8, RMDIR 20.2 against 20.2), each an ext4 journal commit on the loop device, and made as many commits in `git` (4,194 against 4,195) and `rm` (1,812 each); in untar, fewer (2,887 against 3,653). Untar's gap is `wsize`: at 64 KiB the client sent 824 WRITEs and 77 COMMITs, at the kernel's 1 MiB 679 WRITEs (one FILE_SYNC a file) and none
+* **No regression attributable:** against the spot check, znfsd's ranges overlap or beat it but for random reads, `git`, and `rm`, where the kernel's nfsd moved as far in the same rounds; CPU per random READ fell; and the directory syncs counted the same. The checks added since (export roots' file system, by `8b19371`) cost CPU per call ([Performance findings](#performance-findings)), not throughput measurable here
+* **Sequential writes:** the gap to the kernel is `wsize` (64 KiB by `wtpref`, for macOS's sake); at 1 MiB znfsd matched or beat it
+* **Profiles:** randread qd16: no znfsd frame above 3.3% self (`compiler_rt.fastMemset`); in the kernel on its behalf, wakeups (`try_to_wake_up` 9.0%, `_raw_spin_unlock_irqrestore` 8.5%), `sendmsg` 14.6%, `openat2` 10.4%, `pread` 6.3%, and `statx` 4.1% including callees; untar: 59 samples in 20 s, as the server waits on the journal
+* **Root filled:** the server's 5 GB root filled (224 KB free) after macOS's writes without `perf-server trim` and 135 MB of profiles; macOS's 1 GiB writes slowed from 2.78 to 12.67 s, and recovered once trimmed (rows below are from after). Whether the 94.0 s untar also met a nearly full root is unknown
+
+macOS 27.2 (`macos-27.2-quiet`, 4096 MB, .30, the user UID 501) against znfsd, `mount_nfs -o vers=3,tcp,locallocks,rsize=1048576,wsize=65536` (`nfsstat -m`: `noresvport`, `nomntudp`, `rsize=1048576,wsize=65536`):
+
+| Test | znfsd at `7783886` | Before (2026-12-02, run B) | Delta |
+| --- | --- | --- | --- |
+| Write 1 GiB `dd bs=1m`, through `umount` | 3.49, 2.83, 2.41, 2.04 s (server CPU 4.4, 3.5, 3.4, 3.0 s) | 3.50, 3.20, 3.13 s | +9% to −36% against 3.20 |
+| Read 1 GiB `dd bs=1m`, server cache dropped | 2.06, 1.49, 1.52 s (497, 687, 674 MiB/s; CPU 1.9, 1.9, 1.8 s) | 1.55 s (660 MiB/s) | −4% to +33% in time |
+
+* **Mount records:** `showmount -a` from the Mac listed `192.168.213.30:/srv/perf` while mounted and nothing after each of seven `umount`s, which send MOUNT version 1's UMNT: served since `7783886`, as [MOUNT versions 1 and 2](#mount-versions-1-and-2) says
+* **Per WRITE** (`strace -c` over 5,992 64 KiB WRITEs): 3 `openat2`, 4 `statx`, 3 `close`, an `mmap`, `mremap`, and `munmap` each, 6.4 `futex`, and 19 `clock_gettime`; 6 `fsync`s in all
+* **Not measured:** the kernel's nfsd from the Mac; `wsize` past 64 KiB
+
+Unmeasured at `7783886`: `sync` mounts, ReleaseFast, the full tree's untar (23,420 entries), `rsync`, latency past `nconnect=4`, and x86_64.
 
 #### Baseline at `a9f47b2`
 
