@@ -21,9 +21,12 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Docs:** keep [docs/reference.md](docs/reference.md), [README.md](README.md), [DEVELOPMENT.md](DEVELOPMENT.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) current with each change, and this file's map when a part moves; copy specifications to `docs/specifications/` and index them in its [README.md](docs/specifications/README.md).
 * **Local files:** scratch output (fuzzing caches, cross-built binaries, `znfst --server`'s run directories) goes in `var/` (git-ignored).
 * **Citations:** a test names the reference line (or RFC section) it checks, as `docs/reference.md, Section, Term`.
+* **Shared host:** an exception to the Localhost rule: the host may be shared, and its local users other than the daemon's user and root aren't trusted ([SECURITY.md](SECURITY.md)), so loopback and the host's own addresses get no more trust than a remote host's; keep reserved ports, `*` leaving out the host, and the checks built on them.[^user-shared-host]
 
 ## Agent hazards
 
 * **Fixed ports:** on the Mac, run znfsd on its fixed ports or register with its `rpcbind` only under the `nfs-ports` lock (`.coordination/README.md`); kernel clients and root portmappers run in VMs or containers ([DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)), prepared clients saved as new layers.
 * **Process tests:** unprivileged, on loopback ports the OS reports free, with `--no-portmap`; never the fixed ports, nor registering with a portmapper.
 * **Root process tests:** `ZNFSD_PROCESS_ROOT=1` only in throwaway containers (CI's, and [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)'s command); never on macOS.
+
+[^user-shared-host]: The user's decisions: reserved source ports unless `insecure`, and `*` without loopback (security audit at `ebc4ce1`), and the host's own addresses left out of `*` (2026-12-18, `dec3c9a`); confirmed as this exception on 2026-12-20.
