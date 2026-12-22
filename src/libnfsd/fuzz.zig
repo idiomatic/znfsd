@@ -539,6 +539,15 @@ const Fixture = struct {
         std.debug.panic("MOUNT procedure {d} looked up {s}, in no export admitting {f}: {x}", .{ call.proc, path, peer.address, message });
     }
 
+    /// Whether `message` is an NFS READLINK call.
+    fn isReadlink(message: []const u8) bool {
+        const call = switch (rpc.decodeCall(message)) {
+            .call => |call| call,
+            else => return false,
+        };
+        return call.prog == nfs.prog and call.vers == nfs.vers and call.proc == @backingInt(nfs.Proc.readlink);
+    }
+
     /// Whether `message` is an NFS call whose first argument is a forged
     /// handle.
     fn isForged(f: *const Fixture, message: []const u8) bool {
@@ -1084,7 +1093,10 @@ fn sendFrom(f: *Fixture, protocol: net.Protocol, peer: exports.Peer, out: []u8, 
     const replied = server.dispatch(&f.programs, ctx, message, out[0..size]);
     f.checkUnlooked(peer, message, sys.parents_opened);
     const reply = replied orelse return;
-    for ([_][]const u8{ secret, secret_name }) |s| if (std.mem.find(u8, reply, s) != null) {
+    // READLINK answers with a target a client wrote, which may name the
+    // secret (SYMLINK's `escape/` target); only its contents never leak.
+    const leaks: []const []const u8 = if (Fixture.isReadlink(message)) &.{secret} else &.{ secret, secret_name };
+    for (leaks) |s| if (std.mem.find(u8, reply, s) != null) {
         std.debug.panic("a reply holds {s}, from outside the export: {x}", .{ s, reply });
     };
     if (f.isForged(message) and nfsOk(message, reply)) {
