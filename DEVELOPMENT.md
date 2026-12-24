@@ -33,6 +33,7 @@ Crash consistency and libnfsd API review last looked at a commit before `60fb088
 | Path | Contents |
 | --- | --- |
 | [src/libnfsd/](src/libnfsd) | Embeddable server: RPC, XDR, NFS v3, MOUNT, portmapper, export rules with UID lists, and limits; file-system calls in [sys.zig](src/libnfsd/sys.zig), fuzz targets in [fuzz.zig](src/libnfsd/fuzz.zig); [guide](src/libnfsd/README.md) |
+| [src/bench/](src/bench/root.zig) | `znfsd bench`: times a client against a mounted export, from any server ([reference](docs/reference.md#bench)); std alone |
 | [src/znfsd/](src/znfsd) | CLI daemon: arguments ([cli.zig](src/znfsd/cli.zig)), `serve`'s exports ([arguments.zig](src/znfsd/arguments.zig)), the daemon ([daemon.zig](src/znfsd/daemon.zig)), and `znfsd portmap` ([portmapper.zig](src/znfsd/portmapper.zig)) |
 | [src/znfsd/usage.txt](src/znfsd/usage.txt) | `help`'s text, identical to [docs/reference.md](docs/reference.md)'s Usage block, as [layering.zig](src/layering.zig) checks |
 | [src/layering.zig](src/layering.zig) | The test holding modules to [ARCHITECTURE.md](ARCHITECTURE.md#module-dependencies)'s dependency list, and [usage.txt](src/znfsd/usage.txt) to [docs/reference.md](docs/reference.md)'s Usage block |
@@ -62,7 +63,7 @@ zig build run -- help     # znfsd with arguments
 zig fmt build.zig src test tools
 ```
 
-`zig build check` compiles libnfsd, znfsd, `znfst`, their tests, the process tests, and the guest tools for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks here first; it takes under two minutes from cold caches on an M2, seconds after a change. Windows and Android aren't hosts, so it skips them.
+`zig build check` compiles libnfsd, bench, znfsd, `znfst`, their tests, the process tests, and the guest tools for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks here first; it takes under two minutes from cold caches on an M2, seconds after a change. Windows and Android aren't hosts, so it skips them.
 
 Cross-compile static Linux binaries for test machines:
 
@@ -73,7 +74,7 @@ zig build -Dtarget=aarch64-linux-musl \
 
 ## Fuzzing
 
-Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), listed with its bounds in [SECURITY.md](SECURITY.md#parsers-of-untrusted-input):
+Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), but bench's, in [root.zig](src/bench/root.zig), listed with its bounds in [SECURITY.md](SECURITY.md#parsers-of-untrusted-input):
 
 | Target | Feeds |
 | --- | --- |
@@ -81,6 +82,7 @@ Every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig)
 | `fuzz connection` | `server.serveConnection`: records over a socket pair, split into fragments at random, some lying about their lengths or cut short, from peers whose addresses vary, with a small pool so calls wait on each other; once a connection closes, its pool must hold nothing |
 | `fuzz dispatch` | `server.dispatch` over TCP and UDP, every program and version over a scratch export, its rule's client (mostly the caller's address; else a range, `*`, or IPv6) and options (`writers`, `readers`, `setid`, `insecure`) varying per input, at times with a second rule, for `dir` nested (or a missing root, `art` or `art/dir`, in or past its place) or for the export with another client; up to eight calls an input, from the caller's reserved port mostly, else an unreserved one, IPv4-mapped, another host, IPv6, or an adopted connection's unspecified address, raw or built from parts: NFS arguments mostly shaped as each procedure takes them (attributes to set with set-ID modes among them), MNT and UMNT paths in, through links in, and outside the export, some past ASCII, handles from earlier replies (at times with bytes changed) or forged to name a file outside the export, likely names, numbers, and bytes. No reply may hold the outside file's name or contents, nor answer a forged handle `NFS3_OK`; an `OK` reply must be one the rules give, as the harness works them out apart from `exports.Table`, `nfs.classOf`, and `Options`, with its own table of each procedure's class (MNT's handle only in an export admitting the caller's address and source port, an NFS procedure only on a handle in one admitting the caller's UID for its class, each handle a reply holds only in one admitting the caller as a reader); and with no rule giving `setid`, no file in the export may end with set-UID or set-GID; no call may leave a descriptor open, as CREATE, MKDIR, SYMLINK, MKNOD, and RENAME did when cut off after their directory and name (found by audit on 2026-12-18, fixed in the same commit as this check); a missing nested root must stay missing; and MNT and UMNT may look nothing up (`sys.parents_opened`) of a path in no export whose rule takes the caller's address (and, for MNT, its source port), by components compared as the harness works them out apart from `exports.Table.mayHold` |
 | `fuzz replies` | `rpc.decodeReply`, as the portmapper client reads replies, at times with the awaited XID and a SUCCESS header, then GETPORT's and SET's results |
+| `fuzz: bench's server lines` | `bench.relay`: any bytes as `znfsd-bench.txt`; every line out must be a `server-` line of printable ASCII, at most 32 of them |
 
 * **Failure:** an input fails on a panic, a leak, or an error log.
 * **Own `Io`:** `fuzz connection` and `fuzz dispatch` serve on an `Io` of their own, allocating from `c_allocator`, as `Io.Threaded` frees a task just after waking its awaiter, which `testing.io`'s tasks would show as a leak.
@@ -344,7 +346,7 @@ Found by the [Performance](#performance) baseline, the first three *before `60fb
 
 ### Performance
 
-The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
+To measure a network of one's own, from any client and against any server, use `znfsd bench` ([README.md](README.md#measure-your-own-network)); the baseline here compares znfsd with the kernel's nfsd. The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
 
 #### Baseline at `7783886`
 

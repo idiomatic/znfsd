@@ -22,7 +22,7 @@ Open a private security advisory on the GitHub repository (Security, then Report
 
 ## Parsers of untrusted input
 
-Each one bounds-checks every read and refuses rather than traps; [xdr.zig](src/libnfsd/xdr.zig)'s `Decoder` checks each length before taking it, failing with `Truncated` or `TooLong`. Fuzz targets are tests in [fuzz.zig](src/libnfsd/fuzz.zig).
+Each one bounds-checks every read and refuses rather than traps; [xdr.zig](src/libnfsd/xdr.zig)'s `Decoder` checks each length before taking it, failing with `Truncated` or `TooLong`. Fuzz targets are tests in [fuzz.zig](src/libnfsd/fuzz.zig), but bench's, beside its parser in [root.zig](src/bench/root.zig), as bench imports nothing of libnfsd's.
 
 | Input | Parser | Bounds | Fuzz target |
 | --- | --- | --- | --- |
@@ -34,6 +34,7 @@ Each one bounds-checks every read and refuses rather than traps; [xdr.zig](src/l
 | File handles | `fh.Handle.decode` ([fh.zig](src/libnfsd/fh.zig)) | Exactly 64 bytes, format version 2, kernel handle at most 36 bytes; resolved only within the handle's export, on the file system its root is on; filesystem IDs remembered for up to 4096 file systems, past which they're worked out afresh | `fuzz dispatch` (handles from replies, some with bytes changed; random bytes; and handles forged to name files outside the export, with their inode, generation, and Linux kernel handle, which no reply may answer `NFS3_OK` or reveal) |
 | MOUNT arguments (versions 1 to 3; MNT in version 3 alone) | `mount.Mount.handleCall`, and `byName` for MNT's and UMNT's paths ([mount.zig](src/libnfsd/mount.zig)) | Dirpaths at most 1024 bytes (MNTPATHLEN), else GARBAGE_ARGS; resolved by name, MNT refusing `..` above `/`; 256 mount records per address, 16384 in all | `fuzz dispatch` (every version; paths in, through links in, and outside the export, some past ASCII; MNT's handle only in an export admitting the caller's address and source port; nothing looked up for MNT or UMNT of a path no such export may hold) |
 | Portmapper v2 arguments | `portmap.Server.handleCall`, `Mapping.decode` ([portmap.zig](src/libnfsd/portmap.zig)) | SET and UNSET only from loopback, each mapping the superuser's (from a reserved source port, except on macOS, where any user binds one) or `unknown`'s, unset only by its owner or the superuser; at most 1024 mappings, the last 64 the superuser's; DUMP over UDP only to loopback | `fuzz dispatch` |
+| `bench run`'s server facts | `bench.relay` ([root.zig](src/bench/root.zig)) | The mounted export's `znfsd-bench.txt`, which whoever serves it writes: at most 4 KiB and 32 lines read; only `NAME VALUE` lines, NAME at most 32 of `[a-z0-9-]`, VALUE's bytes outside printable ASCII escaped (`\xNN`, `\\`) | `fuzz: bench's server lines` (in [root.zig](src/bench/root.zig)) |
 | Replies to the server's calls (GETPORT, SET, UNSET) | `rpc.decodeReply` ([rpc.zig](src/libnfsd/rpc.zig)), from `portmap.Client.call` ([portmap.zig](src/libnfsd/portmap.zig)) | Fixed reply buffers; only from the address called and with the call's random XID; results read as one XDR word, else `BadReply` | `fuzz replies` |
 
 Trusted, so not fuzzed: CLI arguments and export specs ([cli.zig](src/znfsd/cli.zig), [arguments.zig](src/znfsd/arguments.zig), and `exports.Client.parse`, `exports.Uids.parse`, and `exports.Options.apply` in [exports.zig](src/libnfsd/exports.zig)).

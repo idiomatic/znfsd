@@ -392,6 +392,79 @@ Clients pause while znfsd is down and carry on once it's back, so restarting to 
 
 Ctrl-C (SIGINT) or SIGTERM stops `serve`: it unregisters from the portmapper and exits 0. It ignores SIGHUP. Started in the background by a script, which starts it with SIGINT ignored, it keeps ignoring SIGINT, so use SIGTERM. `znfsd portmap` stops the same way. Clients pause while znfsd is down and carry on once it's back ([File handles and restarts](#file-handles-and-restarts)).
 
+## Measure your own network
+
+`znfsd bench` times a client against an export it has mounted, from any NFS server, with the measurements zsmbd's `bench` takes, so the two compare. This serves an empty `/var/tmp/bench` to one client user, here UID 1000 at `10.0.0.20`; use `id -u` on the client for the UID.
+
+**1. Seed and serve,** on the server, as yourself:
+
+```sh
+znfsd bench seed /var/tmp/bench
+znfsd serve /var/tmp/bench:writers=1000:10.0.0.20
+```
+
+`seed` writes the file `run` reads, so the read crosses the network, and the server's facts. On a macOS server, mount `/private/var/tmp/bench`, the path `serve` logs.
+
+**2. Install znfsd on the client, mount, and run,** with `hal` the server. From Linux:
+
+```sh
+mkdir -p /var/tmp/bench
+sudo mount -t nfs -o vers=3,nolock \
+  hal:/var/tmp/bench /var/tmp/bench
+```
+
+From macOS, adding `insecure` to the rule's options instead of `resvport` lets a user mount without `sudo`:
+
+```sh
+mkdir -p /var/tmp/bench
+sudo mount -t nfs \
+  -o vers=3,locallocks,resvport,rsize=1048576,wsize=65536 \
+  hal:/var/tmp/bench /var/tmp/bench
+```
+
+Then, as the user the rule names:
+
+```sh
+znfsd bench run /var/tmp/bench
+```
+
+From a Fedora 45 VM to another on one Mac (an M2, Linux 7.2.11, 2 vCPUs each), mounted as above for Linux (one line wrapped here):
+
+```
+server-build znfsd 0.0.0 aarch64-linux-musl safe
+server-os Linux 7.2.11-300.fc45.aarch64 aarch64
+server-cpu 2 threads
+server-fs btrfs, 2.5 GiB free
+server-seeded-at 2026-12-24T21:33:03Z
+client-build znfsd 0.0.0 aarch64-linux-musl safe
+client-os Linux 7.2.11-300.fc45.aarch64 aarch64
+client-cpu 2 threads
+client-mount nfs vers=3 proto=tcp rsize=1048576
+  wsize=65536 nolock local_lock=all sec=sys
+write-seq 581.6 MiB/s
+read-seq 1629.8 MiB/s
+create-small 32.4 files/s
+stat-small 10205.4 files/s
+list-small 724864.6 entries/s
+read-small 3942.6 files/s
+delete-small 88.0 files/s
+stat-latency-p50 1.4 us
+stat-latency-p99 2.1 us
+```
+
+* **Stats:** the client's attribute cache answered those; mounted with `actimeo=0` too, the same client's `stat-latency-p50` was 372.5 us, a round trip to the server.
+* **Repeating:** reseed before each repeat, or remount, as the client caches `read-seq`'s file.
+
+**3. Clean up:** unmount on the client:
+
+```sh
+sudo umount /var/tmp/bench && rmdir /var/tmp/bench
+```
+
+Then stop `serve` (Ctrl-C) and remove the export on the server: `rm -r /var/tmp/bench`.
+
+Options, output, and limits: [reference](docs/reference.md#bench).
+
 ## Limits worth knowing
 
 znfsd's memory stays bounded whatever clients send. Limits apply per address, counting IPv6 by /64, and in all:

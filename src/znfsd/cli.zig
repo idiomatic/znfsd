@@ -11,7 +11,7 @@ pub const Globals = struct {
 };
 
 /// `version` is given only as `--version`, not as a command word.
-pub const Noun = enum { serve, portmap, help, version };
+pub const Noun = enum { serve, portmap, bench, help, version };
 
 pub const Command = struct {
     noun: Noun,
@@ -81,8 +81,8 @@ pub const Serve = struct {
 /// `serve` options that take a value.
 const ServeOption = enum { @"nfs-port", @"mount-port", @"run-as" };
 
-/// A usage error in `serve`'s or `portmap`'s own arguments.
-pub const CommandError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory };
+/// A usage error in a command's own arguments.
+pub const CommandError = error{ MissingValue, UnknownOption, BadPort, OutOfMemory, Usage };
 
 pub fn parseServe(arena: std.mem.Allocator, args: []const []const u8) CommandError!Serve {
     var s: Serve = .{};
@@ -155,21 +155,22 @@ pub fn writeUsageError(w: *std.Io.Writer, err: Error, noun: ?Noun) std.Io.Writer
     try writeSynopsis(w, noun);
 }
 
-/// Writes a usage error from `parseServe` or `parsePortmap`, then the
-/// command's synopsis.
+/// Writes a usage error from `parseServe`, `parsePortmap`, or bench's
+/// `Options.parse`, then the command's synopsis.
 pub fn writeCommandError(w: *std.Io.Writer, noun: Noun, err: CommandError) std.Io.Writer.Error!void {
     try w.print("znfsd: {t}: {s}\n", .{ noun, switch (err) {
         error.UnknownOption => "unknown option",
         error.MissingValue => "an option needs a value",
         error.BadPort => "port not a number from 0 to 65535",
         error.OutOfMemory => "out of memory",
+        error.Usage => "arguments don't fit its synopsis",
     } });
     try writeSynopsis(w, noun);
 }
 
 /// Writes `noun`'s lines of the usage text, as commands (`usage: znfsd
-/// serve ...`), its continuation lines aligned under it, or with none,
-/// the global options'.
+/// serve ...`), each one's continuation lines aligned under it, or with
+/// none, the global options'.
 fn writeSynopsis(w: *std.Io.Writer, noun: ?Noun) std.Io.Writer.Error!void {
     const command_indent = "    ";
     const lead = "usage: znfsd ";
@@ -184,9 +185,11 @@ fn writeSynopsis(w: *std.Io.Writer, noun: ?Noun) std.Io.Writer.Error!void {
     while (lines.next()) |line| {
         if (in_command) {
             // Continuation lines are indented past the command's own.
-            if (!std.mem.startsWith(u8, line, command_indent ++ " ")) return;
-            try w.print("{s}{s}\n", .{ @as([lead.len - command_indent.len]u8, @splat(' ')), std.mem.trimEnd(u8, line, " ") });
-            continue;
+            if (std.mem.startsWith(u8, line, command_indent ++ " ")) {
+                try w.print("{s}{s}\n", .{ @as([lead.len - command_indent.len]u8, @splat(' ')), std.mem.trimEnd(u8, line, " ") });
+                continue;
+            }
+            in_command = false;
         }
         if (!std.mem.startsWith(u8, line, command_indent)) continue;
         const command = line[command_indent.len..];
@@ -305,6 +308,17 @@ test "usage errors show the command's synopsis, or the global options'" {
     try testing.expectEqualStrings(
         \\znfsd: portmap: port not a number from 0 to 65535
         \\usage: znfsd portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
+        \\
+    , w.buffered());
+
+    // A command of several lines, each with its continuation.
+    w = .fixed(&buf);
+    try writeCommandError(&w, .bench, error.Usage);
+    try testing.expectEqualStrings(
+        \\znfsd: bench: arguments don't fit its synopsis
+        \\usage: znfsd bench seed DIR [--mib N]                 # on the server
+        \\usage: znfsd bench run ROOT [--mib N] [--block KiB]   # on a client
+        \\                       [--files N]
         \\
     , w.buffered());
 

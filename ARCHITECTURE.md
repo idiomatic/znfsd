@@ -72,6 +72,10 @@ src/
     mount.zig        MOUNT v3
     nfs.zig          NFS v3
     fuzz.zig         fuzz targets
+  bench/             znfsd bench, std alone
+    root.zig         seed, run, relay
+    host.zig         a host's facts
+    linux.zig        /proc's text
   znfsd/
     main.zig         global flags, run a command
     cli.zig          argument parsing
@@ -98,7 +102,7 @@ docs/
 
 ### Module dependencies
 
-Modules depend one way: znfsd on libnfsd, never the reverse, and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving and the portmapper, then the programs (MOUNT, NFS), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees; `build_options`, the version from [build.zig](build.zig), imports nothing and isn't listed. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
+Modules depend one way: znfsd on libnfsd and bench, never the reverse, bench on nothing of libnfsd's (std alone, and libc's `statfs` and `sysctlbyname` on macOS), and within each, a file imports only files listed above it here, so the layers read bottom up: XDR and system calls, then RPC, exports, and handles, then serving and the portmapper, then the programs (MOUNT, NFS), then the fuzz targets and libnfsd's root, which gathers them for embedders. A bare name is a file of the same component; `libnfsd` is libnfsd's root, the only part of it znfsd sees, as `bench` is bench's; `build_options`, the version from [build.zig](build.zig), imports nothing and isn't listed. Tests count: an import a test alone uses is still an edge, so a test needing a higher layer lives in that layer (MOUNT and NFS over an adopted connection is tested in [nfs.zig](src/libnfsd/nfs.zig), not [server.zig](src/libnfsd/server.zig)). [layering.zig](src/layering.zig), run by `zig build test`, reads this list and fails when a file's imports differ from its line, a file is missing, or a line names a file below it.
 
 <!-- layering: one line per file, `COMPONENT/FILE: IMPORTS`, each import above it -->
 ```text
@@ -120,12 +124,15 @@ libnfsd/mount: exports, fh, files, quota, rpc, server, sys, xdr
 libnfsd/nfs: exports, fh, files, mount, rpc, server, sys, xdr
 libnfsd/fuzz: exports, fh, files, mount, nfs, portmap, rpc, server, sys, xdr
 libnfsd/root: exports, fh, files, fuzz, local, mount, nfs, portmap, quota, rpc, server, service, sys, uncancelable, volumes, wire, xdr
+bench/linux:
+bench/host: linux
+bench/root: host, linux
 znfsd/cli:
 znfsd/users: libnfsd
 znfsd/arguments: libnfsd, users
 znfsd/daemon: libnfsd, arguments, cli, users
 znfsd/portmapper: libnfsd, cli, daemon, users
-znfsd/main: arguments, cli, daemon, portmapper, users
+znfsd/main: bench, arguments, cli, daemon, portmapper, users
 ```
 
 ---
@@ -354,11 +361,11 @@ Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
 - **Entry points:** `zig build`, `zig build run -- ARGS` (znfsd with arguments), `zig build test` (`-Dtest-filter=NAME`, repeatable, for tests whose names contain it), `zig build process` (the process tests alone, which `test` runs too) and `zig build process-build` (their binary, for containers), `zig build torture`, `zig build perf` (`perf-server` and `perf-client`, the performance baseline's guest tools), `zig build interop`, and `zig build check`; Windows and Android aren't hosts.
 - **Runtime:** znfsd runs on `std.Io.Threaded`, with `std.heap.c_allocator` (libc's malloc), except Debug builds' checking one, which finds leaks; switching `Io` later touches only znfsd's `main`.
 - **Version:** from [build.zig.zon](build.zig.zon) alone; [build.zig](build.zig) passes it as `build_options.version`, which `znfsd --version` and `znfst --version` print.
-- **Type checks:** `zig build check` type-checks libnfsd, znfsd, `znfst`, and their tests, the process tests, and the guest tools ([`perf-server` and `perf-client`](tools/perf/README.md), [`interop`](test/interop/README.md)), for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
-- **Unit tests:** `zig build test` runs libnfsd's and znfsd's tests, loopback tests running libnfsd in-process, the fuzz targets' fixed inputs, [layering.zig](src/layering.zig), `znfst`'s self-tests: every case against libnfsd in-process, and the guest tools' and [guest.zig](tools/guest.zig)'s parsing and arithmetic.
+- **Type checks:** `zig build check` type-checks libnfsd, bench, znfsd, `znfst`, and their tests, the process tests, and the guest tools ([`perf-server` and `perf-client`](tools/perf/README.md), [`interop`](test/interop/README.md)), for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks there first.
+- **Unit tests:** `zig build test` runs libnfsd's, bench's, and znfsd's tests, loopback tests running libnfsd in-process, the fuzz targets' fixed inputs, [layering.zig](src/layering.zig), `znfst`'s self-tests: every case against libnfsd in-process, and the guest tools' and [guest.zig](tools/guest.zig)'s parsing and arithmetic.
 - **Process tests:** [test/process/](test/process/README.md), in `zig build test` and alone as `zig build process`, run the built `znfsd` as processes of their own, unprivileged, for what needs a real `serve`: SIGHUP ignored, SIGINT and SIGTERM exiting 0, SIGINT ignored when started so (for `serve` and `znfsd portmap`), the write verifier across a restart, UID lists with a real client (a writer, a reader, another UID, the defaults, `writers=*`, empty lists, a user name, and UID 0), reserved ports (`insecure`, and `*` leaving out loopback), the owner override, SETATTR's PERM for another owner from a user's daemon, a bad export's exit 2, `serve` and `znfsd portmap` exiting 1 on a taken port, `serve` warning and serving without a portmapper, `serve` with no exports, AUTH_NONE as UID 65534, `znfsd portmap` ignoring SIGHUP and exiting 0 on SIGINT and SIGTERM, and, with `RLIMIT_NOFILE` lowered by `fork` and `setrlimit` before `execve`, the connection cap and accepting's back-off. Each daemon gets loopback ports the OS reports free (retried if another process takes one first) and `--no-portmap`, so test binaries run at once; each is stopped or killed and reaped before its test returns, and on Linux dies with its test process. Root cases run only on Linux as root with `ZNFSD_PROCESS_ROOT=1` (CI's containers set it) and nothing at `127.0.0.1:111`: `serve` refusing root (without `--run-as`, and with `--run-as root`), and a real UID of 0 or an ambient capability but `CAP_DAC_READ_SEARCH` (serving with that one), exiting 2 before binding, `serve --run-as nobody` dropping root in every thread and registering and unregistering, `serve --run-as` a user whose GID is 0, `serve` registering NFS and MOUNT only, and `znfsd portmap` refusing a real UID of 0, and on port 111, with `--run-as` and without, as `nobody`.
 - **Guest tools:** what runs in a test VM is a static Zig binary built on the host, not a script: the [performance](tools/perf/README.md) and [interoperability](test/interop/README.md) tools, which share [guest.zig](tools/guest.zig) and import nothing else of the project.
-- **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
+- **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), but bench's, in [root.zig](src/bench/root.zig), listed in [SECURITY.md](SECURITY.md); [DEVELOPMENT.md](DEVELOPMENT.md#fuzzing) says how to run them.
 - **`znfst`:** `zig build torture` makes it ([test/torture/](test/torture/README.md)), an NFS and MOUNT client whose cases each cite the line or RFC section they check; it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes. `znfst --server zig-out/bin/znfsd` tests a znfsd of its own, unprivileged with `--no-portmap`; `--target` requires `--profile` (`znfsd` or `linux`, Linux's kernel nfsd). Judging znfsd, cases of open findings ([known.zig](test/torture/known.zig)) are expected failures, and one passing fails the run.
 - **Interoperability:** `interop` ([test/interop/](test/interop/README.md)), built by `zig build interop`, as root on Linux: a real `znfsd serve`, run as an unprivileged user with UID lists, in a network namespace of its own with `znfsd portmap`, driven by the kernel's NFS client (with `nolock`) and `znfst --server` and `--target`. Kernel groups skip without an NFS client, or fail with `INTEROP_REQUIRE_KERNEL=1`.
 - **CI** ([ci.yml](.github/workflows/ci.yml)): Fedora and Alpine (x86_64 and aarch64), each in a privileged container on a runner that loaded `nfs` and `nfsv3`: `zig build test`, `check`, `build`, `torture`, `znfsd --version`, and the interoperability tests with the kernel's required; macOS: `test`, `build`, `torture`, `znfsd --version`, and `znfst --server`; fuzzing as root on Fedora, ReleaseSafe, `--fuzz=100K` per push and `20M` weekly (Mondays at 05:23 UTC, stopped at 5 hours), keeping the fuzzer's inputs as an artifact on failure. Pushes and pull requests changing only docs (`*.md` but ARCHITECTURE.md, docs/reference.md, and libnfsd's guide, which tests read; `docs/`; LICENSE) skip it, and tags never do.

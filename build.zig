@@ -12,10 +12,11 @@ const check_targets = [_][]const u8{
     "x86_64-linux-gnu",
 };
 
-/// libnfsd's module, znfsd's executable, and znfst, the protocol test
-/// client, with its self-tests, for one target.
+/// libnfsd's module, bench's, znfsd's executable, and znfst, the protocol
+/// test client, with its self-tests, for one target.
 const Artifacts = struct {
     libnfsd: *std.Build.Module,
+    bench: *std.Build.Module,
     znfsd: *std.Build.Step.Compile,
     znfst: *std.Build.Step.Compile,
     /// znfst's self-tests: their root module.
@@ -29,6 +30,14 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .optimize = optimize,
         .link_libc = true,
     });
+    // `znfsd bench`: std alone (and libc's statfs and sysctlbyname on
+    // macOS), nothing of libnfsd's.
+    const bench = b.createModule(.{
+        .root_source_file = b.path("src/bench/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const znfsd = b.addExecutable(.{
         .name = "znfsd",
         .root_module = b.createModule(.{
@@ -38,6 +47,7 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .link_libc = true,
             .imports = &.{
                 .{ .name = "libnfsd", .module = libnfsd },
+                .{ .name = "bench", .module = bench },
                 .{ .name = "build_options", .module = build_options },
             },
         }),
@@ -71,7 +81,7 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .{ .name = "build_options", .module = build_options },
         },
     });
-    return .{ .libnfsd = libnfsd, .znfsd = znfsd, .znfst = znfst, .torture_tests = torture_tests };
+    return .{ .libnfsd = libnfsd, .bench = bench, .znfsd = znfsd, .znfst = znfst, .torture_tests = torture_tests };
 }
 
 /// The guest tools (tools/perf, test/interop): each a role's commands,
@@ -168,7 +178,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     const filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this (repeatable)") orelse &.{};
-    for ([_]*std.Build.Module{ main.libnfsd, main.znfsd.root_module, main.torture_tests }) |module| {
+    for ([_]*std.Build.Module{ main.libnfsd, main.bench, main.znfsd.root_module, main.torture_tests }) |module| {
         const tests = b.addTest(.{ .root_module = module, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
@@ -212,7 +222,7 @@ pub fn build(b: *std.Build) void {
     // Compiles libnfsd, znfsd, and both test binaries for every host
     // target without emitting them (`-fno-emit-bin`, as nothing asks for
     // a binary), so a break on another OS shows from this one.
-    const check_step = b.step("check", "Type-check libnfsd, znfsd, znfst, their tests, and the guest tools (interop included) for every host target");
+    const check_step = b.step("check", "Type-check libnfsd, bench, znfsd, znfst, their tests, and the guest tools (interop included) for every host target");
     for (check_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("bad check target");
         const each = artifacts(b, b.resolveTargetQuery(query), optimize, build_options);
@@ -222,7 +232,7 @@ pub fn build(b: *std.Build) void {
         const process_check = processTests(b, b.resolveTargetQuery(query), optimize, null, &.{});
         process_check.name = b.fmt("process-test-{s}", .{triple});
         check_step.dependOn(&process_check.step);
-        for ([_]*std.Build.Module{ each.libnfsd, each.znfsd.root_module, each.torture_tests }) |module| {
+        for ([_]*std.Build.Module{ each.libnfsd, each.bench, each.znfsd.root_module, each.torture_tests }) |module| {
             check_step.dependOn(&b.addTest(.{ .root_module = module, .name = b.fmt("test-{s}", .{triple}) }).step);
         }
     }

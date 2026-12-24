@@ -21,7 +21,8 @@ const Line = struct {
 const marker = "<!-- layering:";
 
 /// Reads the list from ARCHITECTURE.md's text, qualifying bare names with
-/// their line's component and `libnfsd` as `libnfsd/root`.
+/// their line's component and modules (`libnfsd`, `bench`) as
+/// `MODULE/root`.
 fn parseList(arena: std.mem.Allocator, text: []const u8) ![]const Line {
     const at = std.mem.indexOf(u8, text, marker) orelse return error.NoList;
     const open = std.mem.indexOfPos(u8, text, at, "```") orelse return error.NoList;
@@ -44,15 +45,22 @@ fn parseList(arena: std.mem.Allocator, text: []const u8) ![]const Line {
     return lines.items;
 }
 
+/// The components other components import as modules, by name.
+const modules = [_][]const u8{
+    "libnfsd",
+    "bench",
+};
+
 /// `word` as a full name, from a file of `component`.
 fn qualify(arena: std.mem.Allocator, component: []const u8, word: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, word, "libnfsd")) return "libnfsd/root";
+    for (modules) |m| if (std.mem.eql(u8, word, m)) return std.fmt.allocPrint(arena, "{s}/root", .{m});
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ component, word });
 }
 
 /// The files `source` imports, by name (`std`, `builtin`, and
 /// `build_options` aside), as
-/// `@import("FILE.zig")` and `@import("libnfsd")` name them.
+/// `@import("FILE.zig")` and `@import("libnfsd")` or `@import("bench")`
+/// name them.
 fn importsOf(arena: std.mem.Allocator, component: []const u8, source: []const u8) ![]const Name {
     var found: std.ArrayList(Name) = .empty;
     const prefix = "@import(\"";

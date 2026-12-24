@@ -8,6 +8,7 @@ const arguments = @import("arguments.zig");
 const daemon = @import("daemon.zig");
 const portmapper = @import("portmapper.zig");
 const users = @import("users.zig");
+const bench = @import("bench");
 
 const usage = cli.usage;
 const version = @import("build_options").version;
@@ -86,7 +87,28 @@ fn run(
         },
         .serve => return daemon.serve(io, gpa, arena, invocation, stderr),
         .portmap => return portmapper.run(io, gpa, arena, invocation, stderr),
+        .bench => return benchCommand(io, gpa, invocation.command.args, stdout, stderr),
     }
+}
+
+/// `bench seed DIR ...` or `bench run ROOT ...`, which open nothing of
+/// libnfsd's.
+fn benchCommand(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    const o = bench.Options.parse(args) catch |err| {
+        try cli.writeCommandError(stderr, .bench, err);
+        return 2;
+    };
+    const program = "znfsd " ++ version;
+    var why: bench.Failure = .{};
+    (switch (o.mode) {
+        .seed => bench.seed(gpa, io, o, program, &why),
+        .run => bench.run(gpa, io, o, program, stdout, &why),
+    }) catch |err| {
+        try stdout.flush();
+        try stderr.print("znfsd: bench: {s}: {s}\n", .{ why.step, bench.describe(err) });
+        return 1;
+    };
+    return 0;
 }
 
 test "failures exit 1, and usage errors 2 with the command's synopsis" {
@@ -109,6 +131,20 @@ test "failures exit 1, and usage errors 2 with the command's synopsis" {
     var failing: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
     try std.testing.expectEqual(1, try runReporting(io, std.testing.allocator, failing.allocator(), &.{ "--bind", "::1", "serve" }, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("znfsd: OutOfMemory\n", err.written());
+}
+
+test "bench: usage errors exit 2, failures 1 naming the step" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Io.Writer.Allocating = .init(arena);
+    var err: Io.Writer.Allocating = .init(arena);
+    const io = std.testing.io;
+    try std.testing.expectEqual(2, try run(io, std.testing.allocator, arena, &.{ "bench", "run" }, &out.writer, &err.writer));
+    try std.testing.expectStringStartsWith(err.written(), "znfsd: bench: arguments don't fit its synopsis\nusage: znfsd bench seed DIR");
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(1, try run(io, std.testing.allocator, arena, &.{ "bench", "run", "/nonexistent-znfsd-test" }, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("znfsd: bench: /nonexistent-znfsd-test: no such file or directory\n", err.written());
 }
 
 test "help and --version" {

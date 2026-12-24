@@ -1,6 +1,6 @@
 # znfsd reference
 
-What znfsd does, completely: its scope, protocol, identity and access, exports, file handles, portmapper, limits, files, command line, and status, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) is the guide, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
+What znfsd does, completely: its scope, protocol, identity and access, exports, file handles, portmapper, limits, files, command line, `serve`, `bench`, and status, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) is the guide, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
 
 ## Scope
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
@@ -18,6 +18,9 @@ znfsd [--bind ADDR ...]
           [--run-as USER]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
+    bench seed DIR [--mib N]                 # on the server
+    bench run ROOT [--mib N] [--block KiB]   # on a client
+              [--files N]
     help
 
 CLIENT   CIDR | *                            # an address: a /32 or /128
@@ -150,10 +153,10 @@ ID       UID | user name
 * **Limit:** over UDP, which only `znfsd portmap` serves, a source address can be forged, so what it keys by address (SET and UNSET from loopback) holds only as far as the network stops spoofing
 
 ## Files
-* **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory
+* **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory; only `bench` writes files, in the directories it's given ([bench](#bench))[^agent]
 
 ## CLI
-* **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; `serve` and `portmap` refusing root exit 2 too, without the synopsis
+* **Exit status:** 0 on success, 1 on failure (a port taken, a registration refused, a `bench` step), 2 on a usage error, which prints that command's synopsis, before any command the global options', for an unknown command the whole usage; `serve` and `portmap` refusing root exit 2 too, without the synopsis
 * **Bad values:** a `--bind` that isn't an address, an export that doesn't parse or whose path doesn't resolve, `--run-as` naming no user, or another user without root, or a user whose UID is 0, or a user name no user has exits 2 naming it, without the synopsis
 * **Stopping:** SIGINT or SIGTERM ends `serve` and `portmap`, exiting 0, `serve` once it has unregistered; SIGHUP is ignored, rather than ending the daemon as by default; no control socket, so no `stop`, no live view, and nothing to reload
 * **Limit:** `serve` and `portmap` started with SIGINT ignored, as a non-interactive shell starts a `&` job, keep it ignored, as POSIX intends for background jobs (and `nohup` for SIGHUP), so SIGINT doesn't stop them; SIGTERM does
@@ -170,6 +173,27 @@ ID       UID | user name
 * **Start:** `serve` logs each rule as resolved, its path, client, writers, readers, `setid`, and `insecure`, names beside their UIDs, so a default or a name is never a surprise
 * **Open writers:** after each rule whose client admits every host, `*` or a zero-length prefix (`0.0.0.0/0`, `::/0`), and whose writers aren't none, `serve` logs `znfsd: warning: PATH: WHO may write as a writer's UID; give its clients as CIDRs or addresses`, WHO being `every host but this one` for `*`, `every IPv4 host, this one included,` for `0.0.0.0/0`, and `every IPv6 host, this one included,` for `::/0`, as any host reaching the port can claim a UID (AUTH_SYS); `*` stays the default client, as Linux's `exportfs` exports a path given no client to every host, warning likewise
 
+## bench
+* **Purpose:** times an NFS client, through the OS's file APIs, against an export it has mounted, from any server, so a user can measure their own network and compare servers; prior art: [zsmbd's `bench`](https://github.com/idiomatic/zsmbd/blob/main/docs/reference.md#bench), whose measurements, names, units, order, bounds, exit codes, and output it keeps, so results compare across the two[^user-bench]
+* **seed DIR [--mib N]:** on the server host, makes DIR (and its parents) if missing and writes `DIR/znfsd-bench.bin`, N MiB (default 1,024) of bytes from a fixed seed, replacing it; DIR is the export's directory, so the read crosses the network instead of coming from the client's cache, which a file the client just wrote would[^user-bench]
+* **Server facts:** `seed` also writes `DIR/znfsd-bench.txt`, `NAME VALUE` lines about its host: `build` (program, version, target, and optimize mode), `os` (uname's system, release, and machine), `cpu` (model where the OS gives one, and threads), `fs` (DIR's file system type and free GiB), and `seeded-at` (UTC); a DIR in memory (tmpfs, ramfs) gets a warning on stderr, as `write-seq` wouldn't reach a disk[^user-bench]
+* **run ROOT [--mib N] [--block KiB] [--files N]:** on a client, works in `ROOT/znfsd-bench`, removing one an interrupted run left, and removes it after; defaults 1,024 MiB, 1,024 KiB, and 1,000 files[^user-bench]
+* **Bounds:** `--mib` 1 to 65,536; `--block` 4 to 16,384 KiB; `--files` 1 to 100,000; each flag at most once, and `seed` takes only `--mib`; anything else is a usage error (exit 2, with bench's synopsis); a failed step prints `znfsd: bench: STEP: WHY` and exits 1[^user-bench]
+* **Facts:** `run` first prints the export's `znfsd-bench.txt` as `server-NAME VALUE` lines (a note on stderr if it's missing), then its own host's as `client-build`, `client-os`, `client-cpu`, and `client-mount`: on Linux, the mount's type and those of its `vers`, `proto`, `rsize`, `wsize`, `nconnect`, `acregmin`, `acregmax`, `acdirmin`, `acdirmax`, `noac`, `nolock`, `local_lock`, and `sec` options that `/proc/self/mountinfo` shows (`actimeo=0` shows as the four `ac` times); on macOS, its type; no host, user, or path names, as results are shared[^user-bench]
+* **Untrusted facts:** whoever serves the export writes `znfsd-bench.txt`, so `run` reads at most 4,096 bytes and 32 lines of it, keeps only `NAME VALUE` lines whose NAME is at most 32 lowercase letters, digits, and `-`, and escapes anything in VALUE but printable ASCII (`\xNN`, `\\`)[^user-bench]
+* **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^user-bench]
+  * `write-seq` (MiB/s): N MiB written in `--block` writes, then synced
+  * `read-seq` (MiB/s): `znfsd-bench.bin` read in `--block` reads; without it, a note on stderr instead
+  * `create-small`, `stat-small` (files/s): `--files` files of 4 KiB
+  * `list-small` (entries/s): listing their directory
+  * `read-small`, `delete-small` (files/s): the same files
+  * `stat-latency-p50`, `stat-latency-p99` (us): 1,000 stats of one file
+* **No privilege:** `bench` opens nothing of libnfsd's, binds nothing, and runs no other program, so it runs as any user, root included, unlike `serve`, and `--bind` changes nothing[^agent]
+* **Repeating:** run `seed` again (or remount) before each repeat, so the client's cache, which keeps `znfsd-bench.bin` until the file changes, doesn't answer `read-seq`[^agent]
+* **Limit:** the client's attribute cache answers stats unless the export is mounted with `actimeo=0` or `noac`, so without them the stat lines measure the client, not the server (Linux 7.2: `stat-latency-p50` 1.4 µs by default, 372.5 µs with `actimeo=0`)[^user-bench]
+* **Limit:** only Linux says how the client mounted; on macOS, `client-mount` gives the type alone, and `nfsstat -m` gives the rest, as `bench` runs no other program[^agent]
+* **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the export, the kernel's nfsd included[^agent]
+
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15
 * **Deferred, supported by design:** NFS v4.0, v4.1, and v4.2 (whose locking is in the protocol); pluggable file-system backends in libnfsd, the local file system being one
@@ -177,4 +201,5 @@ ID       UID | user name
 * **Unresolved:** none
 
 [^user-review-96c6371]: The user's request (2026-12-20): fix the findings of the code review of `8072f78..96c6371`, recorded in DEVELOPMENT.md until fixed.
+[^user-bench]: The user's request, 2026-12-24: a portable benchmark copied from zsmbd's, with the same measurements, and NFS mount facts.
 [^agent]: Suggested by an agent, with no source.

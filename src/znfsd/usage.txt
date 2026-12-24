@@ -4,6 +4,9 @@ znfsd [--bind ADDR ...]
           [--run-as USER]
           [PATH[:OPTION[,OPTION ...][:CLIENT[,CLIENT ...]]] ...]
     portmap [--port PORT] [--run-as USER]    # for hosts without rpcbind
+    bench seed DIR [--mib N]                 # on the server
+    bench run ROOT [--mib N] [--block KiB]   # on a client
+              [--files N]
     help
 
 CLIENT   CIDR | *                            # an address: a /32 or /128
