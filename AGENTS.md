@@ -17,7 +17,6 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 
 * **Language:** all code in Zig 0.17+. Builds need 0.17.1 or later (CI's pin): 0.17.0's IPv6 parser refuses valid addresses (`::ffff:a00:1`), so `serve` would refuse them in `--bind` and export clients.
 * **No external library:** znfsd links only libc, so a musl build is fully static.
-* **Code blocks:** Markdown code blocks are at most 60 columns wide (a Claude desktop app bug), save those a test holds identical to the code: [docs/reference.md](docs/reference.md)'s Usage block and [ARCHITECTURE.md](ARCHITECTURE.md)'s module list.
 * **Docs:** keep [docs/reference.md](docs/reference.md), [README.md](README.md), [DEVELOPMENT.md](DEVELOPMENT.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) current with each change, and this file's map when a part moves; copy specifications to `docs/specifications/` and index them in its [README.md](docs/specifications/README.md).
 * **Local files:** scratch output (fuzzing caches, cross-built binaries, `znfst --server`'s run directories) goes in `var/` (git-ignored).
 * **Citations:** a test names the reference line (or RFC section) it checks, as `docs/reference.md, Section, Term`.
