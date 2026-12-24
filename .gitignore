@@ -9,7 +9,6 @@ _*.md
 *.egress/
 
 # Coordination among agents, local only
-.coordination/
 
 # Editors and OS
 *~

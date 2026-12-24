@@ -25,7 +25,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 
 ## Agent hazards
 
-* **Fixed ports:** on the Mac, run znfsd on its fixed ports or register with its `rpcbind` only under the `nfs-ports` lock (`.coordination/README.md`); kernel clients and root portmappers run in VMs or containers ([DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)), prepared clients saved as new layers.
+* **Fixed ports:** never run znfsd on the Mac's fixed ports or register with its `rpcbind`; kernel clients and root portmappers run in VMs or containers ([DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)), prepared clients saved as new layers.
 * **Process tests:** unprivileged, on loopback ports the OS reports free, with `--no-portmap`; never the fixed ports, nor registering with a portmapper.
 * **Root process tests:** `ZNFSD_PROCESS_ROOT=1` only in throwaway containers (CI's, and [DEVELOPMENT.md](DEVELOPMENT.md#test-tiers)'s command); never on macOS.
 
