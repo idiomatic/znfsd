@@ -125,7 +125,7 @@ ID       UID | user name
 * **Multiple instances:** each user may run a `serve` of their own on other ports; only one per host can register, as a portmapper holds one port per program, so the others run with `--no-portmap`, and Windows clients, which can't name ports, reach only the registered one (inferred)
 * **`portmap`:** portmapper v2 (RFC 1833) on UDP and TCP at each `--bind`, port 111 unless `--port`, until SIGINT or SIGTERM, exiting 0
 * **`portmap --run-as USER`:** as root, once bound, takes USER's UID, primary GID, and supplementary groups for good, keeping no capability and giving USER nothing more; without root, as `serve`'s `--run-as` without root
-* **`portmap` never serves as root:** started as root without `--run-as`, it runs as `nobody`, as `rpcbind` runs as a user of its own (`-u rpc`), exiting 2 where no user is named `nobody`; a USER whose UID is 0 exits 2, naming the argument, as root is needed only to bind, and a mapping's owner is told by its caller's port, not by the portmapper's user; started as another user, it exits 2 before binding anything if its real UID, or on Linux its saved UID, is 0, as `serve` does[^user-review-96c6371], keeping any capabilities granted, as binding port 111 without root needs `CAP_NET_BIND_SERVICE`, and it opens no file[^memory]
+* **`portmap` never serves as root:** started as root without `--run-as`, it runs as `nobody`, as `rpcbind` runs as a user of its own (`-u rpc`), exiting 2 where no user is named `nobody`; a USER whose UID is 0 exits 2, naming the argument, as root is needed only to bind, and a mapping's owner is told by its caller's port, not by the portmapper's user; started as another user, it exits 2 before binding anything if its real UID, or on Linux its saved UID, is 0, as `serve` does[^user-review-96c6371], keeping any capabilities granted, as binding port 111 without root needs `CAP_NET_BIND_SERVICE`, and it opens no file[^agent]
 * **`portmap` exits 1:** if a portmapper answers at `127.0.0.1:PORT` (probed as `serve` probes), as two would split registrations, or if a port is taken
 * **`portmap` table:** in memory; at most 1024 mappings, the last 64 the superuser's, SET past them answering false, so DUMP fits a 64 KiB record; maps itself, as `rpcbind` does
 * **`portmap` calls:** SET and UNSET only from loopback; DUMP over UDP only to loopback, as a forged source would make it an amplifier (others ask over TCP); CALLIT answers PROC_UNAVAIL, relaying no calls; TCP limited as the daemon's (below)
@@ -177,4 +177,4 @@ ID       UID | user name
 * **Unresolved:** none
 
 [^user-review-96c6371]: The user's request (2026-12-20): fix the findings of the code review of `8072f78..96c6371`, recorded in DEVELOPMENT.md until fixed.
-[^memory]: Suggested by an agent, with no source.
+[^agent]: Suggested by an agent, with no source.
