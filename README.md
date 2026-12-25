@@ -2,21 +2,15 @@
 
 [![CI](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml/badge.svg)](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml)
 
-znfsd is an NFS v3 server for Linux and macOS hosts, serving macOS, Linux, and Windows clients. It's a single process, run as one user, serving the directories named on its command line, with no config file or stored state.
+znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows clients: one process, run as one user, serving the directories on its command line, storing nothing. See also the [guide](docs/guide.md), the [reference](docs/reference.md), and [libnfsd](src/libnfsd/README.md), the server as a library.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
-> This is largely written in a pre-1.0 language: Zig 0.17.
-
-> **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
->
-> Significant portions of this code have been authored by AI.
-
-[docs/guide.md](docs/guide.md) covers services, release archives, clients in detail, and benchmarks; [docs/reference.md](docs/reference.md) specifies everything znfsd does. The server is the `libnfsd` library, which other programs can embed; see [its guide](src/libnfsd/README.md).
+> Significant portions were written by AI, in a pre-1.0 language: Zig 0.17.
 
 ## Install
 
-There's no release yet, so [build it from source](DEVELOPMENT.md#building). Once there is, download the archive for your system from the [releases page](https://github.com/idiomatic/znfsd/releases) ([which archive](docs/guide.md#install-from-a-release)), then install the program:
+There's no release yet, so [build it from source](DEVELOPMENT.md#building). Later, install your system's [release](https://github.com/idiomatic/znfsd/releases) archive ([which](docs/guide.md#install-from-a-release)):
 
 ```sh
 tar -xzf znfsd-VERSION-PLATFORM.tar.gz
@@ -26,13 +20,13 @@ sudo install znfsd-VERSION-PLATFORM/bin/znfsd \
 
 ## Walkthrough
 
-**1. Share a folder,** as yourself, for as long as the command runs:
+**1. Share a folder** as yourself, while the command runs:
 
 ```sh
 znfsd serve ~/media
 ```
 
-znfsd logs each rule as it understood it, by its canonical path, which is the one clients mount. A rule that lets every host write is followed by a warning (one line, wrapped here):
+It logs each rule by the canonical path clients mount, and warns when every host may write (wrapped here):
 
 ```
 znfsd: /Users/art/media *: writers 501 (art); readers none
@@ -41,9 +35,9 @@ znfsd: warning: /Users/art/media: every host but this
   CIDRs or addresses
 ```
 
-By default the export is yours alone: your UID writes, and no one else reads. A client's user gets in by sending your UID, so this works where you have the same UID on both machines; macOS numbers users from 501 and Linux from 1000, so otherwise list the client's UID, as [Usage](#usage) shows.
+Only your UID gets in; macOS numbers users from 501 and Linux from 1000, so list a client's differing UID as [Usage](#usage) shows.
 
-**2. Mount it** from another machine, here a Linux one, with `hal` the server. `mount` prints nothing when it succeeds:
+**2. Mount it** from Linux, `hal` the server; `mount` prints nothing on success:
 
 ```sh
 sudo mkdir -p /mnt/media
@@ -51,42 +45,34 @@ sudo mount -t nfs -o vers=3,nolock \
   hal:/Users/art/media /mnt/media
 ```
 
-**3. Use it:** `ls /mnt/media` lists the folder's files, and what you write there appears on `hal`.
+**3. Use it:** `ls /mnt/media` lists the folder; what you write appears on `hal`.
 
-**4. Stop:** unmount on the client with `sudo umount /mnt/media`, then press Ctrl-C on the server; `serve` unregisters and exits 0.
+**4. Stop:** `sudo umount /mnt/media` on the client, then Ctrl-C on the server; `serve` unregisters and exits 0.
 
 ## Usage
 
-`znfsd help` (or `--help`) prints the full usage; the [reference](docs/reference.md#usage) has the same text.
+`znfsd help` (or `--help`) prints the [usage](docs/reference.md#usage).
 
-* **One user:** znfsd reads and writes every file as the user who started it (or `--run-as USER`, started as root), whatever UID the client sends, and never as root ([reference](docs/reference.md#identity-and-access)).
-* **Exports:** each is `PATH[:OPTIONS[:CLIENTS]]`, options and clients comma-separated, clients `*` (every host but the server itself) unless given as CIDRs or addresses ([reference](docs/reference.md#exports)). Quote any argument holding `*`.
-* **UID lists:** `writers=` (default: znfsd's user) and `readers=` (default: no one besides the writers) list UIDs or user names joined by `+`, `*` for every UID, or nothing for no one.
-* **Changing exports:** stop `serve` and start it with new arguments; clients pause meanwhile and carry on without remounting ([File handles and restarts](docs/guide.md#file-handles-and-restarts)).
-* **Ports:** NFS on 2049 and mount on 20048, over TCP alone, on every address; change them with `--nfs-port`, `--mount-port`, and `--bind`.
-* **Exit status:** 0 on success, 1 on a failure such as a port already taken, and 2 on a usage error or a bad argument, such as a user name no user has.
-
-**Add a writer:** a `writers=` list replaces the default, so name yourself too (here as `art`, adding `hal`):
+* **One user:** files are accessed as znfsd's user (or `--run-as USER`, started as root), never root, whatever UID the client sends ([reference](docs/reference.md#identity-and-access)).
+* **Exports:** `PATH[:OPTIONS[:CLIENTS]]`, lists comma-separated, clients CIDRs, addresses, or `*` (default: every host but the server) ([reference](docs/reference.md#exports)); quote `*`.
+* **UID lists:** `writers=` (default: znfsd's user) and `readers=` (default: only writers) take UIDs or user names joined by `+`, `*` for all, or nothing.
+* **Changing exports:** restart `serve`; clients pause, not remount ([guide](docs/guide.md#file-handles-and-restarts)).
+* **Ports:** NFS 2049 and mount 20048, TCP only, on every address (`--nfs-port`, `--mount-port`, `--bind`).
+* **Stop:** SIGINT or SIGTERM; a script's background job ignores SIGINT.
+* **Exit status:** 0, 1 on a failure (a taken port), 2 on a bad argument (an unknown user).
 
 ```sh
+# a writers= list replaces the default, so name yourself too
 znfsd serve ~/projects:writers=art+hal
-```
-
-**Read-only for everyone:**
-
-```sh
+# read-only for everyone
 znfsd serve ~/media:"writers=,readers=*"
-```
-
-**Limit hosts:** let `art` and `hal` write, everyone on `10.0.0.0/8` read, and keep everyone else out; give several exports, or several rules for one path, at once:
-
-```sh
+# art and hal write, 10.0.0.0/8 reads, no one else; several rules at once
 znfsd serve \
   ~/projects:"writers=art+hal,readers=*:10.0.0.0/8" \
   ~/media:writers=501:10.1.0.0/16,fd00:1::/64
 ```
 
-**Mount from macOS,** with `resvport`, as znfsd takes calls only from reserved ports unless the rule is `insecure` ([Mounting](docs/guide.md#mounting) has `/net` and the sizes):
+From macOS, `resvport` is needed unless the rule is `insecure`; from Windows, set Client for NFS's anonymous UID to znfsd's user's ([Mounting](docs/guide.md#mounting)):
 
 ```sh
 sudo mount -t nfs \
@@ -94,26 +80,15 @@ sudo mount -t nfs \
   hal:/Users/art/projects /Volumes/projects
 ```
 
-**Mount from Linux:**
-
-```sh
-sudo mount -t nfs -o vers=3,nolock \
-  hal:/home/art/projects /mnt/projects
-```
-
-**Mount from Windows,** with Client for NFS installed and its anonymous UID set to znfsd's user's ([Mounting](docs/guide.md#mounting)):
-
 ```bat
 mount -o anon,nolock \\hal\home\art\projects P:
 ```
 
-**Stop:** Ctrl-C (SIGINT) or SIGTERM; `serve` unregisters from the portmapper and exits 0. Started in the background by a script, it ignores SIGINT, so use SIGTERM.
-
-**More:** [run it as a service](docs/guide.md#run-it-as-a-service), [run several instances](docs/guide.md#several-instances), [run without a portmapper](docs/guide.md#hosts-without-a-portmapper), and [measure your own network](docs/guide.md#measure-your-own-network).
+More: [services](docs/guide.md#run-it-as-a-service), [several instances](docs/guide.md#several-instances), [no portmapper](docs/guide.md#hosts-without-a-portmapper).
 
 ## What to expect
 
-`znfsd bench run` ([docs/guide.md](docs/guide.md#measure-your-own-network)) from Linux's kernel client, `vers=3,nolock`, default mount options, 2 GiB (4 GiB over loopback), at `0b0ab5d`:
+[`znfsd bench run`](docs/guide.md#measure-your-own-network) from Linux, `vers=3,nolock`, 2 GiB (4 over loopback), at `0b0ab5d` ([details](DEVELOPMENT.md#homelab-at-a1db658)):
 
 | Measurement | Into an N150, ext4, over 2.5 GbE | Into an i9-13900K, btrfs, over 2.5 GbE | i9 to itself, loopback |
 | --- | ---: | ---: | ---: |
@@ -124,19 +99,18 @@ mount -o anon,nolock \\hal\home\art\projects P:
 | Delete files (files/s) | 225.6 | 757.8 | 1,037.3 |
 | Directory listing (entries/s) | 164,672.2 | 224,085.7 | 331,341.2 |
 
-* **Network:** sequential transfers run at the link's rate (`iperf3`: 2.35 Gbit/s, about 280 MiB/s); the loopback read comes from the server's page cache.
-* **Small files:** each create and delete reaches the server's disk before its reply, as NFS requires, so the server's file system sets their pace.
-* **Stats:** the client's attribute cache answers most; mounted with `actimeo=0`, a stat takes about one network round trip.
-* **Details:** hosts, mounts, and every run in [DEVELOPMENT.md](DEVELOPMENT.md#homelab-at-a1db658).
+* **Network:** transfers run at line rate (`iperf3`: 2.35 Gbit/s, about 280 MiB/s); loopback reads hit the page cache.
+* **Small files:** creates and deletes reach disk before replying, as NFS requires, so the server's file system sets the pace.
+* **Stats:** the client's cache answers most; with `actimeo=0`, one round trip each.
 
 ## Limits
 
-* **Not for:** home directories, or any tree owned by several users: every file is served as one user's, so any writer can change or remove any file in the export, and client users can't be kept out of each other's files ([Limit](docs/reference.md#identity-and-access)).
-* **Trust:** UID lists trust the UID a client sends, so any host a rule admits can claim any UID; the host rule is the real boundary, as for every NFS v3 server using AUTH_SYS ([Limit](docs/reference.md#identity-and-access)).
-* **Reserved ports:** calls come only from ports below 1024 unless the rule is `insecure`; macOS clients need `resvport`, and on macOS any user can use reserved ports anyway ([Limit](docs/reference.md#exports)).
-* **Local locks:** there's no lock manager (NLM), so clients mount with `nolock` or `locallocks`; a lock coordinates programs on one client, not across clients.
-* **Windows:** with its default anonymous UID, every file looks read-only to Windows ([Limit](docs/reference.md#identity-and-access)); set it as [Mounting](docs/guide.md#mounting) says.
-* **Resources:** connections, buffers, and mount records are bounded per address and in all ([reference](docs/reference.md#resource-limits)); reads and writes are up to 1 MiB.
+* **Not for:** trees owned by several users, such as home directories: any writer can change any file ([Limit](docs/reference.md#identity-and-access)).
+* **Trust:** an admitted host can claim any UID; the host rule is the boundary, as for any AUTH_SYS server.
+* **Reserved ports:** required unless `insecure`, though any macOS user can use them ([Limit](docs/reference.md#exports)).
+* **Local locks:** no NLM, so mount with `nolock` or `locallocks`; locks don't span clients.
+* **Windows:** with its default anonymous UID, every file looks read-only ([Mounting](docs/guide.md#mounting)).
+* **Resources:** transfers up to 1 MiB; connections, buffers, and mounts [bounded](docs/reference.md#resource-limits).
 
 ## How it was made
 

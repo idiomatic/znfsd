@@ -1,10 +1,10 @@
 # znfsd guide
 
-Tasks beyond [README.md](../README.md)'s: installing from a release, mounting from each client, running as a service, several instances, hosts without a portmapper, restarts, and measuring a network. [reference.md](reference.md) specifies the behavior these rely on.
+Tasks beyond [README.md](../README.md)'s, as [reference.md](reference.md) specifies.
 
 ## Install from a release
 
-Each [release](https://github.com/idiomatic/znfsd/releases) will have an archive per platform, named `znfsd-VERSION-PLATFORM.tar.gz`:
+Each [release](https://github.com/idiomatic/znfsd/releases) will have `znfsd-VERSION-PLATFORM.tar.gz`, holding `bin/znfsd`, README, [license](../LICENSE), and [changelog](../CHANGELOG.md):
 
 | PLATFORM | Runs on |
 | --- | --- |
@@ -12,7 +12,7 @@ Each [release](https://github.com/idiomatic/znfsd/releases) will have an archive
 | `x86_64-linux-gnu`, `aarch64-linux-gnu` | glibc 2.34 or later, whose malloc is faster under load |
 | `x86_64-macos`, `aarch64-macos` | macOS 13 or later |
 
-Each archive holds `bin/znfsd`, the README, the [license](../LICENSE), and the [changelog](../CHANGELOG.md). Check it against the release's `SHA256SUMS`, or check its build provenance with the GitHub CLI, then install it:
+Check it against `SHA256SUMS` or its build provenance, then install:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
@@ -27,22 +27,23 @@ sudo install \
 
 ## Mounting
 
-Mount without network locks, as [README.md](../README.md#usage)'s commands do, or the first `flock` or `fcntl` lock will hang or fail. Mount an export by the path `serve` logs for it (on macOS, `/private/tmp/…`, not `/tmp/…`).
+Mount by the path `serve` logs (on macOS, `/private/tmp/…`, not `/tmp/…`), without network locks, or the first `flock` or `fcntl` lock hangs or fails.
 
-* **macOS ports:** macOS calls from reserved ports only when mounted with `resvport`, with it in `/net`'s options in `/etc/auto_master`, or with it in `/etc/nfs.conf`'s `nfs.client.mount.options`; or give the rule `insecure`, which loses nothing for macOS clients ([reference](reference.md#exports)).
-* **macOS `/net`:** the automounter mounts `/net/hal/Users/art/projects` when it's first used: in `/etc/auto_master`, uncomment the `/net` line, add `,locallocks,resvport` to its options (`-nobrowse,hidefromfinder,nosuid`), and run `sudo automount -vc`. Without `locallocks`, it fails with "RPC prog. not avail", looking for a lock manager's status monitor, which znfsd doesn't have.
-* **macOS sizes:** without `rsize` and `wsize`, macOS reads and writes 32 KiB at a time. Reads go fastest at 1 MiB. Writes past 128 KiB stall in macOS's own client against any server, as it runs out of network buffers. At 64 KiB, which znfsd advertises as its preferred write size, writes run hundreds of MiB/s. `nfsstat -m` shows the sizes in use.
-* **Linux sizes:** Linux writes 64 KiB at a time unless told otherwise. `wsize=1048576` is as fast and uses about half the server's CPU.
-* **Linux locks:** `nolock` keeps locks local (the kernel's `local_lock=all`); `local_lock=all` without it still has `mount.nfs` require `rpc.statd` running.
-* **Windows UID:** `-o anon` sends the client's anonymous UID and GID, 4294967294 unless set. Windows decides from a file's owner and mode bits whether it may write, and files show znfsd's user as owner, so with that UID it takes every file for read-only and refuses to change it, even where the rule lists 4294967294 as a writer. Set the anonymous IDs to znfsd's user's UID and GID instead (DWORDs `AnonymousUid` and `AnonymousGid` under `HKLM\SOFTWARE\Microsoft\ClientForNFS\CurrentVersion\Default`, then `nfsadmin client stop` and `start`), so `-o anon` sends that UID, which the default `writers` holds. Windows writes 1 MiB at a time.
+* **macOS ports:** macOS uses reserved ports only with `resvport` (in `mount`'s options, `/etc/auto_master`'s, or `/etc/nfs.conf`'s `nfs.client.mount.options`); or make the rule `insecure`, costing macOS clients nothing ([reference](reference.md#exports)).
+* **macOS `/net`:** to automount `/net/hal/Users/art/projects`, uncomment `/etc/auto_master`'s `/net` line, add `,locallocks,resvport` to its options, and run `sudo automount -vc`; without `locallocks`: "RPC prog. not avail".
+* **macOS sizes:** default 32 KiB; reads are fastest at `rsize=1048576`; writes stall past 128 KiB against any server, and at 64 KiB, znfsd's preference, run hundreds of MiB/s (`nfsstat -m` shows sizes).
+* **Linux sizes:** Linux writes 64 KiB by default; `wsize=1048576` is as fast at about half the server's CPU.
+* **Linux locks:** `nolock` keeps locks local (`local_lock=all`); `local_lock=all` alone still has `mount.nfs` require `rpc.statd`.
+* **Windows UID:** `-o anon` sends the anonymous UID, 4294967294 unless set, and Windows judges writability by owner and mode, so every file, owned by znfsd's user, looks read-only, even if `writers` lists 4294967294.
+* **Windows fix:** set DWORDs `AnonymousUid` and `AnonymousGid` under `HKLM\SOFTWARE\Microsoft\ClientForNFS\CurrentVersion\Default` to znfsd's user's UID and GID, then `nfsadmin client stop` and `start`. Windows writes 1 MiB at a time.
 
 ## Run it as a service
 
-znfsd has no daemon mode of its own. Let the service manager start it as the exports' owner, or as root with `--run-as`; it won't serve as root ([reference](reference.md#serve)). Each example serves as `art`.
+Start it as the exports' owner, or as root with `--run-as`; it won't serve as root ([reference](reference.md#serve)). It runs in the foreground, logs to stderr, stops on SIGTERM, and needs no privilege. Examples serve as `art`.
 
 ### systemd
 
-Save this as `/etc/systemd/system/znfsd.service`:
+`/etc/systemd/system/znfsd.service`:
 
 ```ini
 [Unit]
@@ -63,20 +64,13 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-`AmbientCapabilities=CAP_DAC_READ_SEARCH` gives znfsd only that capability, which it uses only to find files by their kernel handles (see [File handles and restarts](#file-handles-and-restarts)), holding it in reserve otherwise, so it reads no file or directory past its mode. Enable the unit with `sudo systemctl enable --now znfsd`. znfsd's log, including the rules it logs at start, is in `journalctl -u znfsd`.
+znfsd raises `CAP_DAC_READ_SEARCH` only to [find files by kernel handle](#file-handles-and-restarts), reading nothing past its mode. Run `sudo systemctl enable --now znfsd`; logs are in `journalctl -u znfsd`.
 
-Where the service manager can't set the user, start znfsd as root with `--run-as`, with this `[Service]` section instead, with no `User=`. Its registrations with `rpcbind` are then root's, which other local users can't undo, but it gives up every capability with root, `CAP_DAC_READ_SEARCH` included:
-
-```ini
-[Service]
-ExecStart=/usr/local/bin/znfsd serve --run-as art \
-  /home/art/projects:writers=art+hal:10.0.0.0/8
-Restart=on-failure
-```
+Or start it as root: drop `User=` and `AmbientCapabilities=`, and give `serve --run-as art`. Root then owns the `rpcbind` registrations, so other local users can't undo them, but every capability is dropped.
 
 ### OpenRC (Alpine)
 
-Save this as `/etc/init.d/znfsd`, mode 755. It starts znfsd as root, which then runs as `art`, and logs to syslog:
+`/etc/init.d/znfsd`, mode 755, logging to syslog:
 
 ```sh
 #!/sbin/openrc-run
@@ -93,27 +87,18 @@ depend() {
 }
 ```
 
-Or start it as `art` from the first, with only the capability that finds files by handle (optional, as in the systemd unit), with these lines in place of `command_args`:
+Or start it as `art`, with the optional handle capability: drop `--run-as art`, and add `command_user=art` and `capabilities="^cap_dac_read_search"`.
 
-```sh
-command_args="serve
-  /home/art/projects:writers=art+hal:10.0.0.0/8"
-command_user=art
-capabilities="^cap_dac_read_search"
-```
-
-Then start it, now and at boot:
+Start it now and at boot; `want rpcbind` starts `rpcbind` first, if installed ([else](#hosts-without-a-portmapper)):
 
 ```bash
 rc-update add znfsd default
 rc-service znfsd start
 ```
 
-`want rpcbind` starts Alpine's `rpcbind` first where it's installed (`apk add rpcbind`); without one, see [Hosts without a portmapper](#hosts-without-a-portmapper).
-
 ### launchd (macOS)
 
-Save this as `/Library/LaunchDaemons/com.example.znfsd.plist`, owned by root, mode 644:
+`/Library/LaunchDaemons/com.example.znfsd.plist`, owned by root, mode 644:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -139,22 +124,16 @@ Save this as `/Library/LaunchDaemons/com.example.znfsd.plist`, owned by root, mo
 </plist>
 ```
 
-Load it with:
-
 ```bash
 sudo launchctl bootstrap system \
   /Library/LaunchDaemons/com.example.znfsd.plist
 ```
 
-**Folders macOS guards:** macOS asks before a process reads `~/Documents`, `~/Desktop`, `~/Downloads`, or external volumes, and a launch daemon can't answer. Export elsewhere, or grant `znfsd` Full Disk Access in System Settings.
-
-### Other systems
-
-Start `znfsd serve` from whatever starts programs at boot, as the exports' owner, or as root with `--run-as USER`. It needs no privilege, as its ports are above 1024; it runs in the foreground, logs to stderr, and stops on SIGTERM.
+A launch daemon can't answer macOS's prompt for `~/Documents`, `~/Desktop`, `~/Downloads`, or external volumes: export elsewhere, or grant `znfsd` Full Disk Access.
 
 ## Several instances
 
-Each user may run a `serve` of their own, on ports of their own. A portmapper holds one port per program, so only one `serve` per host can register; the others run with `--no-portmap`, and their clients name the ports. Windows clients can't name ports, so they reach only the registered instance ([reference](reference.md#portmapper)).
+Only one `serve` per host can register with the portmapper; others take `--no-portmap` and ports of their own, which clients name, but Windows can't ([reference](reference.md#portmapper)):
 
 ```sh
 znfsd serve --no-portmap --nfs-port 12049 \
@@ -166,12 +145,7 @@ sudo mount -t nfs \
 
 ## Hosts without a portmapper
 
-`serve` registers with the portmapper at `127.0.0.1:111`. If none answers, it warns and serves unregistered, so clients must name the ports, as in [Several instances](#several-instances); `--no-portmap` does the same without the warning. Most hosts have one:
-
-* **macOS:** starts its `rpcbind` on demand, and znfsd wakes it.
-* **Linux:** distributions ship `rpcbind` (`systemctl start rpcbind`, or `rc-service rpcbind start` on Alpine).
-
-Where there's none, as in an Alpine container, run znfsd's own, as root, before `serve`; it drops root once its port is bound, stops on SIGTERM, and forgets registrations when it restarts, so restart `serve` after it ([reference](reference.md#portmapper)):
+`serve` registers at `127.0.0.1:111`; if nothing answers, it warns and serves [unregistered](#several-instances). macOS's `rpcbind` starts on demand; Linux's is `systemctl start rpcbind` (Alpine: `rc-service rpcbind start`). Where there's none, run znfsd's own as root before `serve`; it drops root once bound and forgets registrations on restart, so restart `serve` after it ([reference](reference.md#portmapper)):
 
 ```sh
 sudo znfsd portmap &
@@ -180,25 +154,23 @@ znfsd serve ~/media
 
 ## File handles and restarts
 
-Clients pause while znfsd is down and carry on once it's back, so restarting to change exports costs a pause, not remounting. A handle names a file by its file system and inode, not its path, so it survives renames, restarts, and reboots ([reference](reference.md#file-handles)).
+Clients pause while znfsd is down and carry on after. Handles name files by file system and inode, surviving renames, restarts, and reboots ([reference](reference.md#file-handles)).
 
-* **Linux:** finding a file renamed on the host, or after a restart, needs `CAP_DAC_READ_SEARCH`, which [the systemd unit](#systemd) grants alone; without it, handles to anything but export roots go stale, and clients look the files up again.
-* **Writes:** a client's unstable writes reach storage at its next COMMIT (on `fsync` or close); if znfsd restarts in between, clients notice and send them again ([reference](reference.md#protocol)).
+* **Linux:** finding files after a restart, or renamed on the host, needs `CAP_DAC_READ_SEARCH` ([systemd](#systemd)); without it, handles other than roots' go stale and clients look files up again.
+* **Writes:** unstable writes reach storage at the client's next COMMIT (on `fsync` or close); clients resend them if znfsd restarted in between ([reference](reference.md#protocol)).
 
 ## Measure your own network
 
-`znfsd bench` times a client against an export it has mounted, from any NFS server, with the measurements zsmbd's `bench` takes, so the two compare. This serves an empty `/var/tmp/bench` to one client user, here UID 1000 at `10.0.0.20`; use `id -u` on the client for the UID.
+`znfsd bench` times a mounted export of any NFS server, measuring as zsmbd's `bench` does ([reference](reference.md#bench)). Here client UID 1000 (`id -u`) at `10.0.0.20` uses an empty `/var/tmp/bench`.
 
-**1. Seed and serve,** on the server, as yourself:
+**1. Seed and serve** on the server; `seed` writes the file `run` reads, and the server's facts (on macOS, mount `/private/var/tmp/bench`):
 
 ```sh
 znfsd bench seed /var/tmp/bench
 znfsd serve /var/tmp/bench:writers=1000:10.0.0.20
 ```
 
-`seed` writes the file `run` reads, so the read crosses the network, and the server's facts. On a macOS server, mount `/private/var/tmp/bench`, the path `serve` logs.
-
-**2. Install znfsd on the client, mount, and run,** with `hal` the server. From Linux:
+**2. Mount and run** on a client with znfsd installed, `hal` the server. From Linux:
 
 ```sh
 mkdir -p /var/tmp/bench
@@ -206,22 +178,15 @@ sudo mount -t nfs -o vers=3,nolock \
   hal:/var/tmp/bench /var/tmp/bench
 ```
 
-From macOS, adding `insecure` to the rule's options instead of `resvport` lets a user mount without `sudo`:
+From macOS, use [README.md](../README.md#usage)'s options (or, with the rule `insecure`, mount without `sudo` and `resvport`).
 
-```sh
-mkdir -p /var/tmp/bench
-sudo mount -t nfs \
-  -o vers=3,locallocks,resvport,rsize=1048576,wsize=65536 \
-  hal:/var/tmp/bench /var/tmp/bench
-```
-
-Then, as the user the rule names:
+Then, as the rule's user:
 
 ```sh
 znfsd bench run /var/tmp/bench
 ```
 
-From a Fedora 45 VM to another on one Mac (an M2, Linux 7.2.11, 2 vCPUs each), mounted as above for Linux (one line wrapped here):
+Between two Fedora 45 VMs on an M2 (2 vCPUs each; wrapped), the client's cache answering stats; reseed before each repeat:
 
 ```
 server-build znfsd 0.0.0 aarch64-linux-musl safe
@@ -245,14 +210,4 @@ stat-latency-p50 1.4 us
 stat-latency-p99 2.1 us
 ```
 
-The client's attribute cache answered the stats, and reseeding comes before each repeat ([reference](reference.md#bench)).
-
-**3. Clean up:** unmount on the client:
-
-```sh
-sudo umount /var/tmp/bench && rmdir /var/tmp/bench
-```
-
-Then stop `serve` (Ctrl-C) and remove the export on the server: `rm -r /var/tmp/bench`.
-
-Options, output, and limits: [reference](reference.md#bench).
+**3. Clean up:** on the client, `sudo umount /var/tmp/bench && rmdir /var/tmp/bench`; on the server, stop `serve` and `rm -r /var/tmp/bench`.
