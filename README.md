@@ -111,6 +111,24 @@ mount -o anon,nolock \\hal\home\art\projects P:
 
 **More:** [run it as a service](docs/guide.md#run-it-as-a-service), [run several instances](docs/guide.md#several-instances), [run without a portmapper](docs/guide.md#hosts-without-a-portmapper), and [measure your own network](docs/guide.md#measure-your-own-network).
 
+## What to expect
+
+`znfsd bench run` ([docs/guide.md](docs/guide.md#measure-your-own-network)) from Linux's kernel client, `vers=3,nolock`, default mount options, 2 GiB (4 GiB over loopback), at `0b0ab5d`:
+
+| Measurement | Into an N150, ext4, over 2.5 GbE | Into an i9-13900K, btrfs, over 2.5 GbE | i9 to itself, loopback |
+| --- | ---: | ---: | ---: |
+| Sequential write (MiB/s) | 270.3 | 265.0 | 1,258.7 |
+| Sequential read (MiB/s) | 280.2 | 280.3 | 2,661.6 |
+| Create 4 KiB files (files/s) | 93.9 | 322.1 | 434.6 |
+| Read 4 KiB files (files/s) | 1,168.5 | 1,431.7 | 8,892.6 |
+| Delete files (files/s) | 225.6 | 757.8 | 1,037.3 |
+| Directory listing (entries/s) | 164,672.2 | 224,085.7 | 331,341.2 |
+
+* **Network:** sequential transfers run at the link's rate (`iperf3`: 2.35 Gbit/s, about 280 MiB/s); the loopback read comes from the server's page cache.
+* **Small files:** each create and delete reaches the server's disk before its reply, as NFS requires, so the server's file system sets their pace.
+* **Stats:** the client's attribute cache answers most; mounted with `actimeo=0`, a stat takes about one network round trip.
+* **Details:** hosts, mounts, and every run in [DEVELOPMENT.md](DEVELOPMENT.md#homelab-at-a1db658).
+
 ## Limits
 
 * **Not for:** home directories, or any tree owned by several users: every file is served as one user's, so any writer can change or remove any file in the export, and client users can't be kept out of each other's files ([Limit](docs/reference.md#identity-and-access)).
