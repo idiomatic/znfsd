@@ -221,7 +221,7 @@ FSINFO's values are in [docs/reference.md](docs/reference.md#protocol). `wtpref`
 
 ### Writes
 
-Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file, as Linux's kernel server does for `sync` exports, opened for writing, else, when that's refused for want of permission or as a program running (Linux's `ETXTBSY`), for reading. WRITE's wcc has no pre-op attributes, as the handle's lookup isn't atomic with the write. The write verifier changes at each start, so clients resend whatever a restart may have lost.
+Writes asked for as FILE_SYNC or DATA_SYNC reach storage (`fsync`) before the reply; UNSTABLE ones are left to COMMIT, which syncs the whole file (on Linux, after each starts its writeback with `sync_file_range`, so the disk keeps up with the network), as Linux's kernel server does for `sync` exports, opened for writing, else, when that's refused for want of permission or as a program running (Linux's `ETXTBSY`), for reading. WRITE's wcc has no pre-op attributes, as the handle's lookup isn't atomic with the write. The write verifier changes at each start, so clients resend whatever a restart may have lost.
 
 ### Directory changes and new files
 

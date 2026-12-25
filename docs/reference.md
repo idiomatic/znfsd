@@ -40,6 +40,8 @@ ID       UID | user name
 * **Link targets:** up to the host's `PATH_MAX`, READLINK and SYMLINK answering NAMETOOLONG past it
 * **Names:** decoded at any length; NAMETOOLONG past `NAME_MAX` (255); MOUNT dirpaths past MNTPATHLEN (1024) GARBAGE_ARGS
 * **Writes:** UNSTABLE ones reach storage by COMMIT, others before the reply; WRITE's wcc has no pre-op attributes, as Linux's has none
+* **Writeback:** on Linux, each UNSTABLE WRITE starts its data's writeback (`sync_file_range` with `SYNC_FILE_RANGE_WRITE`) without waiting for it, so the disk works while the network does, and COMMIT doesn't wait for gigabytes the kernel held dirty; elsewhere the kernel's own writeback; prior art: zsmbd's, its `ccfc578`[^user-writeback]
+* **Limit:** a file written and removed within the kernel's writeback delay (30 s on Linux) still reaches the disk, and a WRITE can wait while the disk's queue is full[^user-writeback]
 * **Write verifier:** the start time, so it changes at each start and clients resend UNSTABLE writes a restart may have lost (§6)
 * **Directory changes:** CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME (both directories), and LINK sync their directory before the reply ([RFC 1813](specifications/rfc1813.txt) §1.6); a failed sync answers IO
 * **New files:** a new file or directory is synced before the reply, a retransmitted EXCLUSIVE CREATE syncing its directory again (§6)
@@ -202,4 +204,5 @@ ID       UID | user name
 
 [^user-review-96c6371]: The user's request (2026-12-20): fix the findings of the code review of `8072f78..96c6371`, recorded in DEVELOPMENT.md until fixed.
 [^user-bench]: The user's request, 2026-12-24: a portable benchmark copied from zsmbd's, with the same measurements, and NFS mount facts.
+[^user-writeback]: The user's request, 2026-12-25, to optimize write speed as zsmbd had: over 2.5 GbE into an N150's ext4, `write-seq` ran 137–146 MiB/s, the kernel holding the data dirty until COMMIT (DEVELOPMENT.md, Homelab at `a1db658`).
 [^agent]: Suggested by an agent, with no source.

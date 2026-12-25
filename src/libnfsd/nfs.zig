@@ -1005,7 +1005,9 @@ const Request = struct {
         var e = try sys.openOwned(r.ctx.io, f.path, .{ .ACCMODE = .WRONLY }, f.handle.inode, &fd, &post);
         if (e == .SUCCESS) {
             e = sys.writeAt(fd, offset, data[0..n]);
-            if (e == .SUCCESS and stable != .unstable) e = sys.sync(fd);
+            if (e == .SUCCESS) {
+                if (stable == .unstable) sys.startWriteback(fd, offset, n) else e = sys.sync(fd);
+            }
             _ = sys.fstat(fd, &post);
             sys.closeFd(fd);
         }

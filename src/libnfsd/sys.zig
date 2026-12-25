@@ -326,6 +326,19 @@ pub fn sync(fd: Fd) E {
     return check(c.fsync(fd));
 }
 
+extern "c" fn sync_file_range(fd: Fd, off: i64, n: i64, flags: c_uint) c_int;
+
+/// Starts writing `len` bytes at `off` of `fd` to disk without waiting
+/// for them (Linux's `sync_file_range` with `SYNC_FILE_RANGE_WRITE`), so
+/// the disk works while the network does and a later COMMIT finds them
+/// written; elsewhere nothing. Best effort: a failure leaves the data to
+/// the kernel's own writeback.
+pub fn startWriteback(fd: Fd, off: u64, len: usize) void {
+    if (builtin.os.tag != .linux) return;
+    const sync_file_range_write = 2;
+    _ = sync_file_range(fd, @intCast(off), @intCast(len), sync_file_range_write);
+}
+
 /// Flushes the directory `dir`, opened for lookups only (`openDirSafe`),
 /// to stable storage. macOS syncs that descriptor; Linux refuses `O_PATH`
 /// (`EBADF`), so there it's opened again for reading, which needs read
@@ -1372,4 +1385,19 @@ test "lstat a directory and a missing path" {
     try testing.expectEqual(posix.S.IFDIR, attr.mode & posix.S.IFMT);
     try testing.expect(attr.ino != 0);
     try testing.expectEqual(E.NOENT, lstat("/skynet/does/not/exist", &attr));
+}
+
+test "startWriteback works on a written file, and sync follows it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fd: Fd = undefined;
+    try std.testing.expectEqual(E.SUCCESS, createIn(tmp.dir.handle, "f", 0o600, &fd));
+    defer closeFd(fd);
+    const data: [8192]u8 = @splat(0x5a);
+    try std.testing.expectEqual(E.SUCCESS, writeAt(fd, 4096, &data));
+    startWriteback(fd, 4096, data.len);
+    try std.testing.expectEqual(E.SUCCESS, sync(fd));
+    var a: Attr = undefined;
+    try std.testing.expectEqual(E.SUCCESS, fstat(fd, &a));
+    try std.testing.expectEqual(4096 + data.len, a.size);
 }
