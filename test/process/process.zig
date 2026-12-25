@@ -33,6 +33,10 @@ fn znfsdPath() []const u8 {
     return testing.environ.getPosix("ZNFSD") orelse @import("process_options").znfsd;
 }
 
+/// The README, whose walkthrough a test runs, built in so the test binary
+/// runs anywhere (as in a container).
+const readme = @embedFile("readme");
+
 /// The daemon's fixed ports, and the portmapper's, which no test may take.
 const fixed_ports = [_]u16{ 111, 2049, 20048 };
 
@@ -877,6 +881,71 @@ test "by default, an export is the daemon's own UID's alone, as its log says" {
     const line = try std.fmt.allocPrint(r.arena.allocator(), "znfsd: {s} 127.0.0.1: writers {d}", .{ r.share, own.uid });
     try testing.expect(std.mem.indexOf(u8, log, line) != null);
     try testing.expect(std.mem.indexOf(u8, log, "; readers none; insecure\n") != null);
+}
+
+/// The `n`th fenced block (0-based) after `## Walkthrough` in the README,
+/// without its fences.
+fn walkthroughBlock(text: []const u8, n: usize) ![]const u8 {
+    var at = (std.mem.indexOf(u8, text, "\n## Walkthrough\n") orelse return error.NoWalkthrough) + 1;
+    const end_at = std.mem.indexOfPos(u8, text, at, "\n## ") orelse text.len;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const open = std.mem.indexOfPos(u8, text[0..end_at], at, "\n```") orelse return error.NoBlock;
+        const start = (std.mem.indexOfScalarPos(u8, text, open + 1, '\n') orelse return error.NoBlock) + 1;
+        const close = std.mem.indexOfPos(u8, text[0..end_at], start - 1, "\n```\n") orelse return error.NoBlock;
+        if (i == n) return text[start .. close + 1];
+        at = close + 4;
+    }
+}
+
+// README.md, Walkthrough: step 1's command and the log it shows (unwrapped,
+// for a share and user of the test's own), and step 4's "Ctrl-C on the
+// server; `serve` ... exits 0". Mounting (step 2) needs a kernel client.
+test "the README's walkthrough serves and logs as it shows, and Ctrl-C ends it with exit 0" {
+    const r = try Run.init();
+    defer r.deinit();
+    const a = r.arena.allocator();
+    // Step 1: `znfsd serve FOLDER`; the README's folder becomes the share.
+    var words = std.mem.tokenizeAny(u8, try walkthroughBlock(readme, 0), " \n");
+    try testing.expectEqualStrings("znfsd", words.next() orelse "");
+    try testing.expectEqualStrings("serve", words.next() orelse "");
+    const folder = words.next() orelse return error.NoFolder;
+    try testing.expectEqual(@as(?[]const u8, null), words.next());
+    // Its log, with each wrapped line rejoined to the one before.
+    var shown: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, try walkthroughBlock(readme, 1), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "  ")) {
+            try shown.append(a, ' ');
+            try shown.appendSlice(a, std.mem.trimStart(u8, line, " "));
+        } else {
+            if (shown.items.len > 0) try shown.append(a, '\n');
+            try shown.appendSlice(a, line);
+        }
+    }
+    try shown.append(a, '\n');
+    // The README's user is `art`, UID 501, sharing `/Users/art/media`.
+    const own = try daemonCred();
+    const pw = std.c.getpwuid(own.uid) orelse return error.NoUserName;
+    const user = try std.fmt.allocPrint(a, "{d} ({s})", .{ own.uid, std.mem.span(pw.name.?) });
+    try testing.expectEqualStrings("~/media", folder);
+    var want = try std.mem.replaceOwned(u8, a, shown.items, "/Users/art/media", r.share);
+    want = try std.mem.replaceOwned(u8, a, want, "501 (art)", user);
+
+    var d = try Daemon.start(r, .{ .args = &.{r.share} });
+    defer d.deinit();
+    errdefer d.showLog();
+    try d.signal(.INT);
+    try testing.expectEqual(@as(?u8, 0), (try d.wait(10_000)).code);
+    // Its own lines, without a debug build's `debug(libnfsd)` ones.
+    var logged: std.ArrayList(u8) = .empty;
+    var got = std.mem.splitScalar(u8, try d.logText(), '\n');
+    while (got.next()) |line| if (std.mem.startsWith(u8, line, "znfsd: ")) {
+        try logged.appendSlice(a, line);
+        try logged.append(a, '\n');
+    };
+    try testing.expectEqualStrings(want, logged.items);
 }
 
 // docs/reference.md, Identity and access, User names: "an ID of digits only is a

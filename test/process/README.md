@@ -23,6 +23,7 @@ zig build process-build
 | `writers=*` and UID 0 | `writers=*` lets any UID, 0 included, create; `readers=0` lets UID 0 look up but not create, and no other UID look up |
 | the write verifier | UNSTABLE WRITE and COMMIT carry one verifier per run, another after a restart, where the root handle still works |
 | a bad export | a missing path, `rw`, and `writers=1+znfsd-no-such-user` each exit 2, naming the argument (the last, the user), without the synopsis |
+| the README's walkthrough | step 1's `serve` logs the README's sample, unwrapped, with the test's share and user; SIGINT ends it with exit 0 |
 | the defaults | the daemon's UID gets every ACCESS bit, reads, creates, writes, and commits; UIDs 1001–1003 and 0 get no bits and ACCES for LOOKUP and CREATE; the log shows `writers UID` and `readers none` |
 | a user name | `writers=nobody` lets `nobody`'s UID create and the daemon's not look up; the log shows `writers UID (nobody)` |
 | empty lists | `writers=,readers=` admits no UID, the daemon's and 0 included, to LOOKUP or CREATE, though GETATTR answers; the log shows `writers none; readers none` |

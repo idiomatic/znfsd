@@ -138,6 +138,7 @@ fn processTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .imports = &.{
                 .{ .name = "harness", .module = harness },
                 .{ .name = "process_options", .module = options.createModule() },
+                .{ .name = "readme", .module = b.createModule(.{ .root_source_file = b.path("README.md") }) },
             },
         }),
         .filters = filters,
