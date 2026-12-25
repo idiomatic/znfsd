@@ -343,10 +343,39 @@ Found by the [Performance](#performance) baseline, the first three *before `60fb
 * **`nconnect=4` doesn't scale:** run A's `nconnect=4` ran 15,000–16,000 IOPS with p99 near 32 ms, where one connection ran 18,000–26,000; in run B, 10,341 against 16,144, with the allocator's self time 21.0% against 4.8%, but a later paired run had it faster (13,244 against 7,323), and the spot check at `4c9e0fc`, on libc's malloc, 28,255 against 34,141. At `7783886`, qd1 × 16 jobs ran 27,304 and 28,480 IOPS (and 8,855, 8,500, and 13,869 under the host's load) against one connection's 29,835–32,794, where the kernel's nfsd rose from 16,189–44,725 to 38,655 and 45,032; the allocator no longer shows in the profile. Inferred: znfsd is bound by its cost per call (above), not by connections; per-address caps (128 connections, 64 MiB of buffers) are far above 4 connections × 16 jobs of 4 KiB reads.
 * **Reads on `sync` mounts:** run A read at 370–391 MiB/s with 3.9–4.7 CPU seconds, against the kernel's 829 MiB/s with 0.8; cause unknown, not profiled, not rerun at `7783886`.
 * **1 MiB WRITEs from the Mac slower than the kernel's:** 6.4 ms each at the server (median, about 13 in flight), against the kernel's nfsd's 1.2 ms, and 1 GiB at 64 KiB in 2.3–5.0 s against 1.3 s; not profiled. It made macOS's client [limit](docs/reference.md) bite harder (207 s against 56 s for 1 GiB at 1 MiB). From Linux it's disproved at `7783886`: `wsize=1048576` wrote 713 and 932 MiB/s at 1.1 CPU seconds, against the kernel's 535–717 at 1.2–1.8. One candidate holds in kind: each 64 KiB WRITE from macOS mapped, remapped, and unmapped a buffer (5,992 `mmap`, `mremap`, and `munmap` each for 5,992 `pwrite`s), the record buffer growing as bytes arrive. From the Mac at 64 KiB, 1 GiB took 2.04–3.49 s; the kernel's nfsd from the Mac, and macOS at 1 MiB (which `wtpref` steers it from), weren't rerun.
+* **Writes to an N150 at half its disk's speed:** 137–149 MiB/s over 2.5 GbE into ext4 that takes 265 MB/s locally, with znfsd at 8% CPU ([Homelab at `a1db658`](#homelab-at-a1db658)); cause unknown, not profiled, not compared with the kernel's nfsd there.
 
 ### Performance
 
 To measure a network of one's own, from any client and against any server, use `znfsd bench` ([README.md](README.md#measure-your-own-network)); the baseline here compares znfsd with the kernel's nfsd. The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
+
+#### Homelab at `a1db658`
+
+On 2026-12-24, `znfsd bench run --mib 2048` between two homelab hosts, both directions, over physical 2.5 GbE (`iperf3` 2.35 Gbit/s each way; ping 0.55–0.95 ms, average 0.85):
+
+* **nostromo:** Intel N150 (4 threads, 32 GB), Alpine, kernel 7.3.11-lts; export on ext4 (local `dd`, 2 GiB, `fsync`: 265 MB/s write, 842 MB/s read)
+* **monolith:** i9-13900K (32 threads, 64 GB), Fedora 45, kernel 7.3.10; export on btrfs with `compress=zstd:1` (random data: 433 MB/s write, bound by `/dev/urandom`; 1.4 GB/s direct read); bench writes pseudorandom data, which doesn't compress
+* **znfsd:** ReleaseSafe, x86_64-linux-musl, `--no-portmap` on 12049 and 12048, unprivileged (as `brian`; on nostromo `--run-as nobody`), the export admitting only the other host
+* **Mounts:** `vers=3,proto=tcp,nolock` with `port` and `mountport` (no rpcbind); then again with `wsize=1048576,actimeo=0`, reseeded between
+
+| Measurement | to monolith | same, 1 MiB `wsize`, `actimeo=0` | to nostromo | same, 1 MiB `wsize`, `actimeo=0` |
+| --- | ---: | ---: | ---: | ---: |
+| `write-seq` (MiB/s) | 240.9 | 236.2 | 137.3 | 145.7 |
+| `read-seq` (MiB/s) | 280.3 | 228.6 | 280.0 | 213.3 |
+| `create-small` (files/s) | 299.8 | 236.3 | 99.1 | 87.1 |
+| `stat-small` (files/s) | 29,788.9 | 753.8 | 3,514.8 | 665.1 |
+| `list-small` (entries/s) | 239,614.7 | 117,095.2 | 147,452.1 | 78,770.0 |
+| `read-small` (files/s) | 1,931.1 | 544.5 | 1,080.9 | 435.5 |
+| `delete-small` (files/s) | 817.9 | 429.7 | 227.1 | 176.5 |
+| `stat-latency-p50` (µs) | 2.8 | 775.4 | 1.8 | 1,071.7 |
+| `stat-latency-p99` (µs) | 3.2 | 1,136.1 | 2.0 | 2,009.6 |
+
+* **Reads:** at line rate (280 MiB/s) with default mounts; `actimeo=0` costs a GETATTR per access and drops them to 213–229.
+* **Stats:** with the attribute cache off, a stat takes about one network round trip (775 µs against ping's 850), so znfsd adds little; with it on, the client answers ([docs/reference.md](docs/reference.md), bench's Limit).
+* **Writes to monolith:** 236–241 MiB/s, near line rate, whatever the `wsize`.
+* **Writes to nostromo:** 137–146 MiB/s at either `wsize` (a 3 GiB `dd` with `fsync`: 149 MB/s), about half its disk's 265 MB/s, with znfsd at 8% CPU and the host 84% idle during it; cause unknown, not profiled.
+* **Small files:** creates and removes track the server's directory syncs (each change is flushed before its reply), ext4 on the N150 at about a third of btrfs on the i9.
+* **Not run:** the kernel's nfsd on either host for comparison, macOS clients, repeats beyond the two mounts.
 
 #### Baseline at `7783886`
 
