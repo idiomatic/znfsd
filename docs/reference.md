@@ -1,6 +1,6 @@
 # znfsd reference
 
-What znfsd does, completely: its scope, protocol, identity and access, exports, file handles, portmapper, limits, files, command line, `serve`, `bench`, and status, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) is the guide, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
+What znfsd does, completely: its scope, protocol, identity and access, exports, file handles, portmapper, files, command line, `serve`, `bench`, limits, and status, with exact values, decisions, and accepted weaknesses as `Limit:` lines. [README.md](../README.md) and [guide.md](guide.md) are the users' guides, with examples; [ARCHITECTURE.md](../ARCHITECTURE.md) holds the mechanisms, cited here by section (§); [SECURITY.md](../SECURITY.md) the trust boundaries; and [libnfsd's guide](../src/libnfsd/README.md) the library.
 
 ## Scope
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
@@ -35,7 +35,7 @@ ID       UID | user name
 ## Protocol
 * **READDIR and READDIRPLUS:** `NFS3ERR_TOOSMALL` when no entry fits `maxcount`; `dircount` a hint the first entry may exceed; a cookie verifier taken as sent or byte-reversed, as Windows returns it
 * **FSINFO:** `rtmax`, `rtpref`, and `wtmax` 1 MiB, `wtpref` 64 KiB, `rtmult` and `wtmult` 4096, `dtpref` 64 KiB, `maxfilesize` 2^63−1, `time_delta` 1 ns; LINK, SYMLINK, HOMOGENEOUS, and CANSETTIME
-* **Limit:** macOS clients write slowly with WRITEs past 128 KiB, against any server (their mbuf clusters run short, §6); `wtpref` keeps them at 64 KiB, and [README.md](../README.md) says to mount with `rsize=1048576,wsize=65536`
+* **Limit:** macOS clients write slowly with WRITEs past 128 KiB, against any server (their mbuf clusters run short, §6); `wtpref` keeps them at 64 KiB, and [guide.md](guide.md#mounting) says to mount with `rsize=1048576,wsize=65536`
 * **CREATE UNCHECKED of an existing file:** applies only the size, as Linux does, for writers
 * **Link targets:** up to the host's `PATH_MAX`, READLINK and SYMLINK answering NAMETOOLONG past it
 * **Names:** decoded at any length; NAMETOOLONG past `NAME_MAX` (255); MOUNT dirpaths past MNTPATHLEN (1024) GARBAGE_ARGS
@@ -69,7 +69,7 @@ ID       UID | user name
 * **Limit:** every access is one user's, so any writer can change or remove any file in the export, sticky directories included, and exports of trees owned by several users (home directories) aren't served as their owners would see them; per-user quotas and permissions between client users aren't enforced
 * **AUTH_NONE:** served as UID 65534 and GID 65534 (`nobody`), as Linux's nfsd maps it to its anonymous user, so admitted where a list holds 65534 or `*`; a non-empty body answers AUTH_BADCRED
 * **Other flavors:** MNT's reply lists AUTH_SYS alone; NFS answers other flavors (AUTH_DH, RPCSEC_GSS, unknown) AUTH_TOOWEAK, as none can be checked, and MOUNT reads no credentials
-* **Limit:** Windows' client judges access itself, from a file's owner and mode bits, and owners are shown as stored, so with its default anonymous UID (4294967294) every existing file looks read-only to it, whatever the UID lists say (seen with Windows 11); set its `AnonymousUid` and `AnonymousGid` registry values to the daemon user's UID and GID ([README.md](../README.md#mounting))
+* **Limit:** Windows' client judges access itself, from a file's owner and mode bits, and owners are shown as stored, so with its default anonymous UID (4294967294) every existing file looks read-only to it, whatever the UID lists say (seen with Windows 11); set its `AnonymousUid` and `AnonymousGid` registry values to the daemon user's UID and GID ([guide.md](guide.md#mounting))
 * **Limit:** UID lists trust AUTH_SYS, so a host the rule admits can claim a writer's UID; the host rule is the boundary, with its reserved ports (below), as for every NFS v3 server with AUTH_SYS
 
 ## Exports
@@ -141,19 +141,6 @@ ID       UID | user name
 * **Limit:** a restarted `znfsd portmap` has forgotten `serve`'s registrations, so restart `serve` after it; `rpcbind` keeps them only with `-w`
 * **Outgoing calls** (to the portmapper): from loopback when the portmapper is on it, as `serve`'s always is, so no other host's datagrams reach the client; random XIDs; replies count only from the address called; each attempt waits until one deadline (1 s for registrations, 300 ms for probes), however many stray datagrams arrive, and is sent twice
 
-## Resource limits
-* **Per address:** IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's) counts in none
-* **Per IPv6 /48:** mount records of a /48's /64s together hold at most four addresses' limits, and take from the reserve only while holding under four addresses' share of it, as one subscriber may hold a /48 (RIPE's largest end-site assignment; Hurricane Electric's free tunnels)
-* **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths by name, export roots respelled as their rules spell them; UMNT respells only a path MNT would look up for the caller's address, whatever its port, taking others by name, or if `..` takes one above `/`, only trimming trailing slashes, touching no file system[^user-review-96c6371]
-* **Mount record limits:** 256 per address and 16384 in all, the last 2048 for addresses with under 16, so a few addresses can't shut out the rest; past them, MNT of a path not yet recorded answers SERVERFAULT; ones an embedder restores exempt
-* **TCP connections:** accepted or adopted, up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
-* **TCP timeouts:** closed when a reply takes over 2 minutes to write, a record part or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle
-* **Wire bounds:** TCP records at most 1 MiB + 4 KiB (`znfsd portmap`'s 64 KiB); UDP datagrams (`znfsd portmap`'s, and an embedder's) 65535 bytes, one call at a time per socket; AUTH_SYS machine names at most 255 bytes and 16 groups, AUTH_NONE bodies empty, credentials and verifiers 400 bytes, other flavors AUTH_TOOWEAK ([SECURITY.md](../SECURITY.md))
-* **Logs:** connections' and datagrams' warnings and closings, which strangers cause before any export check, each logged at most once a second, the next counting those left out
-* **Buffer budget:** 256 MiB process-wide, 64 MiB per address; buffers grow as bytes arrive and are sized by what calls ask (§4)
-* **Limit:** many addresses can still fill the connection caps (8 at 128 each, or 8 IPv6 /64s), each idling 6 minutes, and bytes trickled under 30 s apart hold the budget, as the server layer, serving any program, can't tell admitted hosts from strangers
-* **Limit:** over UDP, which only `znfsd portmap` serves, a source address can be forged, so what it keys by address (SET and UNSET from loopback) holds only as far as the network stops spoofing
-
 ## Files
 * **Storage:** none: no config, state, lock, or socket file; mount records and handles' paths live in memory; only `bench` writes files, in the directories it's given ([bench](#bench))[^agent]
 
@@ -195,6 +182,19 @@ ID       UID | user name
 * **Limit:** the client's attribute cache answers stats unless the export is mounted with `actimeo=0` or `noac`, so without them the stat lines measure the client, not the server (Linux 7.2: `stat-latency-p50` 1.4 µs by default, 372.5 µs with `actimeo=0`)[^user-bench]
 * **Limit:** only Linux says how the client mounted; on macOS, `client-mount` gives the type alone, and `nfsstat -m` gives the rest, as `bench` runs no other program[^agent]
 * **Limit:** the `server-` lines describe the host as `seed` found it, whatever then serves the export, the kernel's nfsd included[^agent]
+
+## Resource limits
+* **Per address:** IPv6 by /64, IPv4-mapped as IPv4; an unspecified address (an adopted connection's) counts in none
+* **Per IPv6 /48:** mount records of a /48's /64s together hold at most four addresses' limits, and take from the reserve only while holding under four addresses' share of it, as one subscriber may hold a /48 (RIPE's largest end-site assignment; Hurricane Electric's free tunnels)
+* **Mount records:** in memory only, this run's, as RFC 1813 §5.2.2 lets them go stale; MNT's and UMNT's paths by name, export roots respelled as their rules spell them; UMNT respells only a path MNT would look up for the caller's address, whatever its port, taking others by name, or if `..` takes one above `/`, only trimming trailing slashes, touching no file system[^user-review-96c6371]
+* **Mount record limits:** 256 per address and 16384 in all, the last 2048 for addresses with under 16, so a few addresses can't shut out the rest; past them, MNT of a path not yet recorded answers SERVERFAULT; ones an embedder restores exempt
+* **TCP connections:** accepted or adopted, up to 1024 in all, half the descriptor limit (raised to its hard limit at start), and 128 per address; accepting backs off while descriptors run out; up to 16 calls at once per connection, replies matched by XID in any order
+* **TCP timeouts:** closed when a reply takes over 2 minutes to write, a record part or a new connection's first waits over 30 s for its next bytes, or after 6 minutes idle
+* **Wire bounds:** TCP records at most 1 MiB + 4 KiB (`znfsd portmap`'s 64 KiB); UDP datagrams (`znfsd portmap`'s, and an embedder's) 65535 bytes, one call at a time per socket; AUTH_SYS machine names at most 255 bytes and 16 groups, AUTH_NONE bodies empty, credentials and verifiers 400 bytes, other flavors AUTH_TOOWEAK ([SECURITY.md](../SECURITY.md))
+* **Logs:** connections' and datagrams' warnings and closings, which strangers cause before any export check, each logged at most once a second, the next counting those left out
+* **Buffer budget:** 256 MiB process-wide, 64 MiB per address; buffers grow as bytes arrive and are sized by what calls ask (§4)
+* **Limit:** many addresses can still fill the connection caps (8 at 128 each, or 8 IPv6 /64s), each idling 6 minutes, and bytes trickled under 30 s apart hold the budget, as the server layer, serving any program, can't tell admitted hosts from strangers
+* **Limit:** over UDP, which only `znfsd portmap` serves, a source address can be forged, so what it keys by address (SET and UNSET from loopback) holds only as far as the network stops spoofing
 
 ## Status
 * **Status:** built; results in [ARCHITECTURE.md](../ARCHITECTURE.md) §15

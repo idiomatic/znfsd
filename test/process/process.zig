@@ -1312,7 +1312,7 @@ test "root: serve refuses a real UID of 0 and capabilities but CAP_DAC_READ_SEAR
         // Refused before any rule is logged or any port bound.
         try testing.expectEqualStrings(c[1], try d.logText());
     }
-    // CAP_DAC_READ_SEARCH alone, as README's systemd unit grants it.
+    // CAP_DAC_READ_SEARCH alone, as docs/guide.md's systemd unit grants it.
     var d = try Daemon.start(r, .{ .keep = .{ .ambient = cap_dac_read_search }, .args = &.{share} });
     defer d.deinit();
     errdefer d.showLog();

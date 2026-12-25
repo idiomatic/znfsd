@@ -4,29 +4,26 @@ How to work on znfsd, for contributors and agents: building and testing, the rou
 
 Everything [docs/reference.md](docs/reference.md) specifies is built. znfsd took its present design (one daemon user, UID lists, exports on the command line, nothing stored) at `60fb088`, on 2026-12-08; results from earlier commits below are marked *before `60fb088`*, and were of a root-run server with locking.
 
-## Requirements
+## Building
 
 * **Zig:** 0.17.1 or later, as [build.zig.zon](build.zig.zon)'s `minimum_zig_version` and CI's pin say ([AGENTS.md](AGENTS.md) gives why)
 * **Host:** Linux or macOS
 * **Dependencies:** none outside the project
 
-## Routine
+Build an optimized binary:
 
-Each routine covers only what changed since the commit it last looked at; update its row each time.
+```sh
+zig build -Doptimize=ReleaseSafe
+```
 
-| Task | Scope | Last done | Commit |
-| --- | --- | --- | --- |
-| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `96c6371` |
-| Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-18 | `264fca7` |
-| Documentation audit | [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [docs/reference.md](docs/reference.md), and that file's own style | 2026-12-10 | `a911884` |
-| Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers); results in [Interoperability at `dcba740`](#interoperability-at-dcba740) | 2026-12-21 | `dcba740` |
-| Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-18 | `7783886` |
-| Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
-| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-21 | `dcba740` |
-| Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
-| libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
+The binary is `zig-out/bin/znfsd`.
 
-Crash consistency and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
+Cross-compile static Linux binaries for test machines:
+
+```sh
+zig build -Dtarget=aarch64-linux-musl \
+  -Doptimize=ReleaseSafe --prefix var/linux
+```
 
 ## Layout
 
@@ -45,7 +42,7 @@ Crash consistency and libnfsd API review last looked at a commit before `60fb088
 | [.github/](.github/workflows/ci.yml) | CI ([ci.yml](.github/workflows/ci.yml)), Zig pinned by SHA-256 ([zig.sh](.github/zig.sh)), and release archives ([dist.sh](.github/dist.sh)) |
 | [docs/specifications/](docs/specifications/README.md) | Copies of the external specifications, indexed in its [README.md](docs/specifications/README.md) |
 
-## Building and testing
+## Testing
 
 ```sh
 zig build                 # zig-out/bin/znfsd
@@ -64,13 +61,6 @@ zig fmt build.zig src test tools
 ```
 
 `zig build check` compiles libnfsd, bench, znfsd, `znfst`, their tests, the process tests, and the guest tools for `aarch64-macos`, `x86_64-macos`, and Linux with musl and glibc on `aarch64` and `x86_64`, emitting nothing, so code for another OS breaks here first; it takes under two minutes from cold caches on an M2, seconds after a change. Windows and Android aren't hosts, so it skips them.
-
-Cross-compile static Linux binaries for test machines:
-
-```sh
-zig build -Dtarget=aarch64-linux-musl \
-  -Doptimize=ReleaseSafe --prefix var/linux
-```
 
 ## Fuzzing
 
@@ -150,7 +140,7 @@ At `5200786`'s fuzz targets (`fuzz dispatch` strengthened, [Fuzzing](#fuzzing)),
 
 1. **`zig build test`**, no root: unit tests; loopback tests running libnfsd in-process on ephemeral ports against an in-project RPC client; the fuzz targets' fixed inputs; [znfst](test/torture/README.md)'s self-tests (every case against libnfsd in-process); and the [process tests](test/process/README.md).
 2. **Protocol tests:** [znfst](test/torture/README.md) against a znfsd of its own, unprivileged on loopback (`zig-out/bin/znfst --server zig-out/bin/znfsd`, adding `--slow` for the record timeout), sending what a kernel client wouldn't; `--target` with `--profile linux` judges Linux's kernel nfsd for comparison.
-3. **Unprivileged daemon with kernel clients:** `znfsd serve` on the host as yourself, by the user (agents use VMs, as [AGENTS.md](AGENTS.md) says). Every `rpcbind` tried (macOS 27.2; Alpine, Ubuntu, and Fedora) accepts registrations from non-root over loopback, and macOS's on-demand `rpcbind` starts when any user connects to `/var/run/portmap.socket`. Without a portmapper, use `--no-portmap` and mount with explicit ports ([README.md](README.md)). Clients mount with local locks (`nolock`, `locallocks`, `-o nolock`); macOS clients also with `resvport`, or their rules `insecure`.
+3. **Unprivileged daemon with kernel clients:** `znfsd serve` on the host as yourself, by the user (agents use VMs, as [AGENTS.md](AGENTS.md) says). Every `rpcbind` tried (macOS 27.2; Alpine, Ubuntu, and Fedora) accepts registrations from non-root over loopback, and macOS's on-demand `rpcbind` starts when any user connects to `/var/run/portmap.socket`. Without a portmapper, use `--no-portmap` and mount with explicit ports ([docs/guide.md](docs/guide.md#several-instances)). Clients mount with local locks (`nolock`, `locallocks`, `-o nolock`); macOS clients also with `resvport`, or their rules `insecure`.
 4. **Full stack, isolated:** znfsd in a VM or container, kernel clients in terrarium VMs ([below](#vms-and-containers)): Connectathon from Linux and macOS clients, handles across a restart, and a Windows smoke test.
 
 **CI** ([ci.yml](.github/workflows/ci.yml)) runs tiers 1 and 2 on Fedora and Alpine, x86_64 and aarch64, as root in privileged containers (the process tests' root cases included), and on macOS unprivileged; then [`interop`](test/interop/README.md) on Linux: the kernel's NFS client, with `nolock`, against an unprivileged znfsd with UID lists in a network namespace of its own with `znfsd portmap`, and znfst against both a znfsd of its own and the running server. That's the share of tier 4 one Linux machine can do; macOS and Windows clients and Connectathon stay manual.
@@ -169,7 +159,7 @@ Apple's `container` (after `container system start`) runs static `aarch64-linux-
 
 * **Reachability:** a container binds every port and is reachable from the host and every VM on `192.168.64.0/24`, but VMs' NAT addresses (`192.168.65.0/24`) couldn't reach it (as of 2026-11-25), and terrarium VMs can't reach each other on NAT. So the server runs in a VM on the named network `znfsd` (`terrarium network znfsd --subnet 192.168.213.0/24 --reserve ROLE=IP`, then `start --network znfsd:ROLE`), whose roles are `server` (.10), `fedora` (.20), `mac` (.30), and `win` (.40); the Mac is its `.1`.
 * **Addresses:** Alpine guests may get a default route via their own named-network address; delete it for internet access. A VM with only a `169.254.x` address isn't getting DHCP; give it a static address on `192.168.64.0/24` with gateway `192.168.64.1` and DNS `1.1.1.1`.
-* **Linux server:** in a Fedora 45 VM, run znfsd as a user under [README.md](README.md#systemd)'s unit (`User=perf`; a drop-in with an empty `AmbientCapabilities=` takes the capability away) or `systemd-run` (`-p User=perf`, adding `-p AmbientCapabilities=CAP_DAC_READ_SEARCH` to find files by handle), with Fedora's `rpcbind`; the server layer lacks `tcpdump` (`dnf install tcpdump`, with `nameserver 1.1.1.1` in `/etc/resolv.conf`); and read its log with `journalctl -u UNIT` (its SELinux refuses `-p StandardError=append:FILE`, the unit failing with status 222/STDERR). With `znfsd portmap` in `rpcbind`'s place (`systemctl stop rpcbind.socket rpcbind` first), query it with `rpcinfo -p 127.0.0.1`, as a bare `rpcinfo -p` tries `rpcbind`'s Unix socket and is refused.
+* **Linux server:** in a Fedora 45 VM, run znfsd as a user under [docs/guide.md](docs/guide.md#systemd)'s unit (`User=perf`; a drop-in with an empty `AmbientCapabilities=` takes the capability away) or `systemd-run` (`-p User=perf`, adding `-p AmbientCapabilities=CAP_DAC_READ_SEARCH` to find files by handle), with Fedora's `rpcbind`; the server layer lacks `tcpdump` (`dnf install tcpdump`, with `nameserver 1.1.1.1` in `/etc/resolv.conf`); and read its log with `journalctl -u UNIT` (its SELinux refuses `-p StandardError=append:FILE`, the unit failing with status 222/STDERR). With `znfsd portmap` in `rpcbind`'s place (`systemctl stop rpcbind.socket rpcbind` first), query it with `rpcinfo -p 127.0.0.1`, as a bare `rpcinfo -p` tries `rpcbind`'s Unix socket and is refused.
 * **Prepared layers:** `znfsd-fedora45-server` (an old build at `/usr/local/bin/znfsd`; install the one under test), `znfsd-fedora45-client` (`perf-client prep` and `user`, booted `selinux=0`, named `fedora`, cthon04 built in `/root/cthon04`), and `znfsd-windows11-nfs` (Client for NFS enabled). Save newly prepared clients as new layers rather than changing shared ones.
 * **Clocks:** VMs' clocks can differ by minutes (about 2,277 s between two Fedora clients on 2026-12-08).
 * **Debugging:** `tcpdump -vv` on the server shows NFS statuses and RPC failures; Debug builds log every RPC call (`debug(libnfsd)`), which shows what a client sent.
@@ -199,7 +189,7 @@ From a Linux client, hold files open (`perf-client` or `exec 3<FILE`), restart `
 ### Windows clients
 
 * **Client for NFS:** `Enable-WindowsOptionalFeature -Online -FeatureName ServicesForNFS-ClientOnly,ClientForNFS-Infrastructure -All` (Pro or better; no restart), which the `windows11` layer lacks.
-* **Mounting:** `mount -o anon,nolock`; anon sends UID and GID 4294967294 unless `AnonymousUid` and `AnonymousGid` are set ([README.md](README.md#mounting)), so list the UID it sends. Its `umount` returns before it sends UMNT, a few seconds later. `-o anon` with the default IDs leaves every file read-only to Windows (a `Limit:` in [docs/reference.md](docs/reference.md)).
+* **Mounting:** `mount -o anon,nolock`; anon sends UID and GID 4294967294 unless `AnonymousUid` and `AnonymousGid` are set ([docs/guide.md](docs/guide.md#mounting)), so list the UID it sends. Its `umount` returns before it sends UMNT, a few seconds later. `-o anon` with the default IDs leaves every file read-only to Windows (a `Limit:` in [docs/reference.md](docs/reference.md)).
 * **Registry:** `reg add HKLM\SOFTWARE\Microsoft\ClientForNFS\CurrentVersion\Default /v AnonymousUid /t REG_DWORD /d UID /f`, the same for `AnonymousGid`, then `nfsadmin client stop` and `nfsadmin client start`; `mount` with no arguments shows the `UID=` and `GID=` a mount sends.
 * **Ports:** it calls the portmapper, MOUNT, and NFS from reserved ports (`UseReservedPorts` is 1 in that key), over TCP; check with `tcpdump` on the server.
 * **Quirks:** it also tries SMB (port 445) on the server when mounting, harmlessly. `windows11-quiet`'s clock ran 8 hours ahead (inferred: Pacific time read from a UTC clock), and `znfsd-windows11-nfs`'s 8 h 38 min on 2026-12-08, so copies carry future modification times. Its connections end with resets, each logged as `tcp read: ...: ConnectionResetByPeer`, harmlessly. It writes back lazily, so changes reach the server a while after a command returns.
@@ -208,7 +198,7 @@ From a Linux client, hold files open (`perf-client` or `exec 3<FILE`), restart `
 
 On 2026-12-21, covering what changed since `4e0a2f7`: the host's own addresses left out of `*`, nested export roots kept from being made by clients, UMNT by address, the open-writers warning for zero-length prefixes, and MOUNT version 1's UMNT. Nothing failed; no findings.
 
-* **Server:** `znfsd-fedora45-server` (Fedora 45, kernel 7.2.11, 2048 MB, SELinux enforcing, .10), znfsd `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `dcba740` under [README.md](README.md#systemd)'s unit as `perf` (UID 501, the exports' owner) with `AmbientCapabilities=CAP_DAC_READ_SEARCH` (`CapEff` 0, `CapPrm` and `CapAmb` 0x4), Fedora's `rpcbind`; `hal` UID 502 on both Linux VMs; exports on its Btrfs root: `/srv/share:writers=0+perf,readers=hal:192.168.213.0/24`, nested `/srv/share/a/b:writers=0+perf:192.168.213.20`, `/srv/private` (defaults, `*`), `/srv/open:writers=perf:0.0.0.0/0`, `/srv/macins:writers=perf,insecure:192.168.213.30`, `/srv/macres:writers=perf+0:192.168.213.30`, and `/srv/win:writers=perf:192.168.213.40`
+* **Server:** `znfsd-fedora45-server` (Fedora 45, kernel 7.2.11, 2048 MB, SELinux enforcing, .10), znfsd `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `dcba740` under [docs/guide.md](docs/guide.md#systemd)'s unit as `perf` (UID 501, the exports' owner) with `AmbientCapabilities=CAP_DAC_READ_SEARCH` (`CapEff` 0, `CapPrm` and `CapAmb` 0x4), Fedora's `rpcbind`; `hal` UID 502 on both Linux VMs; exports on its Btrfs root: `/srv/share:writers=0+perf,readers=hal:192.168.213.0/24`, nested `/srv/share/a/b:writers=0+perf:192.168.213.20`, `/srv/private` (defaults, `*`), `/srv/open:writers=perf:0.0.0.0/0`, `/srv/macins:writers=perf,insecure:192.168.213.30`, `/srv/macres:writers=perf+0:192.168.213.30`, and `/srv/win:writers=perf:192.168.213.40`
 * **Start:** each rule logged with names beside UIDs; after `/srv/private`'s, `warning: /srv/private: every host but this one may write as a writer's UID; give its clients as CIDRs or addresses`, and after `/srv/open`'s, the same with `every IPv4 host, this one included,`, as [docs/reference.md](docs/reference.md)'s Open writers line gives; NFS and MOUNT versions 1–3 registered for TCP alone
 * **The host's own addresses:** on the server, `mount` of `/srv/private` (`*`) through 192.168.213.10 and through 127.0.0.1 answered "access denied by server", and of `/srv/open` (`0.0.0.0/0`) through 192.168.213.10 mounted and wrote; its `showmount -e` through 192.168.213.10 listed `/srv/share` (a CIDR holding that address) and `/srv/open`, not `/srv/private`
 * **Linux** (`znfsd-fedora45-client`, 2048 MB, .20, `selinux=0`): `vers=3,nolock` (`local_lock=all`, `rsize` 1 MiB, `wsize` 64 KiB); root and `perf` created, renamed, and linked; `hal` (a reader by name) read but couldn't write or remove; UID 4322 got "Permission denied" for `ls`, `cat`, and `touch`
@@ -228,7 +218,7 @@ On 2026-12-21, covering what changed since `4e0a2f7`: the host's own addresses l
 
 On 2026-12-14, the first run of the whole routine since `60fb088`. Its findings are settled: Windows' read-only files accepted as a `Limit:` in [docs/reference.md](docs/reference.md), and MOUNT version 1's EXPORT served for `/net` ([MOUNT versions 1 and 2](#mount-versions-1-and-2)).
 
-* **Server:** `znfsd-fedora45-server` (Fedora 45, kernel 7.2.11, 4096 MB, SELinux enforcing, .10), znfsd `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `4e0a2f7` under [README.md](README.md#systemd)'s unit as `perf` (UID 501, the exports' owner) with `AmbientCapabilities=CAP_DAC_READ_SEARCH` (`CapEff` 0, `CapPrm` and `CapAmb` 0x4), Fedora's `rpcbind`; exports on its Btrfs root: `/srv/share:writers=0+perf,readers=hal:192.168.213.0/24`, `/srv/share:writers=perf+4294967294,readers=4294967294:192.168.213.40`, `/srv/private` (defaults, `*`), `/srv/setid:writers=0+perf,setid:192.168.213.0/24`, and `/srv/macins:writers=perf,insecure:192.168.213.30`, with a tmpfs mounted at `/srv/share/mnt`
+* **Server:** `znfsd-fedora45-server` (Fedora 45, kernel 7.2.11, 4096 MB, SELinux enforcing, .10), znfsd `-Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe` at `4e0a2f7` under [docs/guide.md](docs/guide.md#systemd)'s unit as `perf` (UID 501, the exports' owner) with `AmbientCapabilities=CAP_DAC_READ_SEARCH` (`CapEff` 0, `CapPrm` and `CapAmb` 0x4), Fedora's `rpcbind`; exports on its Btrfs root: `/srv/share:writers=0+perf,readers=hal:192.168.213.0/24`, `/srv/share:writers=perf+4294967294,readers=4294967294:192.168.213.40`, `/srv/private` (defaults, `*`), `/srv/setid:writers=0+perf,setid:192.168.213.0/24`, and `/srv/macins:writers=perf,insecure:192.168.213.30`, with a tmpfs mounted at `/srv/share/mnt`
 * **Start:** each rule logged with names beside UIDs, and the open-writers warning after `/srv/private`'s; NFS and MOUNT registered for TCP alone
 * **Linux** (`znfsd-fedora45-client`, .20, `selinux=0`): `vers=3,local_lock=all` mounted from source port 788, `rsize` 1 MiB and `wsize` 64 KiB; root and `perf` wrote, `hal` (a reader by name) read but couldn't write, an unlisted UID (4322) got ACCES for everything; `/srv/private`'s defaults let only `perf` in; set-ID bits cleared (6755 to 755, a directory's 2775 to 775) and kept with `setid` (6755, 4755, 3777); MNT of `/srv/share/mnt` (the tmpfs) refused, and `ls -l` of the export shows it as `??????????` with "Permission denied"; `noresvport` refused at MNT; the server's own loopback mount of the `*` export refused
 * **Connectathon, Linux:** as root, basic (9/9), general, special, and lock with local locks (parent 49/49 with one warning, 13.1; child 64/64) passed; as `perf` with `runtests -t`, the same
@@ -236,7 +226,7 @@ On 2026-12-14, the first run of the whole routine since `60fb088`. Its findings 
 * **`interop`:** `INTEROP_REQUIRE_KERNEL=1` in the Linux client: 15 passed, 0 failed (znfst against its own server 102 passed, 1 skipped; against the running one 98 passed, 5 skipped)
 * **macOS 27.2** (`macos-27.2-quiet`, 4096 MB, .30, user UID 501): `sudo mount_nfs -o vers=3,tcp,locallocks` refused ("Permission denied"), as root too; with `resvport` it mounted, the server seeing source port 1022; as the user, the `insecure` rule mounted from 49156 (`nfsstat -m`: `noresvport`, `nomntudp`); create, `mkdir`, `cp`, `mv`, symbolic and hard links, 64 MiB `dd` (213 MB/s), `chmod`, `touch -t`, and `rm` worked; Connectathon as the user: basic 9/9, special, and lock with `locallocks` (parent 44/44 with one warning, 1.9; child 62/62 with two, 2.9 and 6.5, all at offsets near 2^63); `showmount -e` answered PROG_MISMATCH, and `showmount -3 -e` listed only the exports admitting the Mac; `/net` failed, asking MOUNT version 1's EXPORT, served since ([MOUNT versions 1 and 2](#mount-versions-1-and-2))
 * **Windows 11** (`znfsd-windows11-nfs`, 4096 MB, .40): `mount -o anon,nolock` sent UID and GID 4294967294 from reserved ports (NFS 902 and 906, MOUNT 903–988, the portmapper 906–982), over TCP; create, `mkdir`, `copy`, `ren`, `type`, `del`, and `rmdir` worked, but no existing file could be changed (a `Limit:` in [docs/reference.md](docs/reference.md)); with `AnonymousUid` and `AnonymousGid` 501, it sent 501, and appending to an existing file worked
-* **OpenRC:** Alpine 3.24.4 (`alpine-3.24.4-aarch64-cloudinit-r0`, kernel 6.18.60, 1024 MB), [README.md](README.md#openrc-alpine)'s script with `192.168.213.0/24` for the CIDR and `apk add rpcbind`: `supervise-daemon` started it, `--run-as art` left it as `art` with no capability, its registrations the superuser's, its rule logged through `logger` to syslog; the `command_user=art` variant ran as `art` with `CapAmb` and `CapPrm` 0x4 and `CapEff` 0, registrations `unknown`'s; a Linux client wrote and read as `art`'s UID under each
+* **OpenRC:** Alpine 3.24.4 (`alpine-3.24.4-aarch64-cloudinit-r0`, kernel 6.18.60, 1024 MB), [docs/guide.md](docs/guide.md#openrc-alpine)'s script with `192.168.213.0/24` for the CIDR and `apk add rpcbind`: `supervise-daemon` started it, `--run-as art` left it as `art` with no capability, its registrations the superuser's, its rule logged through `logger` to syslog; the `command_user=art` variant ran as `art` with `CapAmb` and `CapPrm` 0x4 and `CapEff` 0, registrations `unknown`'s; a Linux client wrote and read as `art`'s UID under each
 * **Server log:** nothing past the start lines but Windows' `ConnectionResetByPeer` warnings
 * **Not run:** general on macOS (no developer tools in the VM); macOS and Windows handles across a restart; the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10); an x86_64 server
 
@@ -254,7 +244,7 @@ On 2026-12-18, checking that MOUNT versions 1 and 2 serving NULL, EXPORT, and DU
 * **Unmounting:** `umount` (of `/net`'s mounts and of a plain `mount_nfs` one) asked the portmapper for MOUNT version 3, then sent UMNT in version 1, which answered PROC_UNAVAIL, so `showmount -a` kept the unmounted paths (served since)
 * **Not run:** Finder's Go ▸ Network or Connect to Server; the oldest supported macOS (15.8)
 
-## Releases
+## Releasing
 
 * **Tagging:** bump the version in [build.zig.zon](build.zig.zon) and rename [CHANGELOG.md](CHANGELOG.md)'s Unreleased section to `## X.Y.Z - YYYY-MM-DD` in the release's commit, then push a `vX.Y.Z` tag, only when the user asks for that tag.
 * **CI:** `release-check` refuses a tag that isn't the version or has no section; once every other job passes, [.github/dist.sh](.github/dist.sh) builds and smoke-tests the archives on each platform's runner, and `release` attests their provenance and publishes them, with `SHA256SUMS` and the section as notes.
@@ -270,6 +260,24 @@ How a change is checked before it merges into `main`:
 * **Docs current:** the docs [AGENTS.md](AGENTS.md)'s Docs line lists change in the same commit, [CHANGELOG.md](CHANGELOG.md)'s Unreleased section included, and a new test cites the [docs/reference.md](docs/reference.md) line or RFC section it checks.
 * **Untrusted input:** a new parser of it gets a fuzz target in [fuzz.zig](src/libnfsd/fuzz.zig) and a row in [SECURITY.md](SECURITY.md); whatever a client can grow is bounded.
 * **Routines:** a change isn't held for them; each routine in [Routine](#routine) covers what changed since the commit it last looked at, its findings going under [Open](#open).
+
+## Routine
+
+Each routine covers only what changed since the commit it last looked at; update its row each time.
+
+| Task | Scope | Last done | Commit |
+| --- | --- | --- | --- |
+| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `96c6371` |
+| Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-18 | `264fca7` |
+| Documentation audit | [README.md](README.md), [docs/guide.md](docs/guide.md), [ARCHITECTURE.md](ARCHITECTURE.md) and its figure, [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), the component guides ([libnfsd](src/libnfsd/README.md), [znfst](test/torture/README.md), [process tests](test/process/README.md), [interop](test/interop/README.md), [perf tools](tools/perf/README.md)), the [specifications' index](docs/specifications/README.md), and this file, against the code and [docs/reference.md](docs/reference.md), and that file's own style | 2026-12-10 | `a911884` |
+| Interoperability | Connectathon (`cthon04`: basic, general, and special, mounted with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart with and without `CAP_DAC_READ_SEARCH`, and [`interop`](test/interop/README.md) in a Linux VM, per [Test tiers](#test-tiers); results in [Interoperability at `dcba740`](#interoperability-at-dcba740) | 2026-12-21 | `dcba740` |
+| Performance baseline | Sequential read and write throughput (UNSTABLE writes included), metadata-heavy work (untar, `git status`, `rsync`), and latency by connection count, from Linux and macOS clients; profile the hot paths; record the numbers in [Performance](#performance) | 2026-12-18 | `7783886` |
+| Crash consistency | Crash the server's VM after each kind of reply, then check what's on disk and that held handles resolve after the restart; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
+| Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix what's found | 2026-12-21 | `dcba740` |
+| Spec traceability | Each [docs/reference.md](docs/reference.md) line to the code that implements it and a test that checks it, and behavior with no line; findings in [Traceability findings](#traceability-findings) | 2026-12-08 | `9ce5d1f` |
+| libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
+
+Crash consistency and libnfsd API review last looked at a commit before `60fb088`, so each one's next run covers the whole of the present design.
 
 ## Open
 
@@ -346,7 +354,7 @@ Found by the [Performance](#performance) baseline, the first three *before `60fb
 
 ### Performance
 
-To measure a network of one's own, from any client and against any server, use `znfsd bench` ([README.md](README.md#measure-your-own-network)); the baseline here compares znfsd with the kernel's nfsd. The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
+To measure a network of one's own, from any client and against any server, use `znfsd bench` ([docs/guide.md](docs/guide.md#measure-your-own-network)); the baseline here compares znfsd with the kernel's nfsd. The baseline at `7783886` is the first of the present design; every measurement after it is *before `60fb088`*, when znfsd ran as root, acting as each caller (run B's randread profile spent 4.5% in `prepare_creds`), with locking. [tools/perf](tools/perf/README.md) holds the tools and how to run them, its server as the export's owner.
 
 #### Homelab at `a1db658`
 
@@ -588,10 +596,10 @@ Unverified: a host power loss (the host's cache under the VM's disk); macOS and 
 
 ### Opening by handle
 
-Built, as [docs/reference.md](docs/reference.md) specifies: on Linux it needs `CAP_DAC_READ_SEARCH`, which `serve` uses when it has it (`--run-as` gives it up with root); a service manager grants it alone (systemd's `AmbientCapabilities=CAP_DAC_READ_SEARCH` with `User=`; [README.md](README.md) has the unit), and a `serve` started from a shell has none, finding files by last-known path only.
+Built, as [docs/reference.md](docs/reference.md) specifies: on Linux it needs `CAP_DAC_READ_SEARCH`, which `serve` uses when it has it (`--run-as` gives it up with root); a service manager grants it alone (systemd's `AmbientCapabilities=CAP_DAC_READ_SEARCH` with `User=`; [docs/guide.md](docs/guide.md#systemd) has the unit), and a `serve` started from a shell has none, finding files by last-known path only.
 
 * **Verified on 2026-12-21 at `dcba740`**, the same with the capability ([Interoperability at `dcba740`](#interoperability-at-dcba740)).
-* **Verified on 2026-12-14 at `4e0a2f7`**, from a Linux client in another VM, under [README.md](README.md#systemd)'s unit: a held file and a held directory resolved after a restart with the file renamed and then its directory renamed on the host, and went stale without the capability ([Interoperability at `4e0a2f7`](#interoperability-at-4e0a2f7)).
+* **Verified on 2026-12-14 at `4e0a2f7`**, from a Linux client in another VM, under [docs/guide.md](docs/guide.md#systemd)'s unit: a held file and a held directory resolved after a restart with the file renamed and then its directory renamed on the host, and went stale without the capability ([Interoperability at `4e0a2f7`](#interoperability-at-4e0a2f7)).
 * **Verified on 2026-12-08 at `9ce5d1f`**, in a Fedora 45 VM (kernel 7.2.11, 4096 MB): `serve` under `systemd-run -p User=perf -p AmbientCapabilities=CAP_DAC_READ_SEARCH` (`CapEff` 0x4, that capability alone), exporting a directory on the VM's Btrfs root, mounted over loopback with `local_lock=all`; a file held open by the client was read after `serve` stopped, the file was renamed on the host in its directory, caches were dropped, and `serve` started again; without the capability, the same read answered `Stale file handle`, as [docs/reference.md](docs/reference.md)'s `Limit:` says.
 * **Verified on 2026-12-04**, *before `60fb088`*, in a Fedora 45 VM (kernel 7.2.11, 3072 MB) as root, exporting `/srv/crash` on its Btrfs root with a Btrfs subvolume and an ext4 loop mount inside: handles from an in-process libnfsd (MNT and LOOKUP, then GETATTR from a fresh process) resolved after a restart, and after a reboot that changed Btrfs's device numbers (38 to 37, the subvolume's 70 to 66) and the loop device (7:0 to 7:1), all but a file moved to another directory before the reboot (stale, as [docs/reference.md](docs/reference.md)'s `Limit:` says); and the kernel's NFS client (`vers=3,tcp`, over loopback, `--no-portmap`) reread four held files and a held directory after two SIGKILLs and restarts of znfsd with the caches dropped, with a held file renamed on the host, then its parent directory moved, while znfsd was down.
 * **Unverified:** removable media replugged under another device name (GPT ext4 and HFS+, on Linux and macOS); Linux `hfsplus` (whether its `f_fsid` follows the device number, it supports `name_to_handle_at`, and it reports birth times); XFS's `FS_IOC_GETFSUUID` (ext4 was tried); ZFS and F2FS.
@@ -631,7 +639,7 @@ Network locks need a lock manager and a status monitor, and the monitor's state 
 
 ### A config file and commands
 
-Exports are `serve`'s arguments and nothing is stored, so there's no config file, state file, control socket, or commands to edit them live. A restart costs clients only a pause, as handles survive it ([README.md](README.md#file-handles-and-restarts)).
+Exports are `serve`'s arguments and nothing is stored, so there's no config file, state file, control socket, or commands to edit them live. A restart costs clients only a pause, as handles survive it ([docs/guide.md](docs/guide.md#file-handles-and-restarts)).
 
 ### Host-name matching
 

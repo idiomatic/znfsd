@@ -49,6 +49,7 @@ For those who ran an earlier, untagged build:
 * `*` no longer covers loopback: name `127.0.0.1` or `::1` to mount from the server itself
 * `*` no longer covers the server's other addresses either (its LAN addresses, macOS's lo0 `fe80::1`, any its interfaces have), through which its own users reached exports, from a reserved port on macOS: name the address they call from
 * Modes clients set lose set-UID and set-GID unless the rule gives `setid`
+* [README.md](README.md) holds a walkthrough and everyday use; service files, release archives, client details, several instances, hosts without a portmapper, restarts, and `bench` moved to [docs/guide.md](docs/guide.md), and building from source to [DEVELOPMENT.md](DEVELOPMENT.md#building)
 
 ### Removed
 
