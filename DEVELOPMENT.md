@@ -377,6 +377,26 @@ On 2026-12-24, `znfsd bench run --mib 2048` between two homelab hosts, both dire
 * **After writeback** (`f4ae07d`, default mounts): into nostromo `write-seq` 270.3 MiB/s (from 137.3), `create-small` 93.9, `delete-small` 225.6; into monolith 265.0 (from 240.9), `create-small` 322.1, `delete-small` 757.8; reads unchanged at 280.
 * **Not run:** the kernel's nfsd on either host for comparison, macOS clients, repeats beyond the two mounts.
 
+#### monolith to itself at `0b0ab5d`
+
+On 2026-12-25, `znfsd bench run --mib 4096` on monolith against its own znfsd over loopback (`127.0.0.1`, the export naming it, since `*` leaves the host out), as in [Homelab at `a1db658`](#homelab-at-a1db658): ReleaseSafe, unprivileged, `--no-portmap`, the export on btrfs (`compress=zstd:1`), mounted `vers=3,proto=tcp,nolock` with `port` and `mountport`, reseeded between runs. `read-seq` reads a file `seed` had just written, so from the server's page cache.
+
+| Measurement | Default mount | 1 MiB `wsize`, `actimeo=0` |
+| --- | ---: | ---: |
+| `write-seq` (MiB/s) | 1,258.7 | 1,559.1 |
+| `read-seq` (MiB/s) | 2,661.6 | 113.0 |
+| `create-small` (files/s) | 434.6 | 381.4 |
+| `stat-small` (files/s) | 410,776.5 | 3,785.8 |
+| `list-small` (entries/s) | 331,341.2 | 299,441.8 |
+| `read-small` (files/s) | 8,892.6 | 3,681.2 |
+| `delete-small` (files/s) | 1,037.3 | 886.0 |
+| `stat-latency-p50` (µs) | 1.3 | 151.4 |
+| `stat-latency-p99` (µs) | 1.4 | 312.6 |
+
+* **Writes:** 1.2–1.6 GiB/s, past the 2.5 GbE link's 280 MiB/s, so over the LAN the network bounds them.
+* **Creates and removes:** 381–435 and 886–1,037 a second, each change a btrfs commit, near the LAN run's 322 and 758, so the disk bounds them, not the network.
+* **Reads with `actimeo=0`:** 113.0 MiB/s, repeated at 117.6 (with `--mib 1024`), against 2,661.6 cached. In `mountstats`, 4,097 READs of 1 MiB took 1.6 ms each, 6.5 s in all, while 27,164 GETATTRs averaged 1.2 ms (32 s), eight times the 151 µs a lone stat takes; inferred: GETATTRs, which the client sends before each read with its attribute cache off, wait behind READ replies on the one connection. Not seen over the LAN (213–229 against 280), not traced, and `actimeo=0` isn't a mount clients use for throughput.
+
 #### Baseline at `7783886`
 
 On 2026-12-18, after TCP alone, directory syncs before replies, `CAP_DAC_READ_SEARCH` raised only around `open_by_handle_at`, arguments decoded before CREATE's, MKDIR's, SYMLINK's, MKNOD's, and RENAME's directory opens, and MOUNT versions 1 and 2 for all but MNT. Compared with the [spot check at `4c9e0fc`](#spot-check-at-4c9e0fc), the nearest run by the same tools and workloads.
