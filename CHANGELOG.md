@@ -28,7 +28,7 @@ The first release.
 * SIGINT and SIGTERM stop the daemon after it unregisters; SIGHUP is ignored; `--version`, `--help`, and exit statuses 0, 1, and 2
 * `znfsd bench seed` and `bench run`: time any NFS client against a mounted export, from any server, with zsmbd's `bench`'s measurements, printing the server's and client's build, OS, and CPU, the server's file system, and on Linux the mount's NFS options
 * libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`
-* Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, with `SHA256SUMS` and build provenance; building needs Zig 0.17.1 or later
+* Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, holding the README, guide, and reference, with `SHA256SUMS` and build provenance; building needs Zig 0.17.1 or later
 * Docs: [README.md](README.md), the [guide](docs/guide.md) with service files for systemd, OpenRC, and launchd, the [reference](docs/reference.md), and [SECURITY.md](SECURITY.md)
 * Tests: unit and loopback tests, fuzz targets for every parser of untrusted input, [`znfst`](test/torture/README.md)'s protocol cases, [process tests](test/process/README.md), and [`interop`](test/interop/README.md) with Linux's client, all in CI
 

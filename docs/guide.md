@@ -4,7 +4,7 @@ Tasks beyond [README.md](../README.md)'s, as [reference.md](reference.md) specif
 
 ## Install from a release
 
-Each [release](https://github.com/idiomatic/znfsd/releases) will have `znfsd-VERSION-PLATFORM.tar.gz`, holding `bin/znfsd`, README, [license](../LICENSE), and [changelog](../CHANGELOG.md):
+Each [release](https://github.com/idiomatic/znfsd/releases) will have `znfsd-VERSION-PLATFORM.tar.gz`, holding `bin/znfsd`, README, [license](../LICENSE), [changelog](../CHANGELOG.md), this guide, and the [reference](reference.md):
 
 | PLATFORM | Runs on |
 | --- | --- |
