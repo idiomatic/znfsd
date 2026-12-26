@@ -10,7 +10,7 @@ znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows
 
 ## Install
 
-There's no release yet, so [build it from source](https://github.com/idiomatic/znfsd/blob/main/DEVELOPMENT.md#building). Later, install your system's [release](https://github.com/idiomatic/znfsd/releases) archive ([which](docs/guide.md#install-from-a-release)):
+Install your system's [release](https://github.com/idiomatic/znfsd/releases) archive ([which](docs/guide.md#install-from-a-release)), or [build it from source](https://github.com/idiomatic/znfsd/blob/main/DEVELOPMENT.md#building):
 
 ```sh
 tar -xzf znfsd-VERSION-PLATFORM.tar.gz

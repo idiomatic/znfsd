@@ -388,7 +388,7 @@ From the audit of `e972cdf..9ff5816` (2026-12-26); no doc disagrees with the cod
 * **Fixed: links out of the archive:** release archives hold README, the guide, and the reference, which link files they don't hold.
 * **Those links:** [README.md](README.md) links [DEVELOPMENT.md](DEVELOPMENT.md) and libnfsd's guide; [docs/reference.md](docs/reference.md) ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md, libnfsd's guide, `usage.txt`, and two RFCs.
 * **Settled:** README.md's links now go to GitHub; the reference's are a `Limit:` under its Scope.
-* **Open, at the release:** [README.md:13](README.md:13) ("There's no release yet") and [docs/guide.md:7](docs/guide.md:7) ("will have") turn false at the tag; reword them in the release's commit.
+* **Fixed, at the release:** [README.md](README.md) ("There's no release yet") and [docs/guide.md](docs/guide.md) ("will have"), false once released, now speak of releases as present.
 * **Left alone:** [AGENTS.md](AGENTS.md)'s three bullets over the style check's length, long by their links; the **Shared host** one is the user's confirmed wording.
 
 From the audit at `e972cdf` (2026-12-25); no doc disagrees with the code over intended behavior.

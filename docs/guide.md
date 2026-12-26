@@ -4,7 +4,7 @@ Tasks beyond [README.md](../README.md)'s, as [reference.md](reference.md) specif
 
 ## Install from a release
 
-Each [release](https://github.com/idiomatic/znfsd/releases) will have `znfsd-VERSION-PLATFORM.tar.gz`, holding `bin/znfsd`, README, [license](../LICENSE), [changelog](../CHANGELOG.md), this guide, and the [reference](reference.md):
+Each [release](https://github.com/idiomatic/znfsd/releases) has `znfsd-VERSION-PLATFORM.tar.gz`, holding `bin/znfsd`, README, [license](../LICENSE), [changelog](../CHANGELOG.md), this guide, and the [reference](reference.md):
 
 | PLATFORM | Runs on |
 | --- | --- |
@@ -189,12 +189,12 @@ znfsd bench run /var/tmp/bench
 Between two Fedora 45 VMs on an M2 (2 vCPUs each; wrapped), the client's cache answering stats; reseed before each repeat:
 
 ```
-server-build znfsd 0.0.0 aarch64-linux-musl safe
+server-build znfsd 0.1.0 aarch64-linux-musl safe
 server-os Linux 7.2.11-300.fc45.aarch64 aarch64
 server-cpu 2 threads
 server-fs btrfs, 2.5 GiB free
 server-seeded-at 2026-12-24T21:33:03Z
-client-build znfsd 0.0.0 aarch64-linux-musl safe
+client-build znfsd 0.1.0 aarch64-linux-musl safe
 client-os Linux 7.2.11-300.fc45.aarch64 aarch64
 client-cpu 2 threads
 client-mount nfs vers=3 proto=tcp rsize=1048576
