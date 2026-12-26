@@ -94,13 +94,15 @@ fn toosmallLongName(t: *T) !void {
     const d = try t.scratch();
     _ = try d.file(&@as([255]u8, @splat('n')), "");
     const zero: [8]u8 = @splat(0);
-    // Past `.` and `..`, the one entry left can't fit 300 bytes.
+    // Resumed just before the long entry, wherever the file system puts
+    // it among `.` and `..`, the next entry can't fit 300 bytes.
     const first = try d.n.readdir(d.fh, 0, zero, 4096);
     try t.expectStatus(.ok, first.status);
     var after: u64 = 0;
-    for (first.entries) |e| if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) {
-        after = @max(after, e.cookie);
-    };
+    for (first.entries) |e| {
+        if (e.name.len == 255) break;
+        after = e.cookie;
+    } else return t.fail("READDIR didn't list the long name", .{});
     try t.expectStatus(.toosmall, (try d.n.readdir(d.fh, after, first.verf, 300)).status);
 }
 

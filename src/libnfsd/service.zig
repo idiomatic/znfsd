@@ -268,12 +268,23 @@ fn listen(io: Io, bind: net.IpAddress, port: u16, programs: []const server.Progr
     var address = bind;
     address.setPort(port);
     const ip6_only: ?bool = if (isAny6(address)) false else null;
-    const udp = address.bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = ip6_only }) catch |err| return inUse(err, name, address, diag);
-    errdefer udp.close(io);
-    // With an ephemeral port, TCP takes the port UDP got.
-    address.setPort(udp.address.getPort());
-    const tcp = address.listen(io, .{ .reuse_address = true }) catch |err| return inUse(err, name, address, diag);
-    return .{ .udp = udp, .tcp = tcp, .programs = programs, .port = udp.address.getPort() };
+    // With an ephemeral port, UDP takes the port TCP got, TCP first as
+    // its ports are the busier; if UDP's is taken, another try.
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        var tcp = address.listen(io, .{ .reuse_address = true }) catch |err| return inUse(err, name, address, diag);
+        errdefer tcp.deinit(io);
+        var at = address;
+        at.setPort(tcp.socket.address.getPort());
+        const udp = at.bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = ip6_only }) catch |err| {
+            if (port == 0 and err == error.AddressInUse and tries < 16) {
+                tcp.deinit(io);
+                continue;
+            }
+            return inUse(err, name, at, diag);
+        };
+        return .{ .udp = udp, .tcp = tcp, .programs = programs, .port = at.getPort() };
+    }
 }
 
 /// Listens over TCP alone, as NFS and MOUNT do: over UDP, a forged source
