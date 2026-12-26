@@ -41,7 +41,7 @@ Each is a decision in [docs/reference.md](docs/reference.md), left out to keep t
 
 ## 3. Source layout
 
-Outside `src/`: [test/torture/](test/torture/README.md) (`znfst`), [test/process/](test/process/README.md), [test/interop/](test/interop/README.md), [tools/perf/](tools/perf/README.md) with [tools/guest.zig](tools/guest.zig) (guest tools), [.github/](.github/workflows/ci.yml) (CI and release archives), and [docs/](docs/reference.md) (the reference, the [guide](docs/guide.md), and [specifications](docs/specifications/README.md)).
+Outside `src/`: [test/torture/](test/torture/README.md) (`znfst`), [test/process/](test/process/README.md), [test/interop/](test/interop/README.md), [tools/perf/](tools/perf/README.md) and [tools/crash/](tools/crash/README.md) with [tools/guest.zig](tools/guest.zig) (guest tools), [.github/](.github/workflows/ci.yml) (CI and release archives), and [docs/](docs/reference.md) (the reference, the [guide](docs/guide.md), and [specifications](docs/specifications/README.md)).
 
 ```
 build.zig            build, test, check, torture steps
@@ -291,7 +291,8 @@ A handle resolves within its export and on its root's file system (§5), in thre
 3. **The kernel:** on Linux, `open_by_handle_at` (`O_PATH`) with the handle `name_to_handle_at` took, if it fit, through the export root opened per lookup and never held, so it can unmount, then the descriptor's path in `/proc/self/fd`; on macOS, `fsgetpath` with the volume's `f_fsid` and the inode.
 
 - **The kernel's path:** respelled at export roots (§5), as the kernel spells names as the disk does; it must lie in the handle's export, not be deleted, and stat as the handle's file, and becomes the last-known path.
-- **Root file systems:** each export root's device and mount, as last statted, are kept beside the path cache and read under its lock, so a file found on them costs no stat of the root; one not on them restats the root (which may have had a mount laid over it) and keeps what it finds, at most 4096 roots.
+- **Root file systems:** each export root's device and mount, as last statted, are kept beside the path cache (at most 4096 roots) and read under its lock, so a file found on them costs no stat of the root.
+- **A mount laid over a root:** a file not on the kept device and mount restats the root, keeping what it finds.
 - **Path cache:** recorded or used paths go in the newer of two generations (65536 paths and 16 MiB each), and when it fills, the older is dropped; a rename lengthening paths drops those that would overfill theirs, walking both generations under the cache's lock.
 - **Counting:** each path is counted out as it's removed, so the count is what's held even when an allocation fails partway; RENAME updates the cache best-effort, so a done rename still syncs and answers by its own result.
 - **Connectable handles:** used where the kernel offers them (`AT_HANDLE_CONNECTABLE`, Linux 6.13+), encoding the directory, as a plain handle to a file the kernel no longer caches opens with no path to check.
@@ -404,7 +405,7 @@ Hosts are macOS and Linux on x86_64 and aarch64; Windows and Android aren't.
 - **Runtime:** znfsd runs on `std.Io.Threaded`, with `std.heap.c_allocator`, but Debug builds' leak-checking one; switching `Io` touches only znfsd's `main`.
 - **Version:** from [build.zig.zon](build.zig.zon) alone, passed as `build_options.version`; a release tag fails unless it matches and [CHANGELOG.md](CHANGELOG.md) has its section.
 - **`znfst` apart:** it sees libnfsd only through [wire.zig](src/libnfsd/wire.zig) (XDR and RPC), as [build.zig](build.zig) gives it no other module, so it can't share the server's mistakes; open findings' cases ([known.zig](test/torture/known.zig)) must fail.
-- **Guest tools:** what runs in a test VM is a static Zig binary built on the host, not a script ([perf](tools/perf/README.md), [interop](test/interop/README.md)), sharing only [guest.zig](tools/guest.zig).
+- **Guest tools:** what runs in a test VM is a static Zig binary built on the host, not a script ([perf](tools/perf/README.md), [crash](tools/crash/README.md), [interop](test/interop/README.md)), sharing only [guest.zig](tools/guest.zig).
 - **Fuzzing:** every parser of untrusted input has a target in [fuzz.zig](src/libnfsd/fuzz.zig), but bench's, in [root.zig](src/bench/root.zig), each listed in [SECURITY.md](SECURITY.md).
 - **CI:** skips changes to docs alone, but this file, [docs/reference.md](docs/reference.md), and [libnfsd's guide](src/libnfsd/README.md), which tests read; tags never skip.
 - **Supply chain:** actions by commit, images by digest, Zig by SHA-256 ([.github/zig.sh](.github/zig.sh)), minisign-checked when pinned; the token read-only outside the release job, and kept by no checkout (`persist-credentials: false`).

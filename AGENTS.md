@@ -9,7 +9,7 @@ NFS v3 server daemon with few options and sensible defaults: run as one user, ex
 * **Build, tests, CI, and releases:** [ARCHITECTURE.md](ARCHITECTURE.md) §14 (Rules, then How); commands and test tiers in [DEVELOPMENT.md](DEVELOPMENT.md).
 * **Trust boundaries, secrets, and parsers of untrusted input:** [SECURITY.md](SECURITY.md).
 * **The library:** [libnfsd's guide](src/libnfsd/README.md), whose Contract section is binding.
-* **Test suites:** [znfst](test/torture/README.md), whose cases cite the reference line or RFC section they check; [process tests](test/process/README.md); [interoperability tests](test/interop/README.md); [performance tools](tools/perf/README.md).
+* **Test suites:** [znfst](test/torture/README.md), whose cases cite the reference line or RFC section they check; [process tests](test/process/README.md); [interoperability tests](test/interop/README.md); [performance tools](tools/perf/README.md); [crash-consistency tool](tools/crash/README.md).
 * **Users' guides:** [README.md](README.md), and [docs/guide.md](docs/guide.md) for services, release archives, clients in detail, several instances, the portmapper, restarts, and `bench`.
 * **Plans, findings, and test results:** [DEVELOPMENT.md](DEVELOPMENT.md).
 

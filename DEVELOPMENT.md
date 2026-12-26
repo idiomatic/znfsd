@@ -158,7 +158,7 @@ Each routine covers only what changed since its commit; update its row each time
 | Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-25 | `e972cdf` |
 | Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `dcba740`](#interoperability-at-dcba740)) | 2026-12-21 | `dcba740` |
 | Performance baseline | Sequential throughput (UNSTABLE writes included), metadata-heavy work, and latency by connection count, from Linux and macOS clients, against the kernel's nfsd; profile the hot paths ([Performance](#performance)) | 2026-12-18 | `7783886` |
-| Crash consistency | Crash the server's VM after each kind of reply, then check the disk and held handles; needs its tool first ([Crash consistency](#crash-consistency)) | 2026-12-04 | `84486ca` |
+| Crash consistency | Crash the server's VM after each kind of reply, then check the disk and held handles, with [tools/crash](tools/crash/README.md) ([at `62858c8`](#crash-consistency-at-62858c8)) | 2026-12-26 | `62858c8` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix ([Campaign at `dcba740`](#campaign-at-dcba740)) | 2026-12-21 | `dcba740` |
 | Spec traceability | Each [docs/reference.md](docs/reference.md) line to its code and a test, and behavior with no line ([Traceability findings](#traceability-findings)) | 2026-12-08 | `9ce5d1f` |
 | libnfsd API review | The public surface embedders use (Humboldt first): minimal, consistent, documented, and stable | 2026-12-08 | `a25c3fc` |
@@ -208,6 +208,20 @@ On 2026-12-21, libnfsd and znfsd at `dcba740`, `fuzz dispatch` strengthened firs
 * **Unchecked, rules:** whether a lookup outside admitting exports is refused by the most specific rule (the check, like `mayHold`, takes any rule covering the caller).
 * **Earlier:** at `53b412e` (2026-12-14), nothing in libnfsd failed (`fuzz dispatch` 0.91M inputs a system, 22.5% and 21.5%); planted bugs in source ports, writers' class, nested rules, and set-ID bits were caught.
 * **Earlier, before `60fb088`:** at `63c84d0` (2026-12-08) nothing failed; forged handles, with the export checks removed, were caught within 30,000 inputs.
+
+### Crash consistency at `62858c8`
+
+On 2026-12-26, [tools/crash](tools/crash/README.md) as its README says: znfsd ReleaseSafe `aarch64-linux-musl` as `perf`, Fedora 45 (kernel 7.2.11, SELinux enforcing) in a 2048 MB VM, exports on btrfs (the root) and on ext4 and XFS loop files; each run `make` on all three, then the VM crashed by `sysrq-trigger`.
+
+| Run | btrfs | ext4 | XFS |
+| --- | --- | --- | --- |
+| with `CAP_DAC_READ_SEARCH` | all 12 kinds of change, 700 of 700 held files' data, 711 of 711 handles | same | same |
+| without it (`--stale-handles`) | all 12 kinds of change, 700 of 700 held files' data, 0 of 711 handles, then 711 once looked up | same | same |
+
+* **Control:** the 8 MiB file written unsynced just before each crash was gone after it, so the crash dropped dirty data.
+* **Result:** nothing a reply promised was lost; without the capability, handles staled as the reference's Limit says, until looked up again.
+* **Earlier:** at `84486ca` (2026-12-04), *before `60fb088`*, with tools since removed: all changes survived but SETATTR (since synced), and Btrfs's new device number staled handles (since IDs from UUIDs); at `4c9e0fc`, 700 held files all held.
+* **Unverified:** a host power loss; macOS and Windows clients; x86_64.
 
 ### Performance
 
@@ -378,9 +392,11 @@ From the [Performance](#performance) baseline, rechecked at `7783886` unless mar
 * **Small calls slower than the kernel's over the LAN:** on the N150, a stat round trip 300–460 µs longer, small reads and stats at 55–61% of its rate ([at `3f9d97d`](#kernel-nfsd-on-nostromo-at-3f9d97d)).
 * **CPU per small call about twice the kernel's:** 4 KiB random READs (qd16) cost 41–54 µs of server CPU against the kernel's 21–23; stat 396–412 µs against 333–360, lookup 264–278 against 229–233.
 * **Per READ** (`strace -c` over 26,067): 3 `openat2`, 3 `statx`, 3 `close`, and 7.5 `futex` (36,330 of 194,899 EAGAIN); in `perf record`, `futex` 23.4% with callees (`futex_wake` 19.3%), `openat2` 10.4%, `statx` 4.1%, `close` 3.1%.
-* **The nine calls:** three were [`onFileSystemOf`](src/libnfsd/files.zig:334) statting the export root through its parent (added at `8b19371`), now only when a file isn't on the root's file system as last statted (**Root IDs kept**, below); three [`isHandles`](src/libnfsd/files.zig:214) checking the cached path, three the file's own open.
+* **The nine calls:** three [`isHandles`](src/libnfsd/files.zig:214) checking the cached path, three the file's own open, and three were [`onFileSystemOf`](src/libnfsd/files.zig:334) statting the export root (added at `8b19371`).
+* **Root stat:** now only when a file isn't on the root's file system as last statted (**Root IDs kept**, below).
 * **Futex, inferred:** each call's hand-off to a task ([server.zig:847](src/libnfsd/server.zig:847)), its slot's semaphore, and the write lock; static musl frames don't unwind in `perf`.
-* **Root IDs kept** (2026-12-26): over nostromo's `actimeo=0` bench, three alternating pairs, server CPU 13.1–14.3 s before and 11.8–13.0 after (about 9% less); `stat-small` 502–508 to 542–577 files/s; `stat-latency-p50` 1,111–1,337 to 1,049–1,144 µs; reads and writes unchanged within noise.
+* **Root IDs kept** (2026-12-26): over nostromo's `actimeo=0` bench, three alternating pairs, server CPU fell from 13.1–14.3 s to 11.8–13.0 (about 9%).
+* **Root IDs kept, by measurement:** `stat-small` 502–508 to 542–577 files/s; `stat-latency-p50` 1,111–1,337 to 1,049–1,144 µs; reads and writes unchanged within noise.
 * **Candidates** (gains inferred): cache open descriptors by handle (about 10%); answer on the reading task when nothing else is in flight (up to 15–20%).
 * **Reply buffers allocated per call:** musl maps blocks past about 128 KiB afresh, so each 1 MiB READ faults its pages in; in-process, reuse halved CPU per GiB (0.22 to 0.12 s).
 * **Why not yet:** a buffer kept by an idle slot either escapes the budget (16 slots × 1024 connections × 1 MiB) or holds budget no call frees; it needs a cache the pool reclaims from. Over the network the gain is likely small (inferred).
@@ -391,15 +407,6 @@ From the [Performance](#performance) baseline, rechecked at `7783886` unless mar
 * **macOS at 64 KiB:** each WRITE mapped, remapped, and unmapped a buffer, the record buffer growing as bytes arrive; 1 GiB took 2.04–3.49 s. The kernel's nfsd from the Mac wasn't rerun.
 
 ## Next
-
-### Crash consistency
-
-A server crash must lose nothing a reply promised (directory changes, new files, SETATTR, FILE_SYNC writes, COMMITted data), and held handles must resolve after the restart.
-
-* **Tool to build:** Zig guest tools in `tools/`, as [tools/perf](tools/perf/README.md)'s: a client making each kind of change (CREATE in each mode, MKDIR, SYMLINK, RENAME, REMOVE, LINK, SETATTR, FILE_SYNC, UNSTABLE then COMMIT), holding descriptors, and recording each reply.
-* **Crash:** with a file written on the server and never synced as a control, `echo b > /proc/sysrq-trigger` right after the last reply; then check each change and reread the held descriptors, as an unprivileged `serve` with and without `CAP_DAC_READ_SEARCH`.
-* **Audit at `84486ca`:** *before `60fb088`*, with tools since removed: all changes survived a VM crash but SETATTR (now synced), and Btrfs's new device number staled handles (now IDs from UUIDs); rerun at `4c9e0fc` with 700 held files, all held.
-* **Unverified:** a host power loss; macOS and Windows clients; ext4 or XFS under a VM crash; an unprivileged `serve`.
 
 ### Portmapper peer credentials
 

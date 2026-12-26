@@ -87,12 +87,13 @@ fn artifacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 /// The guest tools (tools/perf, test/interop): each a role's commands,
 /// run as root in Linux VMs and containers, sharing tools/guest.zig.
 /// `set` is the build step that installs it.
-const GuestSet = enum { perf, interop };
+const GuestSet = enum { perf, interop, crash };
 
 const guest_tools = [_]struct { name: []const u8, path: []const u8, set: GuestSet }{
     .{ .name = "perf-server", .path = "tools/perf/server.zig", .set = .perf },
     .{ .name = "perf-client", .path = "tools/perf/client.zig", .set = .perf },
     .{ .name = "interop", .path = "test/interop/interop.zig", .set = .interop },
+    .{ .name = "crash-client", .path = "tools/crash/client.zig", .set = .crash },
 };
 
 fn guestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
@@ -113,7 +114,14 @@ fn guestTool(b: *std.Build, tool: @TypeOf(guest_tools[0]), target: std.Build.Res
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "guest", .module = shared }},
+            .imports = &.{
+                .{ .name = "guest", .module = shared },
+                // znfst's harness, for crash-client's NFS calls.
+                .{ .name = "harness", .module = b.createModule(.{
+                    .root_source_file = b.path("test/torture/harness.zig"),
+                    .imports = &.{.{ .name = "wire", .module = b.createModule(.{ .root_source_file = b.path("src/libnfsd/wire.zig") }) }},
+                }) },
+            },
         }),
     });
 }
@@ -169,10 +177,12 @@ pub fn build(b: *std.Build) void {
 
     const perf_step = b.step("perf", "Build perf-server and perf-client, the performance baseline's guest tools (tools/perf)");
     const interop_step = b.step("interop", "Build interop, the interoperability tests (test/interop)");
+    const crash_step = b.step("crash", "Build crash-client, the crash-consistency check's guest tool (tools/crash)");
     for (guest_tools) |tool| {
         const step = switch (tool.set) {
             .perf => perf_step,
             .interop => interop_step,
+            .crash => crash_step,
         };
         step.dependOn(&b.addInstallArtifact(guestTool(b, tool, target, optimize), .{}).step);
     }
