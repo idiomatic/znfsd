@@ -27,7 +27,10 @@ zig build process-build
 | the defaults | the daemon's UID gets every ACCESS bit, reads, creates, writes, and commits; UIDs 1001–1003 and 0 get no bits and ACCES for LOOKUP and CREATE; the log shows `writers UID` and `readers none` |
 | a user name | `writers=nobody` lets `nobody`'s UID create and the daemon's not look up; the log shows `writers UID (nobody)` |
 | empty lists | `writers=,readers=` admits no UID, the daemon's and 0 included, to LOOKUP or CREATE, though GETATTR answers; the log shows `writers none; readers none` |
+| GIDs ignored | a stranger with GID and groups 1001 and 1002 gets no ACCESS bits and ACCES for LOOKUP and CREATE where lists hold those UIDs; 1001 and 1002 with GID 1003 and no groups get their full access |
+| no files | with HOME, TMPDIR, `XDG_RUNTIME_DIR`, and its working directory one empty directory, `serve` mounts, creates, writes, commits, unmounts, and stops leaving that directory empty, the share holding the client's file alone, and nothing new beside it |
 | `portmap` | on a spare port, survives SIGHUP, ends with exit 0 on SIGINT and SIGTERM; with SIGINT ignored, survives it |
+| `portmap`'s TCP limits | a 64 KiB record gets a reply and one byte more closes the connection; with `RLIMIT_NOFILE` 64, exactly 32 connections are served, and serving resumes once they close |
 | the connection cap | with `RLIMIT_NOFILE` 64, exactly 32 connections are served, the rest closed, and serving resumes once they close |
 | accepting backs off | with `RLIMIT_NOFILE` 8, descriptors run out first; queued connections neither burn CPU (Linux) nor are all reset at once (macOS, where each failed `accept` resets one); serving resumes |
 | no portmapper | `serve` warns, naming `rpcbind`, `znfsd portmap`, and `--no-portmap`, serves a MNT, and exits 0; Linux only, where nothing answers at `127.0.0.1:111` |
@@ -39,6 +42,7 @@ zig build process-build
 | root: `serve --run-as` | `--run-as nobody` registers with `znfsd portmap` on port 111, then runs only as `nobody` (every thread's UIDs and GIDs, no group 0, no permitted or effective capability); `nobody` creates a file it owns, UID 0 can't; an UNSET from an unreserved loopback port answers false, GETPORT still finds NFS; SIGTERM unregisters both |
 | root: `--run-as` a GID-0 user | `--run-as sync` (UID 5, GID 0; skipped otherwise) runs with UIDs 5 and GIDs 0, no capability, and `sync` creates a file |
 | root: registration | `serve` as `nobody` registers NFS and MOUNT at its ports, not NLM or NSM, and unregisters both on SIGTERM |
+| root: a second registration | a second `serve` exits 1, logging that MOUNT's or NFS's program is already registered at the first's port, whose registrations stay |
 | root: `portmap` refuses root kept | as `nobody` with real UID 0, exits 2, logging only the refusal |
 | root: `portmap` drops root | with `--run-as nobody`, or as root without it, on port 111 runs as `nobody` (as for `serve --run-as`) and answers GETPORT |
 

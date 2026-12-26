@@ -178,6 +178,8 @@ const StartOptions = struct {
     /// The address it binds (`--bind`), which the tests call; else
     /// 127.0.0.1.
     bind: ?net.Ip4Address = null,
+    /// As `Child` says.
+    home: ?[]const u8 = null,
 };
 
 /// A `znfsd serve` started by `start` (or a `znfsd portmap`) and ended by
@@ -234,7 +236,7 @@ const Daemon = struct {
         });
         try argv.appendSlice(a, o.args);
         const user: ?User = if (isRoot() and !o.as_root) try serveUser() else null;
-        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user, .keep = o.keep, .ignore_sigint = o.ignore_sigint });
+        d.pid = try forkExec(a, r.io, argv.items, log, .{ .nofile = o.nofile, .user = user, .keep = o.keep, .ignore_sigint = o.ignore_sigint, .home = o.home });
         return d;
     }
 
@@ -395,6 +397,10 @@ const Child = struct {
     /// Starts it with SIGINT ignored, as a non-interactive shell starts a
     /// `&` job; else SIGINT is reset to its default.
     ignore_sigint: bool = false,
+    /// Starts it in this directory, also its HOME, TMPDIR, and
+    /// XDG_RUNTIME_DIR, so a test sees any file it makes where programs
+    /// keep theirs.
+    home: ?[]const u8 = null,
 };
 
 /// What of root a child run as a `user` keeps, as a service manager or
@@ -422,6 +428,28 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
     const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
     const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     const none = std.posix.sigemptyset();
+    // The environment, with `home`'s variables in place of the tests'.
+    var envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    var home_z: ?[*:0]const u8 = null;
+    if (o.home) |home| {
+        home_z = (try a.dupeSentinel(u8, home, 0)).ptr;
+        // The program by its absolute path, as it starts elsewhere.
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = try Io.Dir.cwd().realPathFile(io, argv[0], &buf);
+        argv_z[0] = (try a.dupeSentinel(u8, buf[0..n], 0)).ptr;
+        const vars = [_][]const u8{ "HOME", "TMPDIR", "XDG_RUNTIME_DIR" };
+        var list: std.ArrayList(?[*:0]const u8) = .empty;
+        var i: usize = 0;
+        while (std.c.environ[i]) |entry| : (i += 1) {
+            const text = std.mem.span(entry);
+            const replaced = for (vars) |name| {
+                if (std.mem.startsWith(u8, text, name) and text.len > name.len and text[name.len] == '=') break true;
+            } else false;
+            if (!replaced) try list.append(a, entry);
+        }
+        for (vars) |name| try list.append(a, (try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ name, home }, 0)).ptr);
+        envp = (try list.toOwnedSliceSentinel(a, null)).ptr;
+    }
     const pid = std.c.fork();
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
@@ -457,9 +485,10 @@ fn forkExec(a: Allocator, io: Io, argv: []const []const u8, log: []const u8, o: 
                 }
             }
         }
+        if (home_z) |home| if (std.c.chdir(home) != 0) std.c._exit(126);
         if (builtin.os.tag == .linux) _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_PDEATHSIG), @backingInt(std.os.linux.SIG.KILL), 0, 0, 0);
         if (std.c.dup2(null_file.handle, 0) < 0 or std.c.dup2(log_file.handle, 1) < 0 or std.c.dup2(log_file.handle, 2) < 0) std.c._exit(126);
-        _ = std.c.execve(argv_z[0].?, argv_z.ptr, @ptrCast(std.c.environ));
+        _ = std.c.execve(argv_z[0].?, argv_z.ptr, envp);
         std.c._exit(127);
     }
     return pid;
@@ -1005,6 +1034,92 @@ test "empty lists admit no one, not even the daemon's own UID" {
     try testing.expect(std.mem.indexOf(u8, try d.logText(), ": writers none; readers none; insecure\n") != null);
 }
 
+// docs/reference.md, Identity and access, UID lists: "GIDs are ignored".
+test "UID lists ignore GIDs: a listed GID admits no one, and a writer's GID doesn't matter" {
+    const r = try Run.init();
+    defer r.deinit();
+    try r.write("share/seed", "seed\n");
+    const uids = try std.fmt.allocPrint(r.arena.allocator(), "writers={d},readers={d}", .{ writer.uid, reader.uid });
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith(uids)} });
+    defer d.deinit();
+    errdefer d.showLog();
+    var t = d.case();
+    defer end(&t);
+    const root = try t.root(r.share);
+    const asked = cl.access.read | cl.access.lookup | cl.access.modify | cl.access.extend | cl.access.delete;
+    // A stranger whose GID and groups are the listed IDs.
+    {
+        const n = try t.nfsAs(.{ .uid = stranger.uid, .gid = writer.uid, .gids = &.{ writer.uid, reader.uid } });
+        try testing.expectEqual(@as(u32, 0), try granted(n, root, asked));
+        try testing.expectEqual(cl.Status.acces, (try n.lookup(root, "seed")).status);
+        try testing.expectEqual(cl.Status.acces, (try create(n, root, "skynet")).status);
+    }
+    // The writer and reader with a stranger's GID and no groups.
+    {
+        const n = try t.nfsAs(.{ .uid = writer.uid, .gid = stranger.gid });
+        try testing.expectEqual(asked, try granted(n, root, asked));
+        _ = try make(n, root, "made");
+    }
+    {
+        const n = try t.nfsAs(.{ .uid = reader.uid, .gid = stranger.gid });
+        try testing.expectEqual(cl.access.read | cl.access.lookup, try granted(n, root, asked));
+        _ = try n.find(root, "seed");
+    }
+    try d.stop();
+    try testing.expectError(error.FileNotFound, r.read("share/skynet"));
+}
+
+/// The names in `dir`, sorted.
+fn names(r: *Run, dir: []const u8) ![]const []const u8 {
+    const a = r.arena.allocator();
+    var d = try Io.Dir.cwd().openDir(r.io, dir, .{ .iterate = true });
+    defer d.close(r.io);
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (try it.next(r.io)) |entry| try list.append(a, try a.dupe(u8, entry.name));
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
+    return list.items;
+}
+
+// docs/reference.md, Files, Storage: "none: no config, state, lock, or
+// socket file; mount records and paths live in memory".
+test "serve writes no file: none where it starts, in its HOME or TMPDIR, or beside its export" {
+    const r = try Run.init();
+    defer r.deinit();
+    const home = try r.path("home");
+    try Io.Dir.cwd().createDir(r.io, home, .default_dir);
+    var d = try Daemon.start(r, .{ .args = &.{try r.exportWith("writers=*")}, .home = home });
+    defer d.deinit();
+    errdefer d.showLog();
+    {
+        var t = d.case();
+        defer end(&t);
+        const m = try t.mount();
+        try testing.expectEqual(cl.MountStatus.ok, (try m.mnt(r.share)).status);
+        const root = try t.root(r.share);
+        const n = try t.nfsAs(writer);
+        const made = try make(n, root, "made");
+        try testing.expectEqual(cl.Status.ok, (try n.write(made, 0, .unstable, "made\n")).status);
+        try testing.expectEqual(cl.Status.ok, (try n.commit(made, 0, 0)).status);
+        try m.umnt(r.share);
+    }
+    try d.stop();
+    try testing.expectEqual(@as(usize, 0), (try names(r, home)).len);
+    const share = try names(r, r.share);
+    try testing.expectEqual(@as(usize, 1), share.len);
+    try testing.expectEqualStrings("made", share[0]);
+    // Beside the share: the home and the log the test made.
+    const run = try names(r, r.dir);
+    try testing.expectEqual(@as(usize, 3), run.len);
+    try testing.expectEqualStrings("home", run[0]);
+    try testing.expectEqualStrings(std.fs.path.basename(d.log), run[1]);
+    try testing.expectEqualStrings("share", run[2]);
+}
+
 // docs/reference.md, Portmapper, `portmap`: "until SIGINT or SIGTERM,
 // exiting 0"; CLI, Stopping: "SIGHUP is ignored".
 test "portmap ignores SIGHUP, and ends with exit 0 on SIGINT and SIGTERM" {
@@ -1101,6 +1216,102 @@ test "connections are capped at half the descriptor limit, and serving resumes o
     conns.clearRetainingCapacity();
     try testing.expect(try d.answersAgain());
     try d.stop();
+}
+
+/// `znfsd portmap` on a spare port, as `child` says, accepting
+/// connections; retried if another process takes the port first.
+fn startSparePortmap(r: *Run, child: Child) !struct { d: Daemon, port: u16 } {
+    var attempt: u32 = 0;
+    while (true) : (attempt += 1) {
+        const port = try sparePort(r.io, &.{});
+        var d = try spawnPortmap(r, port, &.{}, child);
+        if (try d.listensWithin(port)) return .{ .d = d, .port = port };
+        d.deinit();
+        if (attempt >= 4) {
+            d.showLog();
+            return error.PortmapDidNotStart;
+        }
+    }
+}
+
+/// A TCP connection to the portmapper at 127.0.0.1:`port`.
+fn portmapConn(r: *Run, port: u16) !*cl.Conn {
+    return cl.Conn.connect(testing.allocator, r.io, .{ .ip4 = .loopback(port) }, .nfs, null, reply_timeout_ms, "process test");
+}
+
+/// Whether the portmapper answers NULL on `c`.
+fn portmapAnswers(c: *cl.Conn) bool {
+    const reply = c.callRaw(100000, 2, 0, null, "") catch return false;
+    defer reply.deinit();
+    return reply.outcome == .success;
+}
+
+// docs/reference.md, Portmapper, `portmap` calls: "TCP limited as the
+// daemon's"; and Resource limits, Wire bounds: "TCP records at most ...
+// (`znfsd portmap`'s 64 KiB)".
+test "portmap takes TCP records up to 64 KiB, closing a connection sending a longer one" {
+    const r = try Run.init();
+    defer r.deinit();
+    var pm = try startSparePortmap(r, .{});
+    defer pm.d.deinit();
+    errdefer pm.d.showLog();
+    // A NULL call of 64 KiB in all, its header 40 bytes with AUTH_NONE,
+    // gets a reply (its arguments ignored or refused).
+    {
+        const c = try portmapConn(r, pm.port);
+        defer c.deinit();
+        const args = try r.arena.allocator().alloc(u8, 64 * 1024 - 40);
+        @memset(args, 0);
+        const reply = try c.callRaw(100000, 2, 0, null, args);
+        reply.deinit();
+        try testing.expect(portmapAnswers(c));
+    }
+    // One byte more closes the connection, before the record arrives.
+    {
+        const c = try portmapConn(r, pm.port);
+        defer c.deinit();
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u32, &hdr, 0x8000_0000 | (64 * 1024 + 1), .big);
+        try c.sendBytes(&hdr);
+        try testing.expect(c.closedWithin(5000));
+    }
+    const c = try portmapConn(r, pm.port);
+    defer c.deinit();
+    try testing.expect(portmapAnswers(c));
+    try pm.d.stop();
+}
+
+// docs/reference.md, Portmapper, `portmap` calls: "TCP limited as the
+// daemon's"; and Resource limits, TCP connections: "half the descriptor
+// limit".
+test "portmap caps connections at half the descriptor limit, and serves again once they close" {
+    const r = try Run.init();
+    defer r.deinit();
+    const limit = 64;
+    var pm = try startSparePortmap(r, .{ .nofile = limit });
+    defer pm.d.deinit();
+    errdefer pm.d.showLog();
+    var conns: std.ArrayList(*cl.Conn) = .empty;
+    defer {
+        for (conns.items) |c| c.deinit();
+        conns.deinit(testing.allocator);
+    }
+    var served: usize = 0;
+    for (0..limit / 2 + 8) |_| {
+        const c = try portmapConn(r, pm.port);
+        try conns.append(testing.allocator, c);
+        if (portmapAnswers(c)) served += 1;
+    }
+    try testing.expectEqual(@as(usize, limit / 2), served);
+    for (conns.items) |c| c.deinit();
+    conns.clearRetainingCapacity();
+    for (0..50) |_| {
+        const c = try portmapConn(r, pm.port);
+        defer c.deinit();
+        if (portmapAnswers(c)) break;
+        try r.io.sleep(.fromMilliseconds(100), .awake);
+    } else return error.PortmapDidNotAnswerAgain;
+    try pm.d.stop();
 }
 
 // docs/reference.md, Resource limits, TCP connections: "accepting backs off
@@ -1430,6 +1641,36 @@ test "root: serve registers NFS and MOUNT alone, and unregisters as it stops" {
     try d.stop();
     try testing.expectEqual(@as(u32, 0), try getport(r, 100003, 3));
     try testing.expectEqual(@as(u32, 0), try getport(r, 100005, 3));
+    try pm.stop();
+}
+
+// docs/reference.md, Portmapper, Multiple instances: "only one per host
+// registers"; and CLI, Exit status: "1 on failure (... a registration
+// refused ...)".
+test "root: a second serve, finding NFS and MOUNT registered, exits 1, naming one, and leaves the first's registrations" {
+    const r = try Run.init();
+    defer r.deinit();
+    try requireIsolatedRoot(r.io);
+    var pm = try startPortmap(r, &.{});
+    defer pm.deinit();
+    errdefer pm.showLog();
+    var first = try Daemon.start(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
+    defer first.deinit();
+    errdefer first.showLog();
+    var second = try Daemon.spawnOnly(r, .{ .no_portmap = false, .args = &.{try r.exportWith("readers=*")} });
+    defer second.deinit();
+    errdefer second.showLog();
+    try testing.expectEqual(@as(?u8, 1), (try second.wait(10_000)).code);
+    // MOUNT's or NFS's, whichever it registers first.
+    const log = try second.logText();
+    const a = r.arena.allocator();
+    const nfs = try std.fmt.allocPrint(a, "znfsd: program 100003 version 3 is already registered, on port {d}\n", .{first.env.?.ports.nfs});
+    const mount = try std.fmt.allocPrint(a, " is already registered, on port {d}\n", .{first.env.?.ports.mount});
+    try testing.expect(std.mem.indexOf(u8, log, nfs) != null or std.mem.indexOf(u8, log, "znfsd: program 100005 version ") != null and std.mem.indexOf(u8, log, mount) != null);
+    try testing.expectEqual(@as(u32, first.env.?.ports.nfs), try getport(r, 100003, 3));
+    try testing.expectEqual(@as(u32, first.env.?.ports.mount), try getport(r, 100005, 3));
+    try testing.expect(first.answers(.nfs));
+    try first.stop();
     try pm.stop();
 }
 
