@@ -156,7 +156,7 @@ Each routine covers only what changed since its commit; update its row each time
 | Code review | libnfsd, znfsd, and bench: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-26 | `8f6336d` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, `znfsd portmap`, and `bench` | 2026-12-26 | `30f8827` |
 | Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-25 | `e972cdf` |
-| Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `dcba740`](#interoperability-at-dcba740)) | 2026-12-21 | `dcba740` |
+| Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `02ebd97`](#interoperability-at-02ebd97)) | 2026-12-26 | `02ebd97` |
 | Performance baseline | Sequential throughput (UNSTABLE writes included), metadata-heavy work, and latency by connection count, from Linux and macOS clients, against the kernel's nfsd; profile the hot paths ([Performance](#performance)) | 2026-12-18 | `7783886` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check the disk and held handles, with [tools/crash](tools/crash/README.md) ([at `62858c8`](#crash-consistency-at-62858c8)) | 2026-12-26 | `62858c8` |
 | Fuzzing campaign | Long ReleaseSafe `--fuzz` runs of every target ([Fuzzing](#fuzzing)), on macOS and as root on Linux; triage and fix ([Campaign at `dcba740`](#campaign-at-dcba740)) | 2026-12-21 | `dcba740` |
@@ -165,26 +165,26 @@ Each routine covers only what changed since its commit; update its row each time
 
 Crash consistency and the API review last looked before `60fb088`, so each one's next run covers the whole present design.
 
-### Interoperability at `dcba740`
+### Interoperability at `02ebd97`
 
-On 2026-12-21, covering what changed since `4e0a2f7`: the host's own addresses left out of `*`, nested roots kept from clients, UMNT by address, the open-writers warning for zero-length prefixes, and MOUNT version 1's UMNT. Nothing failed; no findings.
+On 2026-12-26, covering what changed since `dcba740`: writeback started at each UNSTABLE WRITE, the export-root ID cache, handles matched to their export by path, listeners binding TCP first, and `bench`. Nothing failed; no findings. Setup as at `dcba740` (below), on the same layers, exports, and clients.
 
-* **Server:** `znfsd-fedora45-server` (kernel 7.2.11, 2048 MB, SELinux enforcing), znfsd ReleaseSafe `aarch64-linux-musl` under [docs/guide.md](docs/guide.md#systemd)'s unit as `perf` (UID 501) with `CAP_DAC_READ_SEARCH` ambient, Fedora's `rpcbind`; `hal` UID 502 on both Linux VMs.
+* **Start:** each rule logged with names beside UIDs, the open-writers warnings after `/srv/private` and `/srv/open`, NFS and MOUNT 1–3 registered for TCP alone.
+* **Linux:** Connectathon as root and as `perf`: basic 9/9, general, special, lock (parent 49/49, one warning, 13.1; child 64/64).
+* **Linux, access:** root and `perf` created, renamed, and linked; `hal` read but couldn't write; UID 4322 refused `ls`, `cat`, and `touch`; the nested `a/b` mounted and wrote; `/srv/private` refused through the server's 192.168.213.10 and 127.0.0.1, `/srv/open` served there.
+* **Mount records:** `umount` dropped its record from `showmount -a`; empty at the end.
+* **Handles, Linux:** a held file and directory read after a restart, both renamed on the host meanwhile, caches dropped.
+* **`bench`, Linux:** `seed` on the server, `run --mib 512 --files 500` on the client, default mount: `write-seq` 506.4 MiB/s, `read-seq` 1,480.5, `create-small` 22.2 files/s (Btrfs commits, as before), `delete-small` 100.2; the work directory removed.
+* **`interop`:** `INTEROP_REQUIRE_KERNEL=1`: 15 passed (znfst against its own server 102 passed, 1 skipped; against the running one 98 passed, 5 skipped).
+* **macOS 27.2:** the `insecure` rule mounted as the user, `/srv/macres` only with `resvport`; file operations and 64 MiB `dd` (242 MB/s) worked; Connectathon basic 9/9, special, lock (parent 44/44, child 62/62, warnings as before).
+* **macOS `showmount`:** `-e` listed the five exports admitting the Mac, `-a` both mounts, each `umount` dropping its own.
+* **Windows 11:** with `AnonymousUid` and `AnonymousGid` 501, `mount -o anon,nolock` (1 MiB sizes) created, appended, renamed, copied 32 MiB (hashes equal), moved, and removed.
+* **Server log:** only Windows' two `ConnectionResetByPeer` warnings.
+* **Not run:** general on macOS, `/net`, UMNTALL, `znfsd portmap`, handles without the capability, OpenRC, an x86_64 server.
+* **Earlier:** at `dcba740` (2026-12-21) all passed: the same suites, plus the host's own addresses left out of `*`, a missing nested root kept from clients, and macOS's `/net` with `locallocks,resvport`.
+* **Setup at `dcba740`:** `znfsd-fedora45-server` (kernel 7.2.11, 2048 MB, SELinux enforcing), znfsd ReleaseSafe `aarch64-linux-musl` under [docs/guide.md](docs/guide.md#systemd)'s unit as `perf` (UID 501) with `CAP_DAC_READ_SEARCH` ambient, Fedora's `rpcbind`; `hal` UID 502 on both Linux VMs.
 * **Exports**, on Btrfs: `/srv/share:writers=0+perf,readers=hal:192.168.213.0/24`, nested `/srv/share/a/b:writers=0+perf:192.168.213.20`, `/srv/private` (defaults, `*`), `/srv/open:writers=perf:0.0.0.0/0`.
 * **Client exports:** `/srv/macins:writers=perf,insecure:192.168.213.30`, `/srv/macres:writers=perf+0:192.168.213.30`, and `/srv/win:writers=perf:192.168.213.40`.
-* **Start:** each rule logged with names beside UIDs, the open-writers warning after `/srv/private` and `/srv/open` as [docs/reference.md](docs/reference.md)'s Open writers line gives; NFS and MOUNT 1–3 registered for TCP alone.
-* **The host's own addresses:** on the server, `/srv/private` (`*`) refused through 192.168.213.10 and 127.0.0.1; `/srv/open` mounted and wrote; `showmount -e` omitted `/srv/private`.
-* **Linux** (`znfsd-fedora45-client`, 2048 MB, `selinux=0`, `vers=3,nolock`: `local_lock=all`, `rsize` 1 MiB, `wsize` 64 KiB): root and `perf` created, renamed, and linked; `hal`, a reader by name, read but couldn't write; UID 4322 got "Permission denied" for `ls`, `cat`, and `touch`.
-* **Mount records:** Linux's `umount` dropped its record from `showmount -a`; records start empty after a restart.
-* **Missing nested root:** with `a/b` removed, clients couldn't make, link, or rename anything onto it, MNT answered "No such file or directory", and `mkdir a` worked but `mkdir a/b` didn't; once the host remade it, it mounted and served.
-* **Connectathon, Linux:** as root, basic 9/9, general, special, and lock (parent 49/49, one warning, 13.1; child 64/64); as `perf`, the same.
-* **Handles, Linux:** a held file and directory read after a restart, both renamed on the host meanwhile, caches dropped; not rerun without the capability.
-* **`interop`:** `INTEROP_REQUIRE_KERNEL=1`: 15 passed (znfst against its own server 102 passed, 1 skipped; against the running one 98 passed, 5 skipped).
-* **macOS 27.2:** `/srv/macres` mounted with `resvport` only; the `insecure` rule mounted as the user; file operations and 64 MiB `dd` (199 MB/s) worked; Connectathon basic 9/9, special, lock (parent 44/44, child 62/62, warnings as before).
-* **macOS `showmount` and `/net`:** `-e` listed the five exports admitting the Mac (version 1), `-a` both mounts, each `umount` dropping its own; `/net` with `locallocks,resvport` mounted, wrote, and read both exports.
-* **Windows 11:** with `AnonymousUid` and `AnonymousGid` 501, `mount -o anon,nolock` (1 MiB sizes) created, appended, renamed, copied, and removed.
-* **Server log:** only one `Idle` close and Windows' `ConnectionResetByPeer` warnings.
-* **Not run:** UMNTALL; `znfsd portmap`; handles without the capability; general on macOS; OpenRC; the oldest supported clients; an x86_64 server; kernel paths no client sends on demand (unit tests and `fuzz dispatch` cover them).
 * **Earlier:** at `4e0a2f7` (2026-12-14) all passed, handles stale without the capability as the `Limit:` says, OpenRC worked on Alpine 3.24.4; its two findings settled (Windows' read-only files a `Limit:`, `/net` by MOUNT version 1).
 * **Earlier, `/net`:** at `9c2d5b2` (2026-12-18), stock `/net` stops at NSM lookup; with `locallocks` it mounts by MNT version 3, asking versions 1 and 2 only EXPORT, DUMP, and UMNT ([MOUNT versions 1 and 2](#mount-versions-1-and-2)).
 * **Earlier, handles:** checked by hand at `9ce5d1f` (loopback, Fedora 45) and before `60fb088`, where they also survived a reboot changing Btrfs's device numbers, but a file moved to another directory (stale, as the `Limit:` says).
