@@ -155,7 +155,7 @@ Each routine covers only what changed since its commit; update its row each time
 | --- | --- | --- | --- |
 | Code review | libnfsd, znfsd, and bench: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-26 | `8f6336d` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, `znfsd portmap`, and `bench` | 2026-12-26 | `30f8827` |
-| Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-25 | `e972cdf` |
+| Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-26 | `9ff5816` |
 | Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `02ebd97`](#interoperability-at-02ebd97)) | 2026-12-26 | `02ebd97` |
 | Performance baseline | Sequential throughput (UNSTABLE writes included), metadata-heavy work, and latency by connection count, from Linux and macOS clients, against the kernel's nfsd; profile the hot paths ([Performance](#performance)) | 2026-12-18 | `7783886` |
 | Crash consistency | Crash the server's VM after each kind of reply, then check the disk and held handles, with [tools/crash](tools/crash/README.md) ([at `62858c8`](#crash-consistency-at-62858c8)) | 2026-12-26 | `62858c8` |
@@ -382,6 +382,14 @@ From the audits of the whole codebase at `ebc4ce1` (2026-12-10), of `ebc4ce1..26
 * **Read lightly at `ebc4ce1`:** [cli.zig](src/znfsd/cli.zig) and [arguments.zig](src/znfsd/arguments.zig) (trusted input), [uncancelable.zig](src/libnfsd/uncancelable.zig), znfst, and the perf tools beyond [guest.zig](tools/guest.zig).
 
 ### Documentation audit findings
+
+From the audit of `e972cdf..9ff5816` (2026-12-26); no doc disagrees with the code over intended behavior; links and style pass, every process test has its row, and Unreleased has each user-facing change.
+
+* **Fixed: links out of the archive:** release archives hold README, the guide, and the reference, which link files they don't hold.
+* **Those links:** [README.md](README.md) links [DEVELOPMENT.md](DEVELOPMENT.md) and libnfsd's guide; [docs/reference.md](docs/reference.md) ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md, libnfsd's guide, `usage.txt`, and two RFCs.
+* **Settled:** README.md's links now go to GitHub; the reference's are a `Limit:` under its Scope.
+* **Open, at the release:** [README.md:13](README.md:13) ("There's no release yet") and [docs/guide.md:7](docs/guide.md:7) ("will have") turn false at the tag; reword them in the release's commit.
+* **Left alone:** [AGENTS.md](AGENTS.md)'s three bullets over the style check's length, long by their links; the **Shared host** one is the user's confirmed wording.
 
 From the audit at `e972cdf` (2026-12-25); no doc disagrees with the code over intended behavior.
 

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml/badge.svg)](https://github.com/idiomatic/znfsd/actions/workflows/ci.yml)
 
-znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows clients: one process, run as one user, serving the directories on its command line, storing nothing. See also the [guide](docs/guide.md), the [reference](docs/reference.md), and [libnfsd](src/libnfsd/README.md), the server as a library.
+znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows clients: one process, run as one user, serving the directories on its command line, storing nothing. See also the [guide](docs/guide.md), the [reference](docs/reference.md), and [libnfsd](https://github.com/idiomatic/znfsd/blob/main/src/libnfsd/README.md), the server as a library.
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
@@ -10,7 +10,7 @@ znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows
 
 ## Install
 
-There's no release yet, so [build it from source](DEVELOPMENT.md#building). Later, install your system's [release](https://github.com/idiomatic/znfsd/releases) archive ([which](docs/guide.md#install-from-a-release)):
+There's no release yet, so [build it from source](https://github.com/idiomatic/znfsd/blob/main/DEVELOPMENT.md#building). Later, install your system's [release](https://github.com/idiomatic/znfsd/releases) archive ([which](docs/guide.md#install-from-a-release)):
 
 ```sh
 tar -xzf znfsd-VERSION-PLATFORM.tar.gz
@@ -88,7 +88,7 @@ More: [services](docs/guide.md#run-it-as-a-service), [several instances](docs/gu
 
 ## What to expect
 
-[`znfsd bench run`](docs/guide.md#measure-your-own-network) from Linux, `vers=3,nolock`, 2 GiB (4 over loopback), at `0b0ab5d` ([details](DEVELOPMENT.md#homelab-at-a1db658)):
+[`znfsd bench run`](docs/guide.md#measure-your-own-network) from Linux, `vers=3,nolock`, 2 GiB (4 over loopback), at `0b0ab5d` ([details](https://github.com/idiomatic/znfsd/blob/main/DEVELOPMENT.md#homelab-at-a1db658)):
 
 | Measurement | Into an N150, ext4, over 2.5 GbE | Into an i9-13900K, btrfs, over 2.5 GbE | i9 to itself, loopback |
 | --- | ---: | ---: | ---: |

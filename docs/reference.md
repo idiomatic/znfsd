@@ -6,6 +6,7 @@ What znfsd does, with exact values, decisions, and accepted weaknesses as `Limit
 * **Scope:** NFS v3 and mountd, integrated; no NLM or NSM, so clients lock locally; a portmapper in a process of its own (`znfsd portmap`), for hosts without one
 * **Hosts and clients:** hosts recent Linux and macOS; clients macOS 15.8+, Linux 6.12+, and Windows 10+, mounting without network locks (`nolock`, `locallocks`, `-o nolock`)
 * **Release floors:** release archives run on glibc 2.34 or later, musl, and macOS 13 or later
+* **Limit:** an archive holds README.md, the guide, and this reference, whose links into the rest of the repository (ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md, libnfsd's guide, the RFCs) resolve only there; README.md's go to GitHub[^user-archive-links]
 
 ## Usage
 * **Help:** `znfsd help`, `--help`, and `znfsd` with no command (global options alone included) print this to stdout and exit 0; it is [usage.txt](../src/znfsd/usage.txt), which a test holds identical
@@ -198,5 +199,6 @@ ID       UID | user name
 
 [^user-review-96c6371]: The user's request (2026-12-20): fix the findings of the code review of `8072f78..96c6371`, recorded in DEVELOPMENT.md until fixed.
 [^user-bench]: The user's request, 2026-12-24: a portable benchmark copied from zsmbd's, with the same measurements, and NFS mount facts.
+[^user-archive-links]: The user's choice, 2026-12-26, from the documentation audit of `e972cdf..9ff5816`: README.md's links absolute, the reference's left as citations for developers.
 [^user-writeback]: The user's request, 2026-12-25, to optimize write speed as zsmbd had: over 2.5 GbE into an N150's ext4, `write-seq` ran 137–146 MiB/s, the kernel holding the data dirty until COMMIT (DEVELOPMENT.md, Homelab at `a1db658`).
 [^agent]: Suggested by an agent, with no source.
