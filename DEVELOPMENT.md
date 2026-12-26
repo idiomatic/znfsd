@@ -361,7 +361,6 @@ From the audit at `e972cdf` (2026-12-25); no doc disagrees with the code over in
 
 From the Spec traceability routine at `9ce5d1f`; each leaves when the spec, a test, or the code settles it.
 
-* **Untested, worth a test:** znfst's `--target` without `--profile` and an XPASS failing the run.
 * **Checked only by hand:** the oldest supported clients (macOS 15.8, Linux 6.12, Windows 10); Linux's lookup by handle under an ambient `CAP_DAC_READ_SEARCH`; release tags and archives; nothing rejects an action or image in [ci.yml](.github/workflows/ci.yml) pinned by tag.
 
 ### API review findings

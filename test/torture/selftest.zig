@@ -110,8 +110,8 @@ test "every suite against libnfsd in-process" {
     inline for (runner.suites) |s| for (s.cases) |c| {
         // Open findings' cases are left out until they're fixed; `znfst`
         // still runs them, as expected failures.
-        if (known.why(c.name) == null) {
-            const counts = try runner.runCases(&env, c.name, &out.writer, false);
+        if (known.why(&known.failures, c.name) == null) {
+            const counts = try runner.runCases(&env, c.name, &out.writer, false, &known.failures);
             failed += counts.failed;
         }
     };
@@ -119,6 +119,20 @@ test "every suite against libnfsd in-process" {
         std.debug.print("{s}", .{out.written()});
         return error.TestUnexpectedResult;
     }
+
+    // test/torture/README.md, Known failures: a listed case "is `XFAIL`,
+    // not failing the run, or `XPASS`, failing it until removed". A case
+    // that passes, listed, fails the run; judged as Linux, it's ignored.
+    const passing = "dir.readdir-all";
+    const planted = [_]known.Failure{.{ .name = passing, .why = "planted" }};
+    out.clearRetainingCapacity();
+    const xpass = try runner.runCases(&env, passing, &out.writer, false, &planted);
+    try testing.expectEqual(runner.Counts{ .failed = 1 }, xpass);
+    try testing.expectStringStartsWith(out.written(), "XPASS " ++ passing ++ ": expected to fail (planted)");
+    var linux = env;
+    linux.profile = .linux;
+    out.clearRetainingCapacity();
+    try testing.expectEqual(runner.Counts{ .passed = 1 }, try runner.runCases(&linux, passing, &out.writer, false, &planted));
 }
 
 test "every expected failure names a case" {

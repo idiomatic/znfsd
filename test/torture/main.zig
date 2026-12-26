@@ -72,6 +72,7 @@ const Options = struct {
     keep: bool = false,
     verbose: bool = false,
     version: bool = false,
+    help: bool = false,
 };
 
 fn usageExit(msg: ?[]const u8) noreturn {
@@ -80,11 +81,18 @@ fn usageExit(msg: ?[]const u8) noreturn {
     std.process.exit(2);
 }
 
-fn number(comptime N: type, text: []const u8, what: []const u8) N {
-    return std.fmt.parseInt(N, text, 10) catch usageExit(what);
+fn bad(why: *?[]const u8, msg: []const u8) error{Usage} {
+    why.* = msg;
+    return error.Usage;
 }
 
-fn parseArgs(args: []const []const u8) Options {
+fn number(comptime N: type, text: []const u8, what: []const u8, why: *?[]const u8) error{Usage}!N {
+    return std.fmt.parseInt(N, text, 10) catch bad(why, what);
+}
+
+/// The options `args` give; a usage error sets `why` (null for a bare
+/// usage, as for an unknown option).
+fn parseArgs(args: []const []const u8, why: *?[]const u8) error{Usage}!Options {
     var o: Options = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -102,10 +110,10 @@ fn parseArgs(args: []const []const u8) Options {
             return o;
         }
         if (std.mem.eql(u8, a, "--help")) {
-            std.debug.print("{s}", .{usage});
-            std.process.exit(0);
+            o.help = true;
+            return o;
         }
-        if (i + 1 >= args.len) usageExit(a);
+        if (i + 1 >= args.len) return bad(why, a);
         i += 1;
         const v = args[i];
         const eql = std.mem.eql;
@@ -114,11 +122,11 @@ fn parseArgs(args: []const []const u8) Options {
         } else if (eql(u8, a, "--target")) {
             o.target = v;
         } else if (eql(u8, a, "--profile")) {
-            o.profile = std.meta.stringToEnum(h.Profile, v) orelse usageExit("unknown --profile");
+            o.profile = std.meta.stringToEnum(h.Profile, v) orelse return bad(why, "unknown --profile");
         } else if (eql(u8, a, "--nfs-port")) {
-            o.ports.nfs = number(u16, v, "bad --nfs-port");
+            o.ports.nfs = try number(u16, v, "bad --nfs-port", why);
         } else if (eql(u8, a, "--mount-port")) {
-            o.ports.mount = number(u16, v, "bad --mount-port");
+            o.ports.mount = try number(u16, v, "bad --mount-port", why);
         } else if (eql(u8, a, "--v6")) {
             o.v6 = v;
         } else if (eql(u8, a, "--rw")) {
@@ -134,25 +142,25 @@ fn parseArgs(args: []const []const u8) Options {
         } else if (eql(u8, a, "--hidden")) {
             o.exports.hidden = v;
         } else if (eql(u8, a, "--uid")) {
-            o.uid = number(u32, v, "bad --uid");
+            o.uid = try number(u32, v, "bad --uid", why);
         } else if (eql(u8, a, "--gid")) {
-            o.gid = number(u32, v, "bad --gid");
+            o.gid = try number(u32, v, "bad --gid", why);
         } else if (eql(u8, a, "-f")) {
             o.filter = v;
         } else if (eql(u8, a, "--timeout")) {
-            o.timeout_s = number(u32, v, "bad --timeout");
-        } else usageExit(a);
+            o.timeout_s = try number(u32, v, "bad --timeout", why);
+        } else return bad(why, a);
     }
     if (o.list) return o;
-    if ((o.server == null) == (o.target == null)) usageExit("give exactly one of --server and --target");
+    if ((o.server == null) == (o.target == null)) return bad(why, "give exactly one of --server and --target");
     if (o.target != null) {
-        if (o.profile == null) usageExit("--target needs --profile, so the results say what they were judged against");
-        if (o.ports.nfs == null or o.ports.mount == null) usageExit("--target needs --nfs-port and --mount-port");
-        if (o.exports.rw == null) usageExit("--target needs --rw");
+        if (o.profile == null) return bad(why, "--target needs --profile, so the results say what they were judged against");
+        if (o.ports.nfs == null or o.ports.mount == null) return bad(why, "--target needs --nfs-port and --mount-port");
+        if (o.exports.rw == null) return bad(why, "--target needs --rw");
     } else {
-        if (o.profile != null and o.profile.? != .znfsd) usageExit("--server runs znfsd; --profile is for --target");
+        if (o.profile != null and o.profile.? != .znfsd) return bad(why, "--server runs znfsd; --profile is for --target");
         const target_only = .{ o.ports.nfs, o.ports.mount, o.v6, o.exports.rw, o.exports.nested, o.exports.ro, o.exports.lists, o.exports.v4only, o.exports.hidden, o.uid, o.gid };
-        inline for (target_only) |x| if (x != null) usageExit("ports, addresses, exports, and credentials are for --target; --server makes its own");
+        inline for (target_only) |x| if (x != null) return bad(why, "ports, addresses, exports, and credentials are for --target; --server makes its own");
     }
     return o;
 }
@@ -329,14 +337,16 @@ const Fixture = struct {
 pub const Counts = struct { passed: usize = 0, failed: usize = 0, skipped: usize = 0, expected: usize = 0 };
 
 /// Runs every case `filter` matches against `env`, one line each.
-pub fn runCases(env: *const h.Env, filter: ?[]const u8, out: *Io.Writer, verbose: bool) !Counts {
+/// Judged as `znfsd`, a case `failures` lists must fail (XFAIL); its
+/// passing (XPASS) counts as a failure.
+pub fn runCases(env: *const h.Env, filter: ?[]const u8, out: *Io.Writer, verbose: bool, failures: []const known.Failure) !Counts {
     var counts: Counts = .{};
     inline for (suites) |s| for (s.cases) |c| {
         if (filter == null or globMatch(filter.?, c.name)) {
             var t = h.T.init(env, c.name);
             defer t.deinit();
             // Open findings' cases, judged as znfsd: see known.zig.
-            const expected = if (env.profile == .znfsd) known.why(c.name) else null;
+            const expected = if (env.profile == .znfsd) known.why(failures, c.name) else null;
             if (c.run(&t)) |_| {
                 if (expected != null) {
                     counts.failed += 1;
@@ -377,7 +387,12 @@ fn run(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const o = parseArgs(args);
+    var why: ?[]const u8 = null;
+    const o = parseArgs(args, &why) catch usageExit(why);
+    if (o.help) {
+        std.debug.print("{s}", .{usage});
+        return 0;
+    }
 
     var out_buf: [4096]u8 = undefined;
     var out_w = Io.File.stdout().writerStreaming(io, &out_buf);
@@ -429,7 +444,7 @@ fn run(init: std.process.Init) !u8 {
     if (o.slow) env.record_timeout_s = 30;
     try out.print("profile {t}, calling as {d}:{d}\n", .{ env.profile, env.cred.uid, env.cred.gid });
 
-    const counts = try runCases(&env, o.filter, out, o.verbose);
+    const counts = try runCases(&env, o.filter, out, o.verbose, &known.failures);
     try out.print("\n{d} passed, {d} failed, {d} skipped, {d} expected failures\n", .{ counts.passed, counts.failed, counts.skipped, counts.expected });
     if (counts.failed == 0) return 0;
     if (fixture) |f| {
@@ -441,6 +456,24 @@ fn run(init: std.process.Init) !u8 {
         }
     }
     return 1;
+}
+
+// test/torture/README.md, `--target ADDR`: "requiring `--profile`, both
+// ports, and `--rw`".
+test "--target without --profile is a usage error, saying why" {
+    const target = [_][]const u8{ "znfst", "--target", "127.0.0.1", "--nfs-port", "2049", "--mount-port", "20048", "--rw", "/srv" };
+    var why: ?[]const u8 = null;
+    try std.testing.expectError(error.Usage, parseArgs(&target, &why));
+    try std.testing.expectEqualStrings("--target needs --profile, so the results say what they were judged against", why.?);
+    const judged = target ++ [_][]const u8{ "--profile", "linux" };
+    why = null;
+    const o = try parseArgs(&judged, &why);
+    try std.testing.expectEqual(h.Profile.linux, o.profile.?);
+    try std.testing.expectEqual(null, why);
+    // --server takes no --profile but znfsd.
+    const server = [_][]const u8{ "znfst", "--server", "zig-out/bin/znfsd", "--profile", "linux" };
+    try std.testing.expectError(error.Usage, parseArgs(&server, &why));
+    try std.testing.expectEqualStrings("--server runs znfsd; --profile is for --target", why.?);
 }
 
 test "glob" {
