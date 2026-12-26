@@ -239,7 +239,7 @@ On 2026-12-24, `znfsd bench run --mib 2048` between two hosts, both directions, 
 * **Writes to nostromo:** 137–146 MiB/s, half its disk's speed, the kernel holding data dirty until COMMIT; fixed by writeback at each UNSTABLE WRITE ([docs/reference.md](docs/reference.md#protocol), Writeback).
 * **After writeback** (`f4ae07d`, default mounts): into nostromo `write-seq` 270.3 MiB/s, `create-small` 93.9, `delete-small` 225.6; into monolith 265.0, 322.1, and 757.8; reads unchanged at 280.
 * **Small files:** creates and removes track the server's directory syncs, ext4 on the N150 at a third of btrfs on the i9; a bare CREATE into nostromo 182/s, as REMOVE (184/s), so CREATE's two syncs share one journal commit (inferred).
-* **Not run:** the kernel's nfsd on either host, macOS clients, repeats.
+* **Not run:** macOS clients, repeats; the kernel's nfsd on nostromo, [later](#kernel-nfsd-on-nostromo-at-3f9d97d).
 
 #### monolith to itself at `0b0ab5d`
 
@@ -259,6 +259,26 @@ On 2026-12-25, `znfsd bench run --mib 4096` on monolith against its own znfsd ov
 
 * **Bounds:** writes at 1.2–1.6 GiB/s, so over the LAN the network bounds them; creates and removes near the LAN's, so btrfs commits bound them.
 * **Reads with `actimeo=0`:** 113.0 MiB/s (117.6 repeated); `mountstats` gave READs 1.6 ms each but 27,164 GETATTRs 1.2 ms, eight times a lone stat's, inferred queued behind READ replies on the one connection; not traced.
+
+#### Kernel nfsd on nostromo at `3f9d97d`
+
+On 2026-12-25, `znfsd bench run --mib 2048` from monolith into nostromo's ext4, as [above](#homelab-at-a1db658), against Linux's nfsd (8 threads, `rw,sync,no_subtree_check,all_squash,anonuid=65534,anongid=65534`, so files are `nobody`'s as under znfsd's `--run-as nobody`) and znfsd, alternating, reseeded before each run; the `actimeo=0` pair twice each. The kernel offers 1 MiB writes by default, znfsd 64 KiB.
+
+| Measurement | kernel, default | znfsd, default | kernel, 1 MiB `wsize`, `actimeo=0` | znfsd, same |
+| --- | ---: | ---: | ---: | ---: |
+| `write-seq` (MiB/s) | 137.7 | 251.7 | 144.9, 139.0 | 273.1, 266.9 |
+| `read-seq` (MiB/s) | 280.4 | 280.2 | 238.3, 245.6 | 212.6, 212.2 |
+| `create-small` (files/s) | 113.3 | 92.9 | 107.2, 101.8 | 89.7, 84.0 |
+| `stat-small` (files/s) | 6,631.0 | 3,256.1 | 838.2, 907.3 | 519.6, 545.5 |
+| `list-small` (entries/s) | 189,515.8 | 156,646.3 | 115,345.3, 115,155.9 | 75,157.3, 77,587.3 |
+| `read-small` (files/s) | 2,222.1 | 1,290.8 | 594.4, 571.7 | 331.6, 363.8 |
+| `delete-small` (files/s) | 225.4 | 222.7 | 198.0, 148.2 | 153.9, 167.4 |
+| `stat-latency-p50` (µs) | 1.3 | 1.3 | 706.3, 663.8 | 1,005.0, 1,127.7 |
+| `stat-latency-p99` (µs) | 1.4 | 1.4 | 954.4, 1,119.2 | 1,674.5, 1,792.9 |
+
+* **Writes:** znfsd at nearly twice the kernel's, which holds UNSTABLE data dirty until COMMIT, as znfsd did before writeback.
+* **Small calls:** a stat round trip takes 300–460 µs longer than the kernel's, so stats, small reads, and listings run at 55–70% of its rate; the N150's CPU per call, as the [findings](#performance-findings) give (inferred, server CPU not measured).
+* **Creates:** 82–84% of the kernel's, deletes even; both near ext4's journal commits, so the creates' gap is likely the same cost per call (inferred).
 
 #### Baseline at `7783886`
 
@@ -356,6 +376,7 @@ From the libnfsd API review at `a25c3fc`, *before `60fb088`*, against Humboldt's
 
 From the [Performance](#performance) baseline, rechecked at `7783886` unless marked; each leaves when fixed or disproved.
 
+* **Small calls slower than the kernel's over the LAN:** on the N150, a stat round trip 300–460 µs longer, small reads and stats at 55–61% of its rate ([at `3f9d97d`](#kernel-nfsd-on-nostromo-at-3f9d97d)).
 * **CPU per small call about twice the kernel's:** 4 KiB random READs (qd16) cost 41–54 µs of server CPU against the kernel's 21–23; stat 396–412 µs against 333–360, lookup 264–278 against 229–233.
 * **Per READ** (`strace -c` over 26,067): 3 `openat2`, 3 `statx`, 3 `close`, and 7.5 `futex` (36,330 of 194,899 EAGAIN); in `perf record`, `futex` 23.4% with callees (`futex_wake` 19.3%), `openat2` 10.4%, `statx` 4.1%, `close` 3.1%.
 * **The nine calls:** three are [`onFileSystemOf`](src/libnfsd/files.zig:303) statting the export root through its parent (added at `8b19371`), three [`isHandles`](src/libnfsd/files.zig:206) checking the cached path, three the file's own open.
