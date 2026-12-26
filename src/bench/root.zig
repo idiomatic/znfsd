@@ -87,6 +87,7 @@ pub fn describe(e: anyerror) []const u8 {
         error.AccessDenied, error.PermissionDenied => "permission denied",
         error.NoSpaceLeft => "no space left on the export",
         error.WrongCount => "the listing missed files the run made",
+        error.SymLinkLoop => "a symbolic link, which bench won't follow",
         else => @errorName(e),
     };
 }
@@ -168,7 +169,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, program: []const u8, out: *Io.Wri
     const root = try Dir.cwd().openDir(io, o.path, .{});
     defer root.close(io);
     why.step = "read " ++ info_name;
-    if (root.openFile(io, info_name, .{})) |f| {
+    if (root.openFile(io, info_name, .{ .follow_symlinks = false })) |f| {
         defer f.close(io);
         var ib: [max_info]u8 = undefined;
         const n = try f.readPositional(io, &.{&ib}, 0);
@@ -190,7 +191,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, program: []const u8, out: *Io.Wri
     why.step = "make " ++ work_name;
     try root.createDir(io, work_name, .default_dir);
     defer root.deleteTree(io, work_name) catch {};
-    const dir = try root.openDir(io, work_name, .{ .iterate = true });
+    const dir = try root.openDir(io, work_name, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
 
     const buf = try gpa.alloc(u8, o.block);
@@ -218,7 +219,7 @@ const mib_f: f64 = 1 << 20;
 fn writeSeq(io: Io, dir: Dir, buf: []const u8, mib: u32, out: *Io.Writer, why: *Failure) !void {
     const total: u64 = @as(u64, mib) << 20;
     why.step = "write";
-    const f = try dir.createFile(io, "big", .{});
+    const f = try dir.createFile(io, "big", .{ .exclusive = true });
     defer f.close(io);
     const t: Io.Clock.Timestamp = .now(io, .awake);
     var done: u64 = 0;
@@ -235,7 +236,7 @@ fn writeSeq(io: Io, dir: Dir, buf: []const u8, mib: u32, out: *Io.Writer, why: *
 /// `read-seq` needs it.
 fn readSeq(io: Io, root: Dir, buf: []u8, out: *Io.Writer, why: *Failure) !void {
     why.step = "read " ++ seed_name;
-    const f = root.openFile(io, seed_name, .{}) catch |e| switch (e) {
+    const f = root.openFile(io, seed_name, .{ .follow_symlinks = false }) catch |e| switch (e) {
         error.FileNotFound => {
             std.debug.print("znfsd: bench: no " ++ seed_name ++ " in the export, so no read-seq\n", .{});
             return;
@@ -254,7 +255,7 @@ fn readSeq(io: Io, root: Dir, buf: []u8, out: *Io.Writer, why: *Failure) !void {
 }
 
 fn smallName(b: *[24]u8, i: usize) []const u8 {
-    return std.fmt.bufPrint(b, "small/f{d}", .{i}) catch unreachable;
+    return std.fmt.bufPrint(b, "f{d}", .{i}) catch unreachable;
 }
 
 fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *Failure) !void {
@@ -262,11 +263,13 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
     var nb: [24]u8 = undefined;
     why.step = "make small";
     try dir.createDir(io, "small", .default_dir);
+    const sd = try dir.openDir(io, "small", .{ .iterate = true, .follow_symlinks = false });
+    defer sd.close(io);
 
     why.step = "create small files";
     var t: Io.Clock.Timestamp = .now(io, .awake);
     for (0..files) |i| {
-        const f = try dir.createFile(io, smallName(&nb, i), .{});
+        const f = try sd.createFile(io, smallName(&nb, i), .{ .exclusive = true });
         defer f.close(io);
         try f.writeStreamingAll(io, data);
     }
@@ -274,15 +277,13 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
 
     why.step = "stat small files";
     t = .now(io, .awake);
-    for (0..files) |i| _ = try dir.statFile(io, smallName(&nb, i), .{});
+    for (0..files) |i| _ = try sd.statFile(io, smallName(&nb, i), .{ .follow_symlinks = false });
     try line(out, "stat-small", n / seconds(t, io), "files/s");
 
     why.step = "list small";
     t = .now(io, .awake);
     {
-        const d = try dir.openDir(io, "small", .{ .iterate = true });
-        defer d.close(io);
-        var it = d.iterate();
+        var it = sd.iterate();
         var seen: usize = 0;
         while (try it.next(io)) |_| seen += 1;
         if (seen != files) return error.WrongCount;
@@ -293,7 +294,7 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
     var rb: [small_size]u8 = undefined;
     t = .now(io, .awake);
     for (0..files) |i| {
-        const f = try dir.openFile(io, smallName(&nb, i), .{});
+        const f = try sd.openFile(io, smallName(&nb, i), .{ .follow_symlinks = false });
         defer f.close(io);
         _ = try f.readPositional(io, &.{&rb}, 0);
     }
@@ -301,19 +302,19 @@ fn small(io: Io, dir: Dir, data: []const u8, files: u32, out: *Io.Writer, why: *
 
     why.step = "delete small files";
     t = .now(io, .awake);
-    for (0..files) |i| try dir.deleteFile(io, smallName(&nb, i));
+    for (0..files) |i| try sd.deleteFile(io, smallName(&nb, i));
     try line(out, "delete-small", n / seconds(t, io), "files/s");
     try dir.deleteDir(io, "small");
 }
 
 fn latency(gpa: Allocator, io: Io, dir: Dir, data: []const u8, out: *Io.Writer, why: *Failure) !void {
     why.step = "stat latency";
-    try dir.writeFile(io, .{ .sub_path = "lat", .data = data });
+    try dir.writeFile(io, .{ .sub_path = "lat", .data = data, .flags = .{ .exclusive = true } });
     const samples = try gpa.alloc(i96, latency_ops);
     defer gpa.free(samples);
     for (samples) |*s| {
         const t: Io.Clock.Timestamp = .now(io, .awake);
-        _ = try dir.statFile(io, "lat", .{});
+        _ = try dir.statFile(io, "lat", .{ .follow_symlinks = false });
         s.* = t.durationTo(.now(io, .awake)).raw.nanoseconds;
     }
     std.mem.sort(i96, samples, {}, std.sort.asc(i96));
@@ -375,6 +376,32 @@ test "seed, then run, measure a directory and leave only the seed" {
     try t.expectEqualDeep([_][]const u8{ "write-seq", "read-seq", "create-small", "stat-small", "list-small", "read-small", "delete-small", "stat-latency-p50", "stat-latency-p99" }, names);
     try t.expectEqual(@as(u64, 2 << 20), (try tmp.dir.statFile(t.io, seed_name, .{})).size);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, work_name, .{}));
+}
+
+test "run follows no symbolic link in the export: the facts, the seed, or its own files" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const len = try tmp.dir.realPath(t.io, pb[0..std.fs.max_path_bytes]);
+    pb[len] = 0;
+    const root = pb[0..len :0];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "secret 1\n" });
+    var buf: [4096]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var why: Failure = .{};
+    const o: Options = try .parse(&.{ "run", root, "--mib", "1", "--block", "64", "--files", "2" });
+    try tmp.dir.symLink(t.io, "outside", info_name, .{});
+    try t.expectError(error.SymLinkLoop, run(t.allocator, t.io, o, "znfsd test", &w, &why));
+    try t.expectEqualStrings("read " ++ info_name, why.step);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "secret") == null);
+    try tmp.dir.deleteFile(t.io, info_name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = info_name, .data = "build x\n" });
+    try tmp.dir.symLink(t.io, "outside", seed_name, .{});
+    try t.expectError(error.SymLinkLoop, run(t.allocator, t.io, o, "znfsd test", &w, &why));
+    try t.expectEqualStrings("read " ++ seed_name, why.step);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, work_name, .{}));
+    try t.expectEqualStrings("secret 1\n", try tmp.dir.readFile(t.io, "outside", &buf));
 }
 
 test "the server's lines are relayed escaped, and nothing else" {

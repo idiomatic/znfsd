@@ -26,7 +26,7 @@ The first release.
 * Registration with the host's portmapper, waking macOS's on-demand `rpcbind`, or a warning and serving unregistered when none answers; `--no-portmap`, `--nfs-port`, and `--mount-port` for further instances
 * `znfsd portmap`: a portmapper for hosts without `rpcbind` (Alpine containers), with `--port` and `--run-as USER`, never serving as root
 * SIGINT and SIGTERM stop the daemon after it unregisters; SIGHUP is ignored; `--version`, `--help`, and exit statuses 0, 1, and 2
-* `znfsd bench seed` and `bench run`: time any NFS client against a mounted export, from any server, with zsmbd's `bench`'s measurements, printing the server's and client's build, OS, and CPU, the server's file system, and on Linux the mount's NFS options
+* `znfsd bench seed` and `bench run`: time any NFS client against a mounted export, from any server, with zsmbd's `bench`'s measurements, printing the server's and client's build, OS, and CPU, the server's file system, and on Linux the mount's NFS options; `run` follows no symbolic link in the export
 * libnfsd, for embedding the server ([guide](src/libnfsd/README.md)): `service.run`, `server.serveConnection` for connections the embedder accepted, `service.Portmapper`, and `exports.Table.check`
 * Release archives for Linux (static musl, and glibc 2.34+) and macOS 13+, on x86_64 and aarch64, holding the README, guide, and reference, with `SHA256SUMS` and build provenance; building needs Zig 0.17.1 or later
 * Docs: [README.md](README.md), the [guide](docs/guide.md) with service files for systemd, OpenRC, and launchd, the [reference](docs/reference.md), and [SECURITY.md](SECURITY.md)

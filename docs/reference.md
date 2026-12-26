@@ -163,6 +163,7 @@ ID       UID | user name
 * **Facts:** `run` prints `znfsd-bench.txt` as `server-NAME VALUE` lines (a note on stderr if missing), then `client-build`, `client-os`, `client-cpu`, and `client-mount`; no host, user, or path names[^user-bench]
 * **`client-mount`:** the mount's type and, on Linux, its `vers`, `proto`, `rsize`, `wsize`, `nconnect`, `acregmin`, `acregmax`, `acdirmin`, `acdirmax`, `noac`, `nolock`, `local_lock`, and `sec` options[^user-bench]
 * **Untrusted facts:** `run` reads at most 4,096 bytes and 32 lines of `znfsd-bench.txt`, keeps `NAME VALUE` lines with NAME at most 32 of `[a-z0-9-]`, and escapes VALUE's bytes but printable ASCII (`\xNN`, `\\`)[^user-bench]
+* **No links followed:** `run` follows no symbolic link in ROOT (`znfsd-bench.txt`, `znfsd-bench.bin`, and `znfsd-bench` and its files), as an NFS link resolves on the client, where a server could aim it at the client's own files; one fails the run[^agent]
 * **Measurements:** one `NAME VALUE UNIT` line each, one decimal, in this order:[^user-bench]
   * `write-seq` (MiB/s): N MiB written in `--block` writes, then synced
   * `read-seq` (MiB/s): `znfsd-bench.bin` read in `--block` reads; without it, a note on stderr instead

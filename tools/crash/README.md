@@ -2,7 +2,8 @@
 
 [`crash-client`](client.zig) runs the [Crash consistency](../../DEVELOPMENT.md#crash-consistency-at-62858c8) check: it makes each kind of change a reply promises is durable, the server's VM is crashed right after, and once znfsd serves again it checks that each change survived and each handle it held still resolves.
 
-* **Guest tool:** a static binary, as [tools/perf](../perf/README.md)'s, calling NFS itself through [znfst](../../test/torture/README.md)'s harness (no kernel mount), so it sees each reply and holds raw handles; it calls as UID 501 (`perf`) from an unreserved port, so exports must be `writers=501,insecure`.
+* **Guest tool:** a static binary, as [tools/perf](../perf/README.md)'s, calling NFS itself through [znfst](../../test/torture/README.md)'s harness (no kernel mount), so it sees each reply and holds raw handles.
+* **Caller:** UID 501 (`perf`), from an unreserved port, so exports must be `writers=501,insecure`.
 * **Exit status:** 0, 1 on a failure (`FAIL` lines, then a count on stderr), 2 on a usage error, printing the synopsis.
 
 ```
@@ -10,8 +11,10 @@ crash-client make SERVER EXPORT STATE [HELD]
 crash-client check SERVER EXPORT STATE [--stale-handles]
 ```
 
-* **`make`:** in a new directory `crash-HEX` of EXPORT, at znfsd's default ports: CREATE UNCHECKED, GUARDED, and EXCLUSIVE; MKDIR; SYMLINK; RENAME; REMOVE; LINK; SETATTR of mode and size; a 64 KiB FILE_SYNC WRITE (its reply must say FILE_SYNC); 1 MiB of UNSTABLE WRITEs, then COMMIT (one verifier); then HELD files (default 700), each 16 bytes FILE_SYNC. Every reply must be OK; STATE records the directory and each handle.
-* **`check`:** GETATTRs every recorded handle first, before any lookup teaches znfsd a path; then finds each change by name (type, mode, size, link count, symbolic link target, data, the renamed and removed names gone) and each held file's data; then counts handles that resolved to the file their name holds: all must, or with `--stale-handles` none (docs/reference.md's Limit without `CAP_DAC_READ_SEARCH`).
+* **`make`:** in a new directory `crash-HEX` of EXPORT, at znfsd's default ports: CREATE UNCHECKED, GUARDED, and EXCLUSIVE; MKDIR; SYMLINK; RENAME; REMOVE; LINK; SETATTR of mode and size; a 64 KiB FILE_SYNC WRITE (its reply must say FILE_SYNC); 1 MiB of UNSTABLE WRITEs, then COMMIT (one verifier).
+* **Held files:** then HELD files (default 700), each 16 bytes FILE_SYNC. Every reply must be OK; STATE records the directory and each handle.
+* **`check`:** GETATTRs every recorded handle first, before any lookup teaches znfsd a path; then finds each change by name (type, mode, size, link count, symbolic link target, data, the renamed and removed names gone) and each held file's data.
+* **Handles counted:** then it counts handles that resolved to the file their name holds: all must, or with `--stale-handles` none (docs/reference.md's Limit without `CAP_DAC_READ_SEARCH`).
 
 ## Running it
 

@@ -154,7 +154,7 @@ Each routine covers only what changed since its commit; update its row each time
 | Task | Scope | Last done | Commit |
 | --- | --- | --- | --- |
 | Code review | libnfsd and znfsd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `96c6371` |
-| Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, and `znfsd portmap` | 2026-12-18 | `264fca7` |
+| Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, `znfsd portmap`, and `bench` | 2026-12-26 | `30f8827` |
 | Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-25 | `e972cdf` |
 | Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `dcba740`](#interoperability-at-dcba740)) | 2026-12-21 | `dcba740` |
 | Performance baseline | Sequential throughput (UNSTABLE writes included), metadata-heavy work, and latency by connection count, from Linux and macOS clients, against the kernel's nfsd; profile the hot paths ([Performance](#performance)) | 2026-12-18 | `7783886` |
@@ -352,7 +352,12 @@ From the code review of `8072f78..96c6371` (2026-12-20), proven by scratch tests
 
 ### Security audit findings
 
-From the audits of the whole codebase at `ebc4ce1` (2026-12-10) and of `ebc4ce1..264fca7` (2026-12-18), the latter also checking that libnfsd releases every resource on every failure path. None open.
+From the audits of the whole codebase at `ebc4ce1` (2026-12-10), of `ebc4ce1..264fca7` (2026-12-18), the latter also checking that libnfsd releases every resource on every failure path, and of `264fca7..30f8827` (2026-12-26). None open.
+
+* **Fixed at `30f8827`, low: `bench run` followed links:** a server of the export, or anyone writing its root, could aim `znfsd-bench` or its files at the client's own (NFS links resolve on the client), so `run` truncated a file named `big` there and printed `NAME VALUE` lines from another.
+* **The fix:** [root.zig](src/bench/root.zig) now opens nothing in ROOT through a link, and creates its files exclusively.
+* **Held at `30f8827`:** the host's own addresses left out of `*`, read at most once a second and at most 1,024; the export-root ID cache read under the path cache's lock; UMNT respelling only paths a caller's exports may hold.
+* **Held at `30f8827`, the rest:** STALE for an export refusing the caller's host; writeback after a write that succeeded, so its offset fits; listeners released when a bind fails; `--run-as root` refused before anything binds.
 
 * **Held at `264fca7`:** descriptors, slots, and reservations released on every failure path; locks by `defer`, handlers with cancelation blocked; arguments decoded before directories open; reserved ports by the most specific rule, NULL exempt, EXPORT by address.
 * **Held at `264fca7`, mounting:** MNT by name, refused outside the caller's exports before lookup, following no link; nested exports' rules in `find`, LOOKUP, and READDIRPLUS; MOUNT 1 and 2 without MNT; TCP alone.
