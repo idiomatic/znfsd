@@ -153,7 +153,7 @@ Each routine covers only what changed since its commit; update its row each time
 
 | Task | Scope | Last done | Commit |
 | --- | --- | --- | --- |
-| Code review | libnfsd and znfsd: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-20 | `96c6371` |
+| Code review | libnfsd, znfsd, and bench: correctness, clarity, and conformance to [docs/reference.md](docs/reference.md) and the [specifications](docs/specifications/README.md) | 2026-12-26 | `8f6336d` |
 | Security review | Untrusted AUTH_SYS clients, UID lists and the procedure classes, export confinement and symbolic-link races, owner override, resource limits, `znfsd portmap`, and `bench` | 2026-12-26 | `30f8827` |
 | Documentation audit | Every Markdown file outside [docs/specifications/](docs/specifications/README.md) but its index, against the code and [docs/reference.md](docs/reference.md), and their style | 2026-12-25 | `e972cdf` |
 | Interoperability | Connectathon (basic, general, special, and lock, with local locks) from current macOS, Linux, and Windows clients against an unprivileged `serve` with UID lists, handles across a restart, and [`interop`](test/interop/README.md) in a Linux VM ([Interoperability at `dcba740`](#interoperability-at-dcba740)) | 2026-12-21 | `dcba740` |
@@ -343,6 +343,18 @@ On 2026-12-18, the first of the present design, after TCP alone, directory syncs
 Each routine's open findings, until fixed or accepted as a `Limit:` line in [docs/reference.md](docs/reference.md); a protocol-test finding's case also goes in [known.zig](test/torture/known.zig) until fixed. Security findings stay out of issues, commit messages, and anything pushed until settled.
 
 ### Review findings
+
+From the code review of `96c6371..8f6336d` (2026-12-26), by reading; none changed behavior, and all are settled:
+
+* **Fixed, low, clarity: doubled comment:** `cached` in [files.zig](src/libnfsd/files.zig) kept its old first line above its new comment.
+* **Low, clarity: duplicated helper:** the test at [nfs.zig:3999](src/libnfsd/nfs.zig:3999) copies `routeSource` ([local.zig:226](src/libnfsd/local.zig:226)), made private at `dcba740`.
+* **Kept:** sharing it would bring back the nfs-to-local import that `dcba740` dropped from the layering list, for a test alone.
+* **Low, tests: the listener's retry:** [service.zig:273](src/libnfsd/service.zig:273)'s retry, when UDP's port is taken, has no test that fails without it, as a test can't arrange which port TCP gets; CI's failure at `9f2cea0` was its only exercise, and a push confirms the fix; kept untested.
+* **Note: writeback's test:** [sys.zig:1390](src/libnfsd/sys.zig:1390) passes with a no-op, showing only that writeback harms nothing; COMMIT's sync still covers the data, so leave it.
+* **Held at `8f6336d`:** `find` comparing export paths, not IDs; the root ID cache under the path cache's lock; `takesRootsPath` over each component; UMNT respelling as MNT would.
+* **Held at `8f6336d`, the rest:** bench's parsing, bounds, cleanup on failure, and mountinfo parsing; `cli`'s multi-line synopses; usage text matching the reference.
+
+From the code review of `8072f78..96c6371` (2026-12-20), proven by scratch tests unless marked; all settled but one simplification, evaluated and not made:
 
 From the code review of `8072f78..96c6371` (2026-12-20), proven by scratch tests unless marked; all settled but one simplification, evaluated and not made:
 

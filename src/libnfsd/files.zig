@@ -285,7 +285,6 @@ pub const Files = struct {
         };
     }
 
-    /// `h`'s last-known path, copied into `out`.
     /// `h`'s last-known path, copied into `out`, and its export root's
     /// file system into `root_fs`, if known, under one lock.
     fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8, root_fs: *?RootFs) Io.Cancelable!?[:0]const u8 {
