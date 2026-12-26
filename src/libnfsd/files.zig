@@ -161,6 +161,13 @@ pub const Files = struct {
     volumes: Volumes,
     mutex: Io.Mutex = .init,
     paths: Generations = .{},
+    /// Each export root's file system, by export ID, as last statted, so
+    /// a file found on it needs no stat of the root; one not on it
+    /// restats the root, which may have had a mount laid over it.
+    roots: std.AutoHashMapUnmanaged(u32, RootFs) = .empty,
+
+    /// The most roots kept; past it, they're forgotten and restatted.
+    const max_roots = 4096;
 
     pub const Error = std.mem.Allocator.Error || Io.Cancelable;
 
@@ -176,6 +183,7 @@ pub const Files = struct {
     pub fn deinit(f: *Files) void {
         f.volumes.deinit();
         f.paths.deinit(f.gpa);
+        f.roots.deinit(f.gpa);
     }
 
     /// The handle, in the export `export_id`, of `dir`'s entry `name`,
@@ -246,8 +254,9 @@ pub const Files = struct {
     /// lies in the export.
     pub fn resolve(f: *Files, io: Io, h: fh.Handle, table: *const exports.Table, out: *[sys.max_path + 1]u8, attr: *sys.Attr) ResolveError![:0]const u8 {
         const root = table.exportWithId(h.export_id) orelse return error.Stale;
-        if (try f.cached(io, h, out)) |path| {
-            if (try f.isHandles(io, h, path, attr) and onFileSystemOf(root, attr.*)) return path;
+        var known: ?RootFs = null;
+        if (try f.cached(io, h, out, &known)) |path| {
+            if (try f.isHandles(io, h, path, attr) and try f.onRootFileSystem(io, h.export_id, root, known, attr.*)) return path;
         }
         if (try f.exportRoot(io, h, table, out, attr)) |path| return path;
         if (byKernel(h, root, out)) |found| {
@@ -260,7 +269,7 @@ pub const Files = struct {
             out[spelled.len] = 0;
             const path = out[0..spelled.len :0];
             const in = table.exportOf(path);
-            if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr) and onFileSystemOf(root, attr.*)) {
+            if (in != null and exports.exportId(in.?) == h.export_id and try f.isHandles(io, h, path, attr) and try f.onRootFileSystem(io, h.export_id, root, known, attr.*)) {
                 try f.cacheQuietly(io, h, path);
                 return path;
             }
@@ -277,10 +286,29 @@ pub const Files = struct {
     }
 
     /// `h`'s last-known path, copied into `out`.
-    fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8) Io.Cancelable!?[:0]const u8 {
+    /// `h`'s last-known path, copied into `out`, and its export root's
+    /// file system into `root_fs`, if known, under one lock.
+    fn cached(f: *Files, io: Io, h: fh.Handle, out: *[sys.max_path + 1]u8, root_fs: *?RootFs) Io.Cancelable!?[:0]const u8 {
         try f.mutex.lock(io);
         defer f.mutex.unlock(io);
+        root_fs.* = f.roots.get(h.export_id);
         return sys.toZ(out, f.paths.get(f.gpa, Key.of(h)) orelse return null);
+    }
+
+    /// Whether a file statted as `attr` is on the file system of the
+    /// export root `root`, whose ID is `export_id`: at once if it's on
+    /// `known`, the root's as last statted; else as `onFileSystemOf`
+    /// finds, remembering the root's.
+    fn onRootFileSystem(f: *Files, io: Io, export_id: u32, root: []const u8, known: ?RootFs, attr: sys.Attr) Io.Cancelable!bool {
+        if (known) |k| if (k.dev == attr.dev and k.mnt == attr.mnt) return true;
+        var buf: [sys.max_path + 1]u8 = undefined;
+        var r: sys.Attr = undefined;
+        if (sys.lstatSafe(sys.toZ(&buf, root) orelse return false, &r) != .SUCCESS) return false;
+        try f.mutex.lock(io);
+        defer f.mutex.unlock(io);
+        if (f.roots.count() >= max_roots) f.roots.clearRetainingCapacity();
+        f.roots.put(f.gpa, export_id, .{ .dev = r.dev, .mnt = r.mnt }) catch {};
+        return sameFileSystem(r, attr);
     }
 
     /// The export root `h` names, as its rule spells it, so root handles
@@ -296,6 +324,9 @@ pub const Files = struct {
         return null;
     }
 };
+
+/// An export root's device, and on Linux its mount.
+const RootFs = struct { dev: u64, mnt: u64 };
 
 /// Whether a file statted as `attr` is on the file system the export root
 /// `root` is on: its device, and on Linux its mount, so a bind mount is
@@ -577,6 +608,30 @@ test "a file on another file system than its export root's is stale" {
     try files.remember(io, h, path);
     var out: [sys.max_path + 1]u8 = undefined;
     try testing.expectError(error.Stale, files.resolve(io, h, &table, &out, &attr));
+}
+
+test "an export root's file system is remembered, and restatted when a file isn't on it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [sys.max_path]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var attr: sys.Attr = undefined;
+    var files: Files = .init(testing.allocator);
+    defer files.deinit();
+    var root_z: [sys.max_path + 1]u8 = undefined;
+    try testing.expectEqual(sys.E.SUCCESS, sys.lstat(sys.toZ(&root_z, root).?, &attr));
+    const fs: RootFs = .{ .dev = attr.dev, .mnt = attr.mnt };
+    // Known, it needs no stat: a root that's gone still matches.
+    try testing.expect(try files.onRootFileSystem(io, 1, "/znfsd-no-such-root", fs, attr));
+    try testing.expectEqual(@as(usize, 0), files.roots.count());
+    // Unknown, or known wrongly, the root is statted and remembered.
+    try testing.expect(try files.onRootFileSystem(io, 1, root, null, attr));
+    try testing.expectEqual(fs, files.roots.get(1).?);
+    try testing.expect(try files.onRootFileSystem(io, 2, root, .{ .dev = attr.dev +% 1, .mnt = attr.mnt }, attr));
+    try testing.expectEqual(fs, files.roots.get(2).?);
+    // A root that can't be statted holds nothing.
+    try testing.expect(!try files.onRootFileSystem(io, 3, "/znfsd-no-such-root", null, attr));
 }
 
 test "a file remade with its inode number reused is a different file" {
