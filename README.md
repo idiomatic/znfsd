@@ -6,7 +6,13 @@ znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows
 
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
-> Significant portions were written by AI, in a pre-1.0 language: Zig 0.17.
+> This is largely written in a pre-1.0 language: Zig 0.17.
+
+<!-- keep warnings separate -->
+
+> **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
+>
+> Significant portions of this code have been authored by AI.
 
 ## Install
 
