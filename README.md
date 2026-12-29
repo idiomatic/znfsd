@@ -4,12 +4,14 @@
 
 znfsd is an NFS v3 server for Linux and macOS, serving macOS, Linux, and Windows clients: one process, run as one user, serving the directories on its command line, storing nothing. See also the [guide](docs/guide.md), the [reference](docs/reference.md), and [libnfsd](https://github.com/idiomatic/znfsd/blob/main/src/libnfsd/README.md), the server as a library.
 
+> [!WARNING]
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
 > This is largely written in a pre-1.0 language: Zig 0.17.
 
 <!-- keep warnings separate -->
 
+> [!WARNING]
 > **USE AT YOUR OWN RISK &mdash; DO NOT USE IN PRODUCTION YET**
 >
 > Significant portions of this code have been authored by AI.
